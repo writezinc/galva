@@ -1,0 +1,5 @@
+# Everything is in app.zn: a function in the entry file must not have the name
+# of a function in any other file, so there is only this one here.
+use './app.zn' as app
+
+fn main [int argc, ptr str argv] int [ = app.run argc, argv ]

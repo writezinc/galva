@@ -1,0 +1,1055 @@
+# Reads After Effects projects. The project is made here, chunk by chunk, the
+# way real ones are: two compositions, a shape that moves, and a solid with a
+# mask, a keyframe that holds, and an effect.
+use '../src/lottie.zn' as lottie
+use '../src/model.zn' as m
+use '../src/catalog.zn' as cat
+use '../src/value.zn' as value
+use '../src/render.zn' as render
+use '../src/shared.zn' as sh
+extern fn getenv [str name] str
+int bad = 0
+ptr int px = null
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+
+# Writing. A chunk is four letters, a length, and what is in it.
+bytes file = null
+int size = 0
+ptr int opened = null
+int depth = 0
+fn one [int v] int [
+    bytes.set file, size, [v band 255]
+    size = size add 1
+    = size
+]
+fn two [int v] int [
+    one [v shr 8]
+    = one v
+]
+fn four [int v] int [
+    two [v shr 16]
+    = two v
+]
+fn word [str text] int [
+    int i = 0
+    while [i lt str.len text] [
+        one [str.at text, i]
+        i = i add 1
+    ]
+    = size
+]
+# Two bytes a letter, after a mark that says so.
+fn pairs [str text] int [
+    two 65279
+    int i = 0
+    while [i lt str.len text] [
+        two [str.at text, i]
+        i = i add 1
+    ]
+    = size
+]
+fn zeros [int n] int [
+    while [n gt 0] [
+        one 0
+        n = n sub 1
+    ]
+    = size
+]
+ptr float number = null
+fn real [float x] int [
+    number[0] = x
+    ptr int raw = sh.byte_at [number as ptr int], 0
+    four raw[1]
+    = four raw[0]
+]
+# Short ones are only needed for these.
+fn small [float x] int [
+    if [x eq 0.0] [ = four 0 ]
+    if [x eq 0.5] [ = four 1056964608 ]
+    = four 1065353216
+]
+fn begin [str kind] int [
+    word kind
+    opened[depth] = size
+    depth = depth add 1
+    = four 0
+]
+fn list [str kind] int [
+    begin 'LIST'
+    = word kind
+]
+fn done [] int [
+    depth = depth sub 1
+    int at = opened[depth]
+    int long = size sub at sub 4
+    int end = size
+    size = at
+    four long
+    size = end
+    if [[long band 1] eq 1] [ one 0 ]
+    = 0
+]
+# A place in the chunk that is open.
+fn put [int at, int v, int wide] int [
+    int end = size
+    size = opened[depth sub 1] add 4 add at
+    if [wide eq 4] [ four v ]
+    if [wide eq 2] [ two v ]
+    if [wide eq 1] [ one v ]
+    size = end
+    = 0
+]
+fn time [int at, int frame] int [
+    put at, [frame mul 1024], 4
+    = put [at add 4], 30720, 4
+]
+fn name [str text] int [
+    begin 'tdmn'
+    word text
+    zeros [40 sub str.len text]
+    = done []
+]
+fn called [str text] int [
+    begin 'Utf8'
+    word text
+    = done []
+]
+fn group [str kind, str text] int [
+    name kind
+    list 'tdgp'
+    begin 'tdsb'
+    four 1
+    done []
+    begin 'tdsn'
+    called text
+    = done []
+]
+# About a property. `kind` is 8 for a place, 1 for a color.
+fn about [int dims, int kind] int [
+    begin 'tdsb'
+    four 1
+    done []
+    begin 'tdb4'
+    zeros 124
+    put 0, 56217, 2
+    put 2, dims, 2
+    if [kind eq 8] [ put 5, 8, 1 ]
+    if [kind eq 1] [ put 59, 1, 1 ]
+    = done []
+]
+fn still [str kind, int dims, int how, float x, float y, float z, float w] int [
+    name kind
+    list 'tdbs'
+    about dims, how
+    begin 'cdat'
+    real x
+    if [dims gt 1] [ real y ]
+    if [dims gt 2] [ real z ]
+    if [dims gt 3] [ real w ]
+    done []
+    = done []
+]
+fn keys [int count, int each] int [
+    list 'list'
+    begin 'lhd3'
+    zeros 52
+    put 10, count, 2
+    put 18, each, 2
+    done []
+    = begin 'ldat'
+]
+fn key [int frame, int way] int [
+    four [frame mul 1024]
+    one way
+    one way
+    = two 0
+]
+
+fn item [int id, int kind] int [
+    list 'Item'
+    begin 'idta'
+    zeros 84
+    put 0, kind, 2
+    put 16, id, 4
+    = done []
+]
+fn comp [int id, str text, int w, int h] int [
+    item id, 4
+    called text
+    begin 'cdta'
+    zeros 204
+    put 4, 1024, 4
+    put 8, 30720, 4
+    time 28, 10
+    time 36, 50
+    time 44, 60
+    # Its background: 10, 20, 30.
+    put 52, 10, 1
+    put 53, 20, 1
+    put 54, 30, 1
+    put 140, w, 2
+    put 142, h, 2
+    put 156, 30, 2
+    = done []
+]
+# Do layers run backwards?
+bool back = false
+# Do they change what is below? And what they are when they show no item.
+bool over = false
+int kind_of = 4
+# `shows` is the item, or 0 for a layer of shapes.
+fn layer [int id, str text, int shows, int from] int [
+    list 'Layr'
+    begin 'ldta'
+    zeros 160
+    put 0, id, 4
+    put 8, 1, 4
+    put 108, 1, 4
+    time 12, from
+    time 20, 0
+    time 28, [60 sub from]
+    put 39, 7, 1
+    turned_at = opened[depth sub 1] add 4 add 38
+    put 40, shows, 4
+    put 96, 2, 4
+    if [back] [
+        put 8, [0 sub 1], 4
+        time 12, 60
+    ]
+    if [shows eq 0] [ put 131, kind_of, 1 ]
+    if [over] [ put 38, 2, 1 ]
+    done []
+    called text
+    list 'tdgp'
+    begin 'tdsb'
+    four 1
+    = done []
+]
+fn layer_done [] int [
+    done []
+    = done []
+]
+
+# Markers: at a frame each, with a length in frames.
+fn marks [int count] int [
+    name 'ADBE Marker'
+    list 'mrst'
+    list 'tdbs'
+    about 1, 0
+    = keys count, 16
+]
+fn mark [str text, int long, int label] int [
+    list 'Nmrd'
+    begin 'NmHd'
+    zeros 20
+    put 8, [long mul 20], 4
+    put 12, 600, 4
+    put 16, label, 1
+    done []
+    called text
+    called ''
+    called ''
+    called ''
+    called ''
+    = done []
+]
+
+fn make [] int [
+    file = bytes.alloc 32768
+    size = 0
+    begin 'RIFX'
+    word 'Egg!'
+    list 'Fold'
+    # A solid, green, 100 wide and 50 high.
+    item 20, 7
+    called ''
+    list 'Pin '
+    begin 'sspc'
+    zeros 100
+    put 32, 100, 2
+    put 36, 50, 2
+    done []
+    begin 'opti'
+    word 'Soli'
+    zeros 10
+    small 0.0
+    small 1.0
+    small 0.0
+    word 'Green'
+    one 0
+    done []
+    done []
+    done []
+    comp 30, 'Inside', 60, 60
+    back = true
+    layer 1, 'Small', 20, 0
+    back = false
+    marks 1
+    key 50, 1
+    zeros 8
+    done []
+    done []
+    done []
+    list 'mrky'
+    mark 'Late, so early', 0, 0
+    done []
+    done []
+    group 'ADBE Transform Group', ''
+    name 'ADBE Opacity'
+    list 'tdbs'
+    about 1, 0
+    keys 2, 48
+    key 0, 3
+    real 1.0
+    zeros 32
+    key 40, 3
+    real 0.0
+    zeros 32
+    done []
+    done []
+    done []
+    done []
+    layer_done []
+    done []
+    comp 10, 'Outside', 200, 100
+
+    # A red square that goes from 20 to 180 in 30 frames, beginning at 10.
+    layer 5, 'Square', 0, 10
+    group 'ADBE Root Vectors Group', ''
+    group 'ADBE Vector Group', 'One'
+    group 'ADBE Vectors Group', ''
+    group 'ADBE Vector Shape - Rect', 'Box'
+    still 'ADBE Vector Rect Size', 2, 0, 20.0, 20.0, 0.0, 0.0
+    done []
+    group 'ADBE Vector Graphic - Fill', 'Paint'
+    still 'ADBE Vector Fill Color', 4, 1, 255.0, 255.0, 0.0, 0.0
+    done []
+    done []
+    done []
+    done []
+    group 'ADBE Transform Group', ''
+    name 'ADBE Position'
+    list 'tdbs'
+    about 3, 8
+    keys 2, 128
+    key 0, 1
+    zeros 48
+    real 20.0
+    real 20.0
+    zeros 56
+    key 30, 1
+    zeros 48
+    real 180.0
+    real 20.0
+    zeros 56
+    done []
+    done []
+    done []
+    done []
+    layer_done []
+
+    # The solid. A mask leaves its left half, it is gone from frame 40, and an
+    # effect makes it blue.
+    layer 6, '', 20, 0
+    marks 1
+    key 12, 1
+    zeros 8
+    done []
+    done []
+    done []
+    list 'mrky'
+    mark 'On the layer', 0, 0
+    done []
+    done []
+    group 'ADBE Transform Group', ''
+    still 'ADBE Anchor Point', 3, 8, 0.5, 0.5, 0.0, 0.0
+    still 'ADBE Position', 3, 8, 100.0, 75.0, 0.0, 0.0
+    name 'ADBE Opacity'
+    list 'tdbs'
+    about 1, 0
+    keys 2, 48
+    key 0, 3
+    real 1.0
+    zeros 32
+    key 40, 3
+    real 0.0
+    zeros 32
+    done []
+    done []
+    done []
+    done []
+    group 'ADBE Mask Parade', ''
+    name 'ADBE Mask Atom'
+    begin 'mkif'
+    zeros 48
+    put 6, 1, 2
+    done []
+    list 'tdgp'
+    begin 'tdsb'
+    four 1
+    done []
+    name 'ADBE Mask Shape'
+    list 'om-s'
+    list 'tdbs'
+    about 1, 0
+    done []
+    list 'omks'
+    list 'shap'
+    begin 'shph'
+    zeros 4
+    small 0.0
+    small 0.0
+    small 1.0
+    small 1.0
+    zeros 4
+    done []
+    keys 12, 8
+    int i = 0
+    while [i lt 12] [
+        # A point, its handle, the handle of the next: straight all around.
+        int corner = [i add 1] div 3
+        if [corner eq 4] [ corner = 0 ]
+        if [corner eq 1 or corner eq 2] [ small 0.5 ]
+        else [ small 0.0 ]
+        if [corner ge 2] [ small 1.0 ]
+        else [ small 0.0 ]
+        i = i add 1
+    ]
+    done []
+    done []
+    done []
+    done []
+    done []
+    done []
+    done []
+    group 'ADBE Effect Parade', ''
+    effect 'ADBE Fill', 'Fill', 'Blue'
+    still 'ADBE Fill-0002', 4, 1, 255.0, 0.0, 0.0, 255.0
+    still 'ADBE Fill-0005', 1, 0, 1.0, 0.0, 0.0, 0.0
+    done []
+    done []
+    effect 'ADBE Nothing', 'Nothing Known', ''
+    done []
+    done []
+    done []
+    layer_done []
+
+    # Those of the composition: on a layer that is never shown.
+    list 'SecL'
+    begin 'ldta'
+    zeros 160
+    done []
+    called 'Markers'
+    list 'tdgp'
+    marks 2
+    key 15, 1
+    zeros 8
+    key 40, 1
+    zeros 8
+    done []
+    done []
+    done []
+    list 'mrky'
+    mark 'Verse', 10, 1
+    mark 'Chorus', 0, 0
+    done []
+    done []
+    done []
+    done []
+
+    done []
+    done []
+    = done []
+]
+# One composition with a solid under three layers: a shape that changes what is
+# below it, a stroke that grows, and words on the path of a mask with styles.
+fn make_more [] int [
+    size = 0
+    begin 'RIFX'
+    word 'Egg!'
+    list 'Fold'
+    item 20, 7
+    called ''
+    list 'Pin '
+    begin 'sspc'
+    zeros 100
+    put 32, 200, 2
+    put 36, 100, 2
+    done []
+    begin 'opti'
+    word 'Soli'
+    zeros 10
+    small 0.0
+    small 1.0
+    small 0.0
+    word 'Green'
+    one 0
+    done []
+    done []
+    done []
+    comp 40, 'More', 200, 100
+    kind_of = 3
+    layer 1, 'Words', 0, 0
+    group 'ADBE Text Properties', ''
+    name 'ADBE Text Document'
+    list 'btds'
+    list 'tdbs'
+    about 1, 0
+    done []
+    list 'btdk'
+    word '/0<</1<</0[<</0<</99/None/0<</0(Anton)>>>>>>]>>>>'
+    word '/1<</1[<</0<</0(Way)/6<</0[<</0<</0<</6<</0 0/1 40>>>>>>>>]>>>>>>]>>'
+    done []
+    done []
+    group 'ADBE Text Path Options', ''
+    name 'ADBE Text Path'
+    list 'tdbs'
+    about 1, 0
+    begin 'tdli'
+    four 1
+    done []
+    done []
+    still 'ADBE Text Reverse Path', 1, 0, 1.0, 0.0, 0.0, 0.0
+    still 'ADBE Text First Margin', 1, 0, 30.0, 0.0, 0.0, 0.0
+    done []
+    done []
+    group 'ADBE Layer Styles', ''
+    group 'innerGlow/enabled', ''
+    still 'innerGlow/blur', 1, 0, 12.0, 0.0, 0.0, 0.0
+    still 'innerGlow/innerGlowSource', 1, 0, 1.0, 0.0, 0.0, 0.0
+    done []
+    group 'bevelEmboss/enabled', ''
+    still 'bevelEmboss/localLightingAngle', 1, 0, 30.0, 0.0, 0.0, 0.0
+    still 'bevelEmboss/useGlobalAngle', 1, 0, 0.0, 0.0, 0.0, 0.0
+    still 'bevelEmboss/bevelStyle', 1, 0, 4.0, 0.0, 0.0, 0.0
+    done []
+    group 'chromeFX/enabled', ''
+    still 'chromeFX/distance', 1, 0, 7.0, 0.0, 0.0, 0.0
+    done []
+    done []
+    layer_done []
+    kind_of = 4
+    layer 2, 'Line', 0, 0
+    group 'ADBE Root Vectors Group', ''
+    group 'ADBE Vector Shape - Rect', ''
+    still 'ADBE Vector Rect Size', 2, 0, 20.0, 20.0, 0.0, 0.0
+    done []
+    group 'ADBE Vector Graphic - Stroke', ''
+    still 'ADBE Vector Stroke Width', 1, 0, 4.0, 0.0, 0.0, 0.0
+    group 'ADBE Vector Stroke Taper', ''
+    still 'ADBE Vector Taper Start Length', 1, 0, 25.0, 0.0, 0.0, 0.0
+    still 'ADBE Vector Taper End Width', 1, 0, 60.0, 0.0, 0.0, 0.0
+    done []
+    group 'ADBE Vector Stroke Wave', ''
+    still 'ADBE Vector Taper Wave Amount', 1, 0, 35.0, 0.0, 0.0, 0.0
+    still 'ADBE Vector Taper Wavelength', 1, 0, 9.0, 0.0, 0.0, 0.0
+    still 'ADBE Vector Taper Wave Units', 1, 0, 2.0, 0.0, 0.0, 0.0
+    done []
+    done []
+    done []
+    layer_done []
+    over = true
+    layer 3, 'Pane', 0, 0
+    over = false
+    group 'ADBE Root Vectors Group', ''
+    group 'ADBE Vector Shape - Rect', ''
+    still 'ADBE Vector Rect Size', 2, 0, 60.0, 200.0, 0.0, 0.0
+    done []
+    group 'ADBE Vector Graphic - Fill', ''
+    done []
+    done []
+    group 'ADBE Transform Group', ''
+    still 'ADBE Anchor Point', 3, 8, 0.0, 0.0, 0.0, 0.0
+    still 'ADBE Position', 3, 8, 40.0, 50.0, 0.0, 0.0
+    done []
+    group 'ADBE Effect Parade', ''
+    effect 'ADBE Fill', 'Fill', 'Blue'
+    still 'ADBE Fill-0002', 4, 1, 255.0, 0.0, 0.0, 255.0
+    still 'ADBE Fill-0005', 1, 0, 1.0, 0.0, 0.0, 0.0
+    done []
+    done []
+    done []
+    layer_done []
+    layer 4, 'Ground', 20, 0
+    layer_done []
+    done []
+    done []
+    = done []
+]
+fn holds [int l, str kind, str key, float want] bool [
+    int part = 0 sub 1
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        if [str.eq [cat.entries[m.parts[m.layers[l].part[i]].entry].key], kind] [ part = m.layers[l].part[i] ]
+        i = i add 1
+    ]
+    if [part lt 0 and [str.len kind] gt 0] [ = false ]
+    float got = value.of l, part, key, 0.0
+    float far = got sub want
+    if [far lt 0.0] [ far = 0.0 sub far ]
+    if [far gt 0.01] [ io.print '[kind] [key]: [got]' ]
+    = far le 0.01
+]
+# Effects whose settings have names, a gradient over a layer, and a layer that
+# is turned in space.
+fn told [str kind, str text, int dims, int how, float x, float y, float z, float w] int [
+    name kind
+    list 'tdbs'
+    begin 'tdsn'
+    called text
+    done []
+    about dims, how
+    begin 'cdat'
+    real x
+    if [dims gt 1] [ real y ]
+    if [dims gt 2] [ real z ]
+    if [dims gt 3] [ real w ]
+    done []
+    = done []
+]
+fn turns [float x, float y, float z] int [
+    begin 'otda'
+    real x
+    real y
+    real z
+    = done []
+]
+fn make_dressed [] int [
+    size = 0
+    begin 'RIFX'
+    word 'Egg!'
+    list 'Fold'
+    comp 40, 'Dressed', 200, 100
+    layer 1, 'Box', 0, 0
+    group 'ADBE Root Vectors Group', ''
+    group 'ADBE Vector Shape - Rect', ''
+    still 'ADBE Vector Rect Size', 2, 0, 100.0, 50.0, 0.0, 0.0
+    done []
+    group 'ADBE Vector Graphic - Fill', ''
+    done []
+    done []
+    group 'ADBE Effect Parade', ''
+    effect 'ADBE Geometry2', 'Transform', ''
+    told 'ADBE Geometry2-0011', 'Uniform Scale', 1, 0, 1.0, 0.0, 0.0, 0.0
+    told 'ADBE Geometry2-0003', 'Scale Height', 1, 0, 40.0, 0.0, 0.0, 0.0
+    told 'ADBE Geometry2-0004', 'Scale Width', 1, 0, 100.0, 0.0, 0.0, 0.0
+    told 'ADBE Geometry2-0007', 'Rotation', 1, 0, 30.0, 0.0, 0.0, 0.0
+    told 'ADBE Geometry2-0002', 'Position', 2, 8, 0.75, 0.25, 0.0, 0.0
+    done []
+    done []
+    effect 'ADBE Mosaic', 'Mosaic', ''
+    told 'ADBE Mosaic-0001', 'Horizontal Blocks', 1, 0, 20.0, 0.0, 0.0, 0.0
+    done []
+    done []
+    effect 'ADBE Wave Warp', 'Wave Warp', ''
+    told 'ADBE Wave Warp-0001', 'Wave Type', 1, 0, 8.0, 0.0, 0.0, 0.0
+    told 'ADBE Wave Warp-0002', 'Wave Height ', 1, 0, 12.0, 0.0, 0.0, 0.0
+    done []
+    done []
+    effect 'ADBE Grid', 'Grid', ''
+    told 'ADBE Grid-0002', 'Size From', 1, 0, 2.0, 0.0, 0.0, 0.0
+    told 'ADBE Grid-0004', 'Width', 1, 0, 32.0, 0.0, 0.0, 0.0
+    told 'ADBE Grid-0005', 'Height', 1, 0, 99.0, 0.0, 0.0, 0.0
+    done []
+    done []
+    effect 'ADBE Turbulent Displace', 'Turbulent Displace', ''
+    told 'ADBE Turbulent Displace-0002', 'Amount', 1, 0, 21.0, 0.0, 0.0, 0.0
+    done []
+    done []
+    # A project made in German.
+    effect 'ADBE Tile', 'Bewegungskachel', ''
+    told 'ADBE Tile-0002', 'Kachelbreite', 1, 0, 32.0, 0.0, 0.0, 0.0
+    done []
+    done []
+    done []
+    group 'ADBE Layer Styles', ''
+    group 'gradientFill/enabled', ''
+    still 'gradientFill/angle', 1, 0, 0.0, 0.0, 0.0, 0.0
+    still 'gradientFill/type', 1, 0, 4.0, 0.0, 0.0, 0.0
+    name 'gradientFill/gradient'
+    list 'GCst'
+    list 'tdbs'
+    about 1, 0
+    done []
+    list 'GCky'
+    called '<array><float>0</float><float>0.5</float><float>1</float><float>0</float><float>0</float><float>1</float></array><array><float>1</float><float>0.5</float><float>0</float><float>0</float><float>1</float><float>1</float></array><array><float>0</float><float>0.5</float><float>1</float></array><array><float>1</float><float>0.5</float><float>1</float></array>'
+    done []
+    done []
+    done []
+    done []
+    layer_done []
+    kind_of = 3
+    layer 3, 'Looks', 0, 0
+    kind_of = 4
+    group 'ADBE Text Properties', ''
+    name 'ADBE Text Document'
+    list 'btds'
+    list 'tdbs'
+    about 1, 0
+    done []
+    list 'btdk'
+    word '/0<</1<</0[<</0<</99/None/0<</0('
+    pairs 'Anton'
+    word ')>>>>>><</0<</99/None/0<</0('
+    pairs 'Inter-Bold'
+    word ')>>>>>>]>>>>'
+    word '/1<</1[<</0<</0('
+    # Two bytes a letter: Hi, a party popper, a new line, You and the last end.
+    two 65279
+    two 72
+    two 105
+    two 55356
+    two 57225
+    two 13
+    two 89
+    two 111
+    two 117
+    two 13
+    word ')/6<</0['
+    word '<</0<</0<</6<</0 0/1 40>>>>>>/1 1>>'
+    word '<</0<</0<</6<</0 0/1 40>>>>>>/1 4>>'
+    word '<</0<</0<</6<</0 1/1 80/3 true/8 50/9 20/53<</0<</1[1 0 1 0]>>>>>>>>>>/1 2>>'
+    word '<</0<</0<</6<</0 1/1 80/3 true/8 50/9 20/53<</0<</1[1 0 1 0]>>>>>>>>>>/1 1>>'
+    word '<</0<</0<</6<</0 0/1 40>>>>>>/1 1>>'
+    word ']>>>>>>]>>'
+    done []
+    done []
+    done []
+    layer_done []
+    layer 2, 'Turned', 0, 0
+    # Three dimensions.
+    int end = size
+    size = turned_at
+    one 4
+    size = end
+    group 'ADBE Transform Group', ''
+    name 'ADBE Orientation'
+    list 'otst'
+    list 'tdbs'
+    about 3, 0
+    keys 2, 80
+    key 0, 1
+    zeros 72
+    key 30, 1
+    zeros 72
+    done []
+    done []
+    done []
+    list 'otky'
+    turns 10.0, 20.0, 30.0
+    turns 40.0, 50.0, 60.0
+    done []
+    done []
+    done []
+    layer_done []
+    done []
+    done []
+    = done []
+]
+int turned_at = 0
+
+# The same bytes as XML.
+bytes xml = null
+int xml_size = 0
+fn letter [int v] int [
+    bytes.set xml, xml_size, v
+    xml_size = xml_size add 1
+    = xml_size
+]
+fn letters [str text] int [
+    int i = 0
+    while [i lt str.len text] [
+        letter [str.at text, i]
+        i = i add 1
+    ]
+    = i
+]
+fn byte [int at] int [ = [bytes.at file, at] band 255 ]
+fn is [int at, str kind] bool [
+    int i = 0
+    while [i lt 4] [
+        if [[byte [at add i]] ne [str.at kind, i]] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+fn kind_at [int at] int [
+    int i = 0
+    while [i lt 4] [
+        if [[byte [at add i]] ne 32] [ letter [byte [at add i]] ]
+        i = i add 1
+    ]
+    = 0
+]
+fn escaped [int from, int to] int [
+    while [from lt to] [
+        int ch = byte from
+        if [ch eq 60] [ letters '&lt;' ]
+        else [ if [ch eq 38] [ letters '&#38;' ] else [ if [ch eq 65] [ letters '&#x41;' ] else [ letter ch ] ] ]
+        from = from add 1
+    ]
+    = 0
+]
+fn write_out [int from, int to] int [
+    str digits = '0123456789abcdef'
+    while [from add 8 le to] [
+        int long = [[byte [from add 4]] mul 16777216] add [[byte [from add 5]] mul 65536] add [[byte [from add 6]] mul 256] add byte [from add 7]
+        int inside = from add 8
+        int end = inside add long
+        bool deep = is from, 'LIST'
+        int kind = from
+        if [deep] [ kind = inside ]
+        bool looks = deep and [is kind, 'btdk']
+        if [is from, 'Utf8'] [
+            letters '<string>'
+            escaped inside, end
+            letters '</string>'
+        ] else [ if [[deep and not looks] or [is from, 'tdsn'] or [is from, 'fnam']] [
+            letter 60
+            kind_at kind
+            letters '> <!-- a > b -->'
+            if [deep] [ write_out [inside add 4], end ] else [ write_out inside, end ]
+            letters '</'
+            kind_at kind
+            letter 62
+        ] else [
+            letter 60
+            kind_at kind
+            letters ' bdata="'
+            int i = inside
+            if [looks] [ i = i add 4 ]
+            while [i lt end] [
+                letter [str.at digits, [[byte i] shr 4]]
+                letter [str.at digits, [[byte i] band 15]]
+                i = i add 1
+            ]
+            letters '"/>'
+        ] ]
+        letter 10
+        from = end add [long band 1]
+    ]
+    = 0
+]
+# Reads what was just written, as XML, and compares with what was read before.
+fn as_xml [str home, str text] int [
+    str before = str.slice text, 0, [str.len text]
+    m.clear []
+    if [not xml] [ xml = bytes.alloc 4000000 ]
+    xml_size = 0
+    letters '<?xml version="1.0" encoding="UTF-8"?><AfterEffectsProject xmlns="somewhere" majorVersion="1">'
+    write_out 12, size
+    letters '<ProjectXMPMetadata><!\[CDATA[</AfterEffectsProject>]]></ProjectXMPMetadata></AfterEffectsProject>'
+    str path = path.join home, 'made.aepx'
+    int fd = sh.open_write path
+    sh.write_all fd, [[bytes.ptr xml] as ptr int], xml_size
+    sh.shut fd
+    check [lottie.load path ge 0], 'the XML form is read'
+    str after = m.save_text []
+    check [str.eq before, after], 'and says the same'
+    m.clear []
+    # Cut off anywhere.
+    int n = 0
+    while [n lt xml_size] [
+        fd = sh.open_write path
+        sh.write_all fd, [[bytes.ptr xml] as ptr int], n
+        sh.shut fd
+        lottie.load path
+        m.clear []
+        n = n add 6007
+    ]
+    = 0
+]
+fn dressed [str home] int [
+    make_dressed []
+    str path = path.join home, 'made.aep'
+    keep path, size
+    int c = lottie.load path
+    check [c ge 0], 'the third project is read'
+    if [c lt 0] [ = 0 ]
+    check [str.eq lottie.left_out, 'the settings of the effect Bewegungskachel'], 'names in another language'
+    int box = m.comps[c].order[0]
+    check [holds box, 'transform', 'rotation', 30.0 and [holds box, 'transform', 'scale', 40.0]], 'effect Transform'
+    part_at box, 'transform', 'scale'
+    check [near_to value.r1, 40.0], 'one scale for both directions'
+    # Three quarters of the composition, whose middle is where the shape is.
+    part_at box, 'transform', 'position'
+    check [near_to value.r0, 50.0 and [near_to value.r1, [0.0 sub 25.0]]], 'a place on a shape'
+    check [holds box, 'mosaic', 'size', 10.0], 'blocks as a size'
+    check [holds box, 'wave_warp', 'kind', 5.0 and [holds box, 'wave_warp', 'height', 12.0]], 'a choice with other numbers'
+    check [holds box, 'grid', 'width', 32.0 and [holds box, 'grid', 'height', 32.0] and [holds box, 'grid', 'layer', 0.0]], 'cells of a grid'
+    check [holds box, 'turbulent_displace', 'amount', 21.0 and [holds box, 'turbulent_displace', 'speed', 0.0]], 'what stands still stays so'
+    check [holds box, 'gradient_overlay', 'kind', 3.0 and [holds box, 'gradient_overlay', 'angle', 90.0] and [holds box, 'gradient_overlay', 'start_color', 1.0] and [holds box, 'gradient_overlay', 'end_color', 0.0]], 'gradient overlay'
+    int looks = m.comps[c].order[1]
+    check [m.layers[looks].parts eq 1], 'runs that look alike are one style'
+    if [m.layers[looks].parts ne 1] [ = 0 ]
+    check [holds looks, 'style', 'from', 4.0 and [holds looks, 'style', 'to', 6.0]], 'its letters'
+    check [holds looks, 'style', 'size', 200.0 and [holds looks, 'style', 'tracking', 50.0] and [holds looks, 'style', 'shift', 50.0] and [holds looks, 'style', 'italic', 2.0]], 'its look'
+    check [holds looks, 'style', 'weight', 7.0 and [holds looks, 'style', 'fill_on', 2.0] and [holds looks, 'style', 'fill', 0.0] and [holds looks, 'style', 'leading', 100.0]], 'its color'
+    check [str.eq m.props[m.prop looks, m.layers[looks].part[0], 'font'].words, 'Inter'], 'its font'
+    int turned = m.comps[c].order[2]
+    check [m.layers[turned].three], 'a layer in space'
+    int facing = m.prop turned, [0 sub 1], 'orientation'
+    value.at facing, 0.0
+    check [near_to value.r0, 10.0 and [near_to value.r2, 30.0]], 'orientation'
+    value.at facing, 15.0
+    check [near_to value.r0, 25.0 and [near_to value.r2, 45.0]], 'orientation that moves'
+    as_xml home, [m.save_text []]
+    = 0
+]
+fn part_at [int l, str kind, str key] int [
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        if [str.eq [cat.entries[m.parts[part].entry].key], kind] [ = value.at [m.prop l, part, key], 0.0 ]
+        i = i add 1
+    ]
+    = 0
+]
+fn near_to [float a, float b] bool [ = a sub b lt 0.01 and b sub a lt 0.01 ]
+fn more [str home] int [
+    make_more []
+    str path = path.join home, 'more.aep'
+    keep path, size
+    int c = lottie.load path
+    check [c ge 0], 'the second project is read'
+    if [c lt 0] [ = 0 ]
+    if [[str.len lottie.left_out] gt 0] [
+        str said = lottie.left_out
+        io.print '[said]'
+    ]
+    check [[str.len lottie.left_out] eq 0], 'nothing is left out'
+    check [m.comps[c].count eq 5], 'the shape has an adjustment above it'
+    int words = m.comps[c].order[0]
+    check [holds words, '', 'along', 1.0 and [holds words, '', 'along_back', 1.0] and [holds words, '', 'along_start', 30.0] and [holds words, '', 'along_turn', 1.0]], 'words on a path'
+    check [holds words, 'inner_glow', 'size', 12.0 and [holds words, 'inner_glow', 'from', 1.0]], 'inner glow'
+    check [holds words, 'bevel', 'angle', 60.0 and [holds words, 'bevel', 'size', 5.0] and [holds words, 'bevel', 'kind', 3.0]], 'bevel'
+    check [holds words, 'satin', 'distance', 7.0 and [holds words, 'satin', 'inverted', 1.0]], 'satin'
+    int line = m.comps[c].order[1]
+    check [holds line, 'rect', 'taper_start', 25.0 and [holds line, 'rect', 'taper_end_width', 60.0] and [holds line, 'rect', 'wave', 35.0] and [holds line, 'rect', 'wave_length', 9.0] and [holds line, 'rect', 'wave_unit', 1.0] and [holds line, 'rect', 'taper_unit', 0.0]], 'a stroke that grows and waves'
+    m.layers[words].visible = false
+    m.layers[line].visible = false
+    check [color c, 5, 40, 50 eq 255 and [color c, 5, 120, 50] eq 65280], 'changed only under the shape'
+    str text = m.save_text []
+    check [m.load_text text], 'and saved'
+    m.clear []
+    lottie.load path
+    as_xml home, [m.save_text []]
+    = 0
+]
+fn effect [str kind, str known, str text] int [
+    name kind
+    list 'sspc'
+    begin 'fnam'
+    called known
+    done []
+    list 'tdgp'
+    begin 'tdsb'
+    four 1
+    done []
+    begin 'tdsn'
+    called text
+    = done []
+]
+
+fn keep [str path, int n] int [
+    int fd = sh.open_write path
+    sh.write_all fd, [[bytes.ptr file] as ptr int], n
+    = sh.shut fd
+]
+fn color [int c, int t, int x, int y] int [
+    if [not px] [ px = sys.alloc [200 mul 100] ]
+    int i = 0
+    while [i lt 20000] [
+        px[i] = m.comps[c].background
+        i = i add 1
+    ]
+    render.frame c, [t mul 1.0], 1, px, 0, 0, 200, 100
+    = px[y mul 200 add x] band 16777215
+]
+
+fn main [] int [
+    m.init []
+    render.init []
+    number = sys.alloc 1
+    opened = sys.alloc 40
+    make []
+    str home = getenv 'HOME'
+    str path = path.join home, 'made.aep'
+    keep path, size
+    int c = lottie.load path
+    check [c ge 0], 'the project is read'
+    if [c lt 0] [
+        io.print lottie.problem
+        = 1
+    ]
+    check [str.eq m.comps[c].name, 'Outside'], 'the largest composition comes first'
+    check [m.comps[c].w eq 200 and m.comps[c].h eq 100 and m.comps[c].frames eq 60], 'size and length'
+    check [m.comps[c].work_first eq 10 and m.comps[c].work_last eq 50], 'work area'
+    check [m.comps[c].background band 16777215 eq 660510], 'background'
+    check [m.comps[c].count eq 2 and m.comp_count eq 2], 'layers and compositions'
+    check [str.eq m.layers[m.comps[c].order[0]].name, 'Square'], 'a name'
+    check [str.eq m.layers[m.comps[c].order[1]].name, 'Green'], 'the name of the solid'
+    check [m.layers[m.comps[c].order[0]].first eq 10], 'where a layer begins'
+    check [str.eq lottie.left_out, 'the effect Nothing Known'], 'what is left out is said'
+    int none = 0 sub 1
+    check [m.count_markers c, none eq 2 and m.marker_count eq 4], 'markers'
+    int verse = m.nth_marker c, none, 0
+    check [str.eq m.markers[verse].words, 'Verse' and m.markers[verse].t eq 15.0 and m.markers[verse].long eq 10.0], 'a marker with a length'
+    int lands = m.nth_marker 0, m.comps[c].order[1], 0
+    if [lands ge 0] [ check [str.eq m.markers[lands].words, 'On the layer' and m.markers[lands].t eq 12.0], 'a marker of a layer' ]
+    int red = 16711680
+    int blue = 255
+    int ground = 660510
+    check [color c, 9, 20, 20 eq ground], 'before it begins'
+    check [color c, 10, 20, 20 eq red], 'where it starts'
+    check [color c, 25, 100, 20 eq red], 'half the way'
+    check [color c, 25, 20, 20 eq ground], 'and gone from the start'
+    check [color c, 40, 180, 20 eq red], 'where it arrives'
+    check [color c, 0, 75, 75 eq blue], 'the solid with its effect'
+    check [color c, 0, 125, 75 eq ground], 'cut by its mask'
+    check [color c, 39, 75, 75 eq blue], 'it holds'
+    check [color c, 40, 75, 75 eq ground], 'until the keyframe'
+    # The layer inside runs backwards: what it hides from 40 on it hides until 20.
+    int inside = 1 sub c
+    check [m.comps[inside].count eq 1 and [str.eq m.comps[inside].name, 'Inside']], 'the other composition'
+    int small = m.comps[inside].order[0]
+    check [m.layers[small].first eq 0 and m.layers[small].last eq 60], 'where the backward layer is'
+    check [m.markers[m.nth_marker 0, small, 0].t eq 10.0], 'its marker is on the other side'
+    m.comps[inside].background = 0
+    check [color inside, 0, 20, 10 eq 0 and [color inside, 20, 20, 10] eq 0], 'hidden first'
+    check [color inside, 21, 20, 10 eq 65280 and [color inside, 59, 20, 10] eq 65280], 'and there after it'
+    str text = m.save_text []
+    check [m.load_text text], 'it can be saved'
+    m.clear []
+    # Cut off anywhere it may be refused, but nothing worse.
+    str part = path.join home, 'part.aep'
+    int n = 0
+    while [n lt size] [
+        keep part, n
+        lottie.load part
+        m.clear []
+        n = n add 151
+    ]
+    check [lottie.load [path.join home, 'picture.json'] ge 0], 'other files are read after it'
+    m.clear []
+    more home
+    dressed home
+    str wrong = path.join home, 'wrong.aep'
+    fs.write_text wrong, 'RIFX and then nothing that makes sense'
+    check [lottie.load wrong lt 0], 'something else is none'
+    str written = path.join home, 'made.aepx'
+    fs.write_text written, '<?xml version="1.0"?>'
+    check [lottie.load written lt 0], 'the XML form is none'
+    if [bad gt 0] [
+        io.print '[bad] checks failed'
+        = 1
+    ]
+    io.print 'aep: all checks passed'
+    = 0
+]

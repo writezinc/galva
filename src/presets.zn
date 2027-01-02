@@ -1,0 +1,620 @@
+# Ready-made animations. A preset adds ordinary keyframes, effects, masks,
+# animators and expressions to a layer at the playhead, so everything it made
+# can be changed afterwards. The easings at the end shape the way between
+# keyframes.
+use './catalog.zn' as cat
+use './model.zn' as m
+extern fn sqrt [float x] float
+
+pub int count = 49
+str preset_names = 'Fade in,Fade out,Fade in and out,Slide in from left,Slide in from right,Slide in from top,Slide in from bottom,Slide out to left,Slide out to right,Pop in,Pop out,Spin in,Drop and bounce,Zoom in,Blur in,Blur out,Wipe in,Iris in,Block dissolve,Unfold,Breathe,Float,Swing,Spin,Wiggle,Shake,Heartbeat,Blink,Typewriter,Fade up characters,Fade up words,Fade up lines,Slide up characters,Slide down words,Raining characters,Random fade,Tracking in,Blur in words,Scale pop,Spin in characters,Decoder,Slide out characters,Wave,Color sweep,Wiggly letters,Draw on,Stroke pulse,Burst,Spinner'
+ptr str name_table = null
+
+int now_layer = 0
+int now_part = 0
+float now_time = 0.0
+float now_fps = 30.0
+
+fn split_names [str list, int n] ptr str [
+    ptr str table = sys.alloc n
+    int i = 0
+    while [i lt n] [
+        table[i] = cat.item list, i
+        i = i add 1
+    ]
+    = table
+]
+
+# The text is borrowed.
+pub fn name [int i] str [
+    if [i lt 0 or i ge count] [ = '' ]
+    if [not name_table] [ name_table = split_names preset_names, count ]
+    = name_table[i]
+]
+
+pub fn group [int i] str [
+    if [i lt 20] [ = 'In and out' ]
+    if [i lt 28] [ = 'Loops' ]
+    if [i lt 45] [ = 'Text animation' ]
+    = 'Shape animation'
+]
+
+fn minus [float x] float [ = 0.0 sub x ]
+
+# The layer's own time, this many seconds after the playhead.
+fn when [float seconds] float [ = m.to_layer now_layer, [now_time add [seconds mul now_fps]] ]
+
+fn find [str key] int [ = m.prop now_layer, now_part, key ]
+
+fn put [str key, float seconds, float a, float b, float c, float d] int [
+    int p = find key
+    if [p lt 0] [ = 0 sub 1 ]
+    float t = when seconds
+    int i = m.add_key p, t
+    m.set p, t, a, b, c, d
+    = i
+]
+fn one [str key, float seconds, float a] int [ = put key, seconds, a, 0.0, 0.0, 0.0 ]
+
+# Eases the way from the keyframe at one time to the one at another.
+fn shape [str key, float from, float to, int which] int [
+    int p = find key
+    if [p lt 0] [ = 0 ]
+    int i = m.key_at p, [when from]
+    int j = m.key_at p, [when to]
+    if [i lt 0 or j lt 0] [ = 0 ]
+    if [i gt j] [
+        int swap = i
+        i = j
+        j = swap
+    ]
+    = ease_apply p, i, j, which
+]
+
+# From one number to another.
+fn go [str key, float from, float to, float a, float b, int which] int [
+    one key, from, a
+    one key, to, b
+    = shape key, from, to, which
+]
+
+arr float 4 was = [0.0, 0.0, 0.0, 0.0]
+# The value a property has at the playhead, into `was`.
+fn look [str key] float [
+    int p = find key
+    if [p lt 0] [ = 0.0 ]
+    m.sample p, [when 0.0]
+    was[0] = m.r0
+    was[1] = m.r1
+    was[2] = m.r2
+    was[3] = m.r3
+    = m.r0
+]
+
+fn go_scale [float from, float to, float a, float b, int which] int [
+    look 'scale'
+    arr float 4 s = was
+    put 'scale', from, [s[0] mul a], [s[1] mul a], [s[2] mul a], 0.0
+    put 'scale', to, [s[0] mul b], [s[1] mul b], [s[2] mul b], 0.0
+    = shape 'scale', from, to, which
+]
+
+# Moves by a part of the composition, from one offset to another.
+fn go_position [float from, float to, float ax, float ay, float bx, float by, int which] int [
+    if [m.layers[now_layer].separate] [
+        float x = look 'position_x'
+        float y = look 'position_y'
+        if [ax ne bx] [ go 'position_x', from, to, [x add ax], [x add bx], which ]
+        if [ay ne by] [ go 'position_y', from, to, [y add ay], [y add by], which ]
+        = 0
+    ]
+    look 'position'
+    arr float 4 s = was
+    put 'position', from, [s[0] add ax], [s[1] add ay], s[2], 0.0
+    put 'position', to, [s[0] add bx], [s[1] add by], s[2], 0.0
+    = shape 'position', from, to, which
+]
+
+fn words [str key, str text] int [
+    int p = find key
+    if [p lt 0] [ = 0 ]
+    = m.set_expr p, text, true
+]
+
+# Repeats the keyframes for ever.
+fn repeat [str key] int [ = words key, 'loopOut("cycle")' ]
+
+fn add_part [int space, str key, str label] bool [
+    int entry = cat.find_entry space, key
+    if [entry lt 0] [ = false ]
+    now_part = m.new_part now_layer, entry
+    if [now_part lt 0] [ = false ]
+    if [m.parts[now_part].name] [ sys.free m.parts[now_part].name ]
+    m.parts[now_part].name = m.own label
+    = true
+]
+fn set [str key, float a] int [
+    int p = find key
+    if [p lt 0] [ = 0 ]
+    = m.set p, [when 0.0], a, 0.0, 0.0, 0.0
+]
+fn set_two [str key, float a, float b] int [
+    int p = find key
+    if [p lt 0] [ = 0 ]
+    = m.set p, [when 0.0], a, b, 0.0, 0.0
+]
+
+# Which easing: places in `ease_names`.
+int e_linear = 0
+int e_easy = 1
+int e_out = 3
+int e_snappy = 6
+int e_expo_out = 7
+int e_expo_in = 8
+int e_back_out = 9
+int e_back_in = 10
+int e_bounce = 12
+
+fn transform_preset [int i] bool [
+    float w = m.comps[m.layers[now_layer].comp].w
+    float h = m.comps[m.layers[now_layer].comp].h
+    float o = look 'opacity'
+    if [i eq 0] [ go 'opacity', 0.0, 0.5, 0.0, o, e_easy ]
+    if [i eq 1] [ go 'opacity', 0.0, 0.5, o, 0.0, e_easy ]
+    if [i eq 2] [
+        float end = [m.layers[now_layer].last sub now_time] div now_fps
+        if [end lt 1.0] [ end = 1.0 ]
+        go 'opacity', 0.0, 0.5, 0.0, o, e_easy
+        go 'opacity', [end sub 0.5], end, o, 0.0, e_easy
+    ]
+    if [i eq 3] [ go_position 0.0, 0.8, [minus w], 0.0, 0.0, 0.0, e_expo_out ]
+    if [i eq 4] [ go_position 0.0, 0.8, w, 0.0, 0.0, 0.0, e_expo_out ]
+    if [i eq 5] [ go_position 0.0, 0.8, 0.0, [minus h], 0.0, 0.0, e_expo_out ]
+    if [i eq 6] [ go_position 0.0, 0.8, 0.0, h, 0.0, 0.0, e_expo_out ]
+    if [i eq 7] [ go_position 0.0, 0.6, 0.0, 0.0, [minus w], 0.0, e_expo_in ]
+    if [i eq 8] [ go_position 0.0, 0.6, 0.0, 0.0, w, 0.0, e_expo_in ]
+    if [i eq 9] [
+        go_scale 0.0, 0.5, 0.0, 1.0, e_back_out
+        go 'opacity', 0.0, 0.1, 0.0, o, e_linear
+    ]
+    if [i eq 10] [ go_scale 0.0, 0.4, 1.0, 0.0, e_back_in ]
+    if [i eq 11] [
+        float r = look 'rotation'
+        go 'rotation', 0.0, 0.8, [r sub 360.0], r, e_expo_out
+        go_scale 0.0, 0.8, 0.0, 1.0, e_expo_out
+    ]
+    if [i eq 12] [ go_position 0.0, 1.0, 0.0, [minus h], 0.0, 0.0, e_bounce ]
+    if [i eq 13] [
+        go_scale 0.0, 0.8, 1.6, 1.0, e_expo_out
+        go 'opacity', 0.0, 0.3, 0.0, o, e_easy
+    ]
+    if [i eq 14 or i eq 15] [
+        if [i eq 14] [ go 'opacity', 0.0, 0.4, 0.0, o, e_easy ]
+        else [ go 'opacity', 0.2, 0.6, o, 0.0, e_easy ]
+        if [not add_part cat.in_effect, 'blur', 'Blur preset'] [ = false ]
+        if [i eq 14] [ go 'amount', 0.0, 0.6, 60.0, 0.0, e_out ]
+        else [ go 'amount', 0.0, 0.6, 0.0, 60.0, e_expo_in ]
+    ]
+    if [i ge 16 and i le 18] [
+        str key = 'linear_wipe'
+        if [i eq 17] [ key = 'iris' ]
+        if [i eq 18] [ key = 'block_dissolve' ]
+        if [not add_part cat.in_effect, key, [name i]] [ = false ]
+        go 'done', 0.0, 0.8, 100.0, 0.0, e_easy
+        if [i eq 17] [ set 'invert', 1.0 ]
+    ]
+    if [i eq 19] [ = unfold [] ]
+    = true
+]
+
+# A mask that opens from the middle to both sides.
+fn unfold [] bool [
+    if [not add_part cat.in_mask, 'mask', 'Unfold'] [ = false ]
+    float w = m.layer_w now_layer
+    float h = m.layer_h now_layer
+    float x = w div 2.0
+    float y = 0.0
+    if [m.centered now_layer] [
+        x = 0.0
+        y = minus [h div 2.0]
+    ]
+    int p = find 'path'
+    int pass = 0
+    while [pass lt 2] [
+        float half = 0.0
+        float t = 0.0
+        if [pass eq 1] [
+            half = w div 2.0
+            t = 0.8
+        ]
+        int k = m.add_key p, [when t]
+        int slot = m.props[p].keys[k].path
+        m.size_path slot, 4
+        m.paths[slot].closed = true
+        m.set_point slot, 0, [x sub half], y, 0.0, 0.0, 0.0, 0.0
+        m.set_point slot, 1, [x add half], y, 0.0, 0.0, 0.0, 0.0
+        m.set_point slot, 2, [x add half], [y add h], 0.0, 0.0, 0.0, 0.0
+        m.set_point slot, 3, [x sub half], [y add h], 0.0, 0.0, 0.0, 0.0
+        pass = pass add 1
+    ]
+    shape 'path', 0.0, 0.8, e_expo_out
+    = true
+]
+
+fn loop_preset [int i] bool [
+    if [i eq 20] [
+        look 'scale'
+        arr float 4 s = was
+        go_scale 0.0, 1.5, 1.0, 1.06, e_easy
+        put 'scale', 3.0, s[0], s[1], s[2], 0.0
+        shape 'scale', 1.5, 3.0, e_easy
+        repeat 'scale'
+    ]
+    if [i eq 21] [
+        str key = 'position'
+        if [m.layers[now_layer].separate] [ key = 'position_y' ]
+        look key
+        arr float 4 s = was
+        go_position 0.0, 1.0, 0.0, 0.0, 0.0, [minus 24.0], e_easy
+        put key, 2.0, s[0], s[1], s[2], 0.0
+        shape key, 1.0, 2.0, e_easy
+        repeat key
+    ]
+    if [i eq 22] [
+        float r = look 'rotation'
+        go 'rotation', 0.0, 1.0, [r sub 12.0], [r add 12.0], e_easy
+        one 'rotation', 2.0, [r sub 12.0]
+        shape 'rotation', 1.0, 2.0, e_easy
+        repeat 'rotation'
+    ]
+    if [i eq 23] [
+        float r = look 'rotation'
+        go 'rotation', 0.0, 2.0, r, [r add 360.0], e_linear
+        words 'rotation', 'loopOut("offset")'
+    ]
+    if [i eq 24 or i eq 25] [
+        str text = 'wiggle(1.5, 30)'
+        if [i eq 25] [ text = 'wiggle(14, 12)' ]
+        if [m.layers[now_layer].separate] [
+            words 'position_x', text
+            words 'position_y', text
+        ] else [ words 'position', text ]
+        if [i eq 25] [ words 'rotation', 'wiggle(14, 1)' ]
+    ]
+    if [i eq 26] [
+        look 'scale'
+        arr float 4 s = was
+        arr float 6 at = [0.0, 0.12, 0.26, 0.4, 0.56, 1.1]
+        arr float 6 size = [1.0, 1.14, 1.0, 1.09, 1.0, 1.0]
+        int k = 0
+        while [k lt 6] [
+            put 'scale', at[k], [s[0] mul size[k]], [s[1] mul size[k]], [s[2] mul size[k]], 0.0
+            if [k gt 0] [ shape 'scale', at[k sub 1], at[k], e_easy ]
+            k = k add 1
+        ]
+        repeat 'scale'
+    ]
+    if [i eq 27] [
+        float o = look 'opacity'
+        one 'opacity', 0.0, o
+        one 'opacity', 0.5, 0.0
+        one 'opacity', 1.0, o
+        ease_apply [find 'opacity'], [m.key_at [find 'opacity'], [when 0.0]], [m.key_at [find 'opacity'], [when 1.0]], 14
+        repeat 'opacity'
+    ]
+    = true
+]
+
+# Letters appear one after the other.
+fn sweep [float seconds] int [ = go 'start', 0.0, seconds, 0.0, 100.0, e_linear ]
+# The same as a soft wave.
+fn wave_in [float seconds] int [
+    set 'shape', 1.0
+    = go 'offset', 0.0, seconds, [minus 100.0], 100.0, e_linear
+]
+
+fn text_preset [int i] bool [
+    if [i eq 40] [ = decoder [] ]
+    if [not add_part cat.in_animator, 'animator', [name i]] [ = false ]
+    float size = m.props[m.prop now_layer, [0 sub 1], 'size'].v[0]
+    if [i ge 28 and i le 31] [
+        set 'opacity', 0.0
+        if [i ge 30] [ set 'by', [i sub 29] ]
+        if [i eq 28] [
+            set 'smooth', 0.0
+            int p = m.prop now_layer, [0 sub 1], 'source'
+            m.sample p, [when 0.0]
+            int letters = str.len m.r_words
+            float long = letters div 12.0
+            if [long lt 0.2] [ long = 0.2 ]
+            sweep long
+        ] else [ sweep 1.5 ]
+    ]
+    if [i eq 32] [
+        set 'opacity', 0.0
+        set_two 'position', 0.0, size
+        set 'ease_low', 50.0
+        wave_in 1.2
+    ]
+    if [i eq 33] [
+        set 'opacity', 0.0
+        set 'by', 1.0
+        set_two 'position', 0.0, [minus size]
+        wave_in 1.2
+    ]
+    if [i eq 34] [
+        set 'opacity', 0.0
+        set 'random', 1.0
+        float h = m.comps[m.layers[now_layer].comp].h
+        set_two 'position', 0.0, [minus h]
+        wave_in 2.0
+    ]
+    if [i eq 35] [
+        set 'opacity', 0.0
+        set 'random', 1.0
+        sweep 1.5
+    ]
+    if [i eq 36] [
+        go 'tracking', 0.0, 1.5, [minus 20.0], 40.0, e_out
+        go 'opacity', 0.0, 0.5, 0.0, 100.0, e_easy
+    ]
+    if [i eq 37] [
+        set 'by', 1.0
+        set 'opacity', 0.0
+        set 'blur', 30.0
+        set_two 'scale', 130.0, 130.0
+        wave_in 1.5
+    ]
+    if [i eq 38] [
+        # Up to a little too large, then back.
+        set 'by', 0.0
+        set_two 'scale', 0.0, 0.0
+        go 'start', 0.0, 1.2, 0.0, 100.0, e_out
+        now_part = 0 sub 1
+        if [not add_part cat.in_animator, 'animator', 'Overshoot'] [ = false ]
+        set 'shape', 3.0
+        set_two 'scale', 125.0, 125.0
+        set 'end', 25.0
+        go 'offset', 0.0, 1.5, [minus 25.0], 100.0, e_out
+    ]
+    if [i eq 39] [
+        set 'opacity', 0.0
+        set 'rotation', [minus 180.0]
+        set_two 'scale', 0.0, 0.0
+        wave_in 1.5
+    ]
+    if [i eq 41] [
+        set 'opacity', 0.0
+        set 'shape', 2.0
+        set_two 'position', 0.0, [minus size]
+        go 'offset', 0.0, 1.2, [minus 100.0], 100.0, e_linear
+    ]
+    if [i eq 42] [
+        set 'shape', 5.0
+        set 'end', 40.0
+        set_two 'position', 0.0, [minus [size div 2.0]]
+        go 'offset', 0.0, 2.0, [minus 40.0], 100.0, e_linear
+        repeat 'offset'
+    ]
+    if [i eq 43] [
+        set 'by', 1.0
+        set 'shape', 3.0
+        set 'end', 25.0
+        set 'fill_on', 1.0
+        go 'offset', 0.0, 2.0, [minus 25.0], 100.0, e_linear
+    ]
+    if [i eq 44] [
+        set 'wiggles', 2.0
+        set_two 'position', 0.0, 20.0
+        set 'rotation', 8.0
+    ]
+    = true
+]
+
+fn decoder [] bool [
+    str number = float.str [now_time div now_fps]
+    str a = str.concat 'let done = Math.floor(Math.max(0, time - ', number
+    str b = str.concat a, ') * 20);
+let set = "ABCDEFGHKLMNPRSTUVXYZ0123456789";
+let shown = value.substring(0, done);
+for (let i = done; i < value.length; i++) {
+  if (value[i] == " " || value[i] == "\\n") { shown += value[i]; }
+  else { shown += set[Math.floor(random(set.length))]; }
+}
+shown'
+    words 'source', b
+    sys.free number
+    sys.free a
+    sys.free b
+    = true
+]
+
+fn shape_preset [int i] bool [
+    int k = 0
+    int done = 0
+    while [k lt m.layers[now_layer].parts] [
+        now_part = m.layers[now_layer].part[k]
+        k = k add 1
+        if [m.part_space now_part ne cat.in_shape] [ continue ]
+        done = done add 1
+        bool lined = [look 'stroke_on'] gt 0.5
+        if [i ne 47 and not lined] [
+            # A shape that is only filled turns into its outline.
+            look 'fill'
+            arr float 4 c = was
+            m.set [find 'stroke'], [when 0.0], c[0], c[1], c[2], c[3]
+            set 'stroke_on', 1.0
+            if [i ne 46] [ set 'fill_kind', 0.0 ]
+        ]
+        if [i eq 45] [ go 'trim_end', 0.0, 1.2, 0.0, 100.0, e_easy ]
+        if [i eq 46] [
+            float w = look 'stroke_width'
+            go 'stroke_width', 0.0, 0.5, w, [w mul 2.5], e_easy
+            one 'stroke_width', 1.0, w
+            shape 'stroke_width', 0.5, 1.0, e_easy
+            repeat 'stroke_width'
+        ]
+        if [i eq 47] [
+            float far = m.comps[m.layers[now_layer].comp].h mul 0.35
+            set 'copies', 10.0
+            set 'copy_rotation', 36.0
+            set_two 'copy_position', 0.0, 0.0
+            float x = look 'anchor'
+            float y = was[1]
+            put 'anchor', 0.0, x, y, 0.0, 0.0
+            put 'anchor', 1.0, x, [y add far], 0.0, 0.0
+            shape 'anchor', 0.0, 1.0, e_expo_out
+            look 'scale'
+            arr float 4 s = was
+            put 'scale', 0.0, 0.0, 0.0, 0.0, 0.0
+            put 'scale', 0.4, s[0], s[1], 0.0, 0.0
+            shape 'scale', 0.0, 0.4, e_expo_out
+            float o = look 'opacity'
+            go 'opacity', 0.6, 1.0, o, 0.0, e_easy
+        ]
+        if [i eq 48] [
+            set 'trim_end', 30.0
+            words 'trim_offset', 'time * 360'
+            words 'trim_end', '30 + 25 * Math.sin(time * 3)'
+        ]
+    ]
+    = done gt 0
+]
+
+# Adds a preset to a layer, starting at a time of the composition in frames.
+# False when it does not fit this kind of layer.
+pub fn apply [int i, int l, float t] bool [
+    if [i lt 0 or i ge count or l lt 0 or l ge m.layer_count] [ = false ]
+    if [not m.layers[l].used] [ = false ]
+    int kind = m.layers[l].kind
+    if [kind eq m.l_audio] [ = false ]
+    if [[m.looks_on kind]] [
+        # A camera only moves and turns.
+        bool turns = [i ge 3 and i le 8] or i eq 12 or [i ge 21 and i le 25]
+        if [not turns] [ = false ]
+    ]
+    if [i ge 28 and i le 44 and kind ne m.l_text] [ = false ]
+    if [i ge 45 and kind ne m.l_shape] [ = false ]
+    if [kind eq m.l_null and i ge 14 and i le 19] [ = false ]
+    now_layer = l
+    now_part = 0 sub 1
+    now_time = t
+    now_fps = m.comps[m.layers[l].comp].fps
+    if [i lt 20] [ = transform_preset i ]
+    if [i lt 28] [ = loop_preset i ]
+    if [i lt 45] [ = text_preset i ]
+    = shape_preset i
+]
+
+# Easings.
+
+pub int ease_count = 15
+str easing_names = 'Linear,Easy ease,Ease in,Ease out,Fast in and slow out,Smooth,Snappy,Expo out,Expo in,Back out,Back in,Back in and out,Bounce,Spring,Hold'
+ptr str ease_table = null
+
+pub fn ease_name [int which] str [
+    if [which lt 0 or which ge ease_count] [ = '' ]
+    if [not ease_table] [ ease_table = split_names easing_names, ease_count ]
+    = ease_table[which]
+]
+
+# The two handles of an easing as a curve from (0, 0) to (1, 1), for drawing
+# it. False for hold, bounce and spring, which are not such a curve.
+pub arr float 4 ease_curve = [0.0, 0.0, 1.0, 1.0]
+fn curve [float a, float b, float c, float d] bool [
+    ease_curve[0] = a
+    ease_curve[1] = b
+    ease_curve[2] = c
+    ease_curve[3] = d
+    = true
+]
+pub fn ease_shape [int which] bool [
+    float third = 1.0 div 3.0
+    if [which eq 1] [ = curve third, 0.0, [1.0 sub third], 1.0 ]
+    if [which eq 2] [ = curve 0.42, 0.0, 1.0, 1.0 ]
+    if [which eq 3] [ = curve 0.0, 0.0, 0.58, 1.0 ]
+    if [which eq 4] [ = curve 0.4, 0.0, 0.2, 1.0 ]
+    if [which eq 5] [ = curve 0.65, 0.0, 0.35, 1.0 ]
+    if [which eq 6] [ = curve 0.85, 0.0, 0.15, 1.0 ]
+    if [which eq 7] [ = curve 0.16, 1.0, 0.3, 1.0 ]
+    if [which eq 8] [ = curve 0.7, 0.0, 0.84, 0.0 ]
+    if [which eq 9] [ = curve 0.34, 1.56, 0.64, 1.0 ]
+    if [which eq 10] [ = curve 0.36, 0.0, 0.66, [minus 0.56] ]
+    if [which eq 11] [ = curve 0.68, [minus 0.6], 0.32, 1.6 ]
+    curve third, third, [1.0 sub third], [1.0 sub third]
+    = which eq 0
+]
+
+# How much longer a curved way between two keyframes is than the straight one.
+fn detour [int p, int i] float [
+    if [m.kind_of p ne cat.t_point] [ = 1.0 ]
+    bool bent = false
+    float straight = 0.0
+    int d = 0
+    while [d lt 3 and d lt m.dims_of p] [
+        if [m.props[p].keys[i].tan_out[d] ne 0.0 or m.props[p].keys[i add 1].tan_in[d] ne 0.0] [ bent = true ]
+        float step = m.props[p].keys[i add 1].v[d] sub m.props[p].keys[i].v[d]
+        straight = straight add [step mul step]
+        d = d add 1
+    ]
+    if [not bent or straight eq 0.0] [ = 1.0 ]
+    float long = 0.0
+    m.motion_point p, i, 0.0
+    arr float 3 last = m.on_path
+    int k = 1
+    while [k le 64] [
+        m.motion_point p, i, [k div 64.0]
+        float x = m.on_path[0] sub last[0]
+        float y = m.on_path[1] sub last[1]
+        float z = m.on_path[2] sub last[2]
+        long = long add sqrt [[x mul x] add [y mul y] add [z mul z]]
+        last = m.on_path
+        k = k add 1
+    ]
+    = long div sqrt straight
+]
+
+# Shapes the way from keyframe i to keyframe j of a property, and every
+# keyframe between them. False when it can not be eased.
+pub fn ease_apply [int p, int i, int j, int which] bool [
+    if [p lt 0 or i lt 0 or i ge j or which lt 0 or which ge ease_count] [ = false ]
+    if [j ge m.props[p].count] [ = false ]
+    if [not cat.blends [m.kind_of p]] [ = false ]
+    bool curved = ease_shape which
+    arr float 4 c = ease_curve
+    while [i lt j] [
+        int k = i add 1
+        int out = m.k_linear
+        int in = m.k_linear
+        if [curved and which gt 0] [
+            out = m.k_bezier
+            in = m.k_bezier
+            float before = c[0]
+            float after = 1.0 sub c[2]
+            # A handle of no length has no speed; use a very short one.
+            if [before lt 0.001] [ before = 0.001 ]
+            if [after lt 0.001] [ after = 0.001 ]
+            float long = m.props[p].keys[k].t sub m.props[p].keys[i].t
+            float way = detour p, i
+            float leave = c[1] div [before mul long] mul way
+            float arrive = [1.0 sub c[3]] div [after mul long] mul way
+            m.props[p].keys[i].out_ease = before
+            m.props[p].keys[k].in_ease = after
+            int d = 0
+            while [d lt 4] [
+                float step = m.props[p].keys[k].v[d] sub m.props[p].keys[i].v[d]
+                if [m.kind_of p eq cat.t_path] [ step = 1.0 ]
+                m.props[p].keys[i].out_speed[d] = step mul leave
+                m.props[p].keys[k].in_speed[d] = step mul arrive
+                d = d add 1
+            ]
+        ]
+        if [which eq 12] [ out = m.k_bounce ]
+        if [which eq 13] [ out = m.k_spring ]
+        if [which eq 14] [ out = m.k_hold ]
+        m.props[p].keys[i].out_kind = out
+        m.props[p].keys[k].in_kind = in
+        i = i add 1
+    ]
+    = true
+]

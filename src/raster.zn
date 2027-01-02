@@ -1,0 +1,999 @@
+# From outlines to pixels: how much of every pixel a shape covers, soft edges,
+# and painting colour through that coverage onto a picture.
+#
+# Coverage is one int a pixel, 0 to 8192. Everything works inside a window in
+# pixels; nothing outside costs anything.
+use './outline.zn' as o
+use './pix.zn' as pix
+link 'cairo'
+link 'm'
+extern fn sqrt [float x] float
+extern fn floor [float x] float
+extern fn memset [ptr int to, int byte, long n] ptr int
+extern fn cairo_image_surface_create_for_data [ptr int data, int format, int width, int height, int stride] ptr char
+extern fn cairo_surface_destroy [ptr char surface] int
+extern fn cairo_surface_flush [ptr char surface] int
+extern fn cairo_create [ptr char surface] ptr char
+extern fn cairo_destroy [ptr char ctx] int
+extern fn cairo_set_matrix [ptr char ctx, ptr float matrix] int
+extern fn cairo_new_path [ptr char ctx] int
+extern fn cairo_new_sub_path [ptr char ctx] int
+extern fn cairo_close_path [ptr char ctx] int
+extern fn cairo_move_to [ptr char ctx, float x, float y] int
+extern fn cairo_line_to [ptr char ctx, float x, float y] int
+extern fn cairo_curve_to [ptr char ctx, float ax, float ay, float bx, float by, float x, float y] int
+extern fn cairo_set_line_width [ptr char ctx, float width] int
+extern fn cairo_set_line_cap [ptr char ctx, int cap] int
+extern fn cairo_set_line_join [ptr char ctx, int join] int
+extern fn cairo_set_miter_limit [ptr char ctx, float limit] int
+extern fn cairo_set_dash [ptr char ctx, ptr float dashes, int count, float offset] int
+extern fn cairo_set_tolerance [ptr char ctx, float tolerance] int
+extern fn cairo_set_antialias [ptr char ctx, int antialias] int
+extern fn cairo_stroke [ptr char ctx] int
+
+# The window: pixels from (wx, wy) on, w wide and h high.
+pub int wx = 0
+pub int wy = 0
+pub int w = 0
+pub int h = 0
+
+# Signed area of every pixel and what it passes on to its right neighbours,
+# 2^20 for a whole pixel, two columns wider than the window.
+ptr int cells = null
+int cell_room = 0
+float whole = 1048576.0
+
+# Coverage of the last fill and the last stroke.
+pub ptr int cover = null
+pub ptr int edge = null
+int cover_room = 0
+int edge_room = 0
+
+fn room_for [ptr int old, int have, int need] ptr int [
+    if [need le have] [ = old ]
+    if [old] [ sys.free old ]
+    ptr int fresh = sys.alloc need
+    = fresh
+]
+
+pub fn window [int x0, int y0, int x1, int y1] bool [
+    wx = x0
+    wy = y0
+    w = x1 sub x0
+    h = y1 sub y0
+    = w gt 0 and h gt 0
+]
+
+# The window that holds the current bounds of the outlines and lies inside the
+# rectangle. False when nothing is left.
+pub fn window_around [float extra, int x0, int y0, int x1, int y1] bool [
+    if [not o.has_bounds []] [
+        w = 0
+        h = 0
+        = false
+    ]
+    float a = o.within [floor [o.left sub extra]], x0, x1
+    float b = o.within [floor [o.top sub extra]], y0, y1
+    float c = o.within [floor [o.right add extra] add 1.0], x0, x1
+    float d = o.within [floor [o.bottom add extra] add 1.0], y0, y1
+    = window [a as int], [b as int], [c as int], [d as int]
+]
+
+# Filling. Each edge adds the area to its right within its rows; adding up a
+# row from the left then gives the exact coverage of every pixel.
+
+pub fn start_fill [] int [
+    int need = [w add 2] mul h
+    cells = room_for cells, cell_room, need
+    if [need gt cell_room] [ cell_room = need ]
+    memset cells, 0, [need mul 4]
+    = 0
+]
+
+fn line [float x0, float y0, float x1, float y1] int [
+    float sign = whole
+    float high = h
+    float wide = w
+    if [y0 eq y1] [ = 0 ]
+    if [y0 gt y1] [
+        float swap = x0
+        x0 = x1
+        x1 = swap
+        swap = y0
+        y0 = y1
+        y1 = swap
+        sign = 0.0 sub whole
+    ]
+    if [y1 le 0.0 or y0 ge high] [ = 0 ]
+    if [x0 ge wide and x1 ge wide] [ = 0 ]
+    float slope = [x1 sub x0] div [y1 sub y0]
+    if [y0 lt 0.0] [
+        x0 = x0 sub [y0 mul slope]
+        y0 = 0.0
+    ]
+    if [y1 gt high] [
+        x1 = x0 add [[high sub y0] mul slope]
+        y1 = high
+    ]
+    # Left of the window only the height counts, right of it nothing.
+    if [x0 le 0.0 and x1 le 0.0] [
+        x0 = 0.0
+        x1 = 0.0
+        slope = 0.0
+    ] else [
+        if [[x0 lt 0.0] ne [x1 lt 0.0]] [ = split x0, y0, x1, y1, 0.0, sign ]
+    ]
+    if [x0 ge wide and x1 ge wide] [ = 0 ]
+    if [[x0 gt wide] ne [x1 gt wide]] [ = split x0, y0, x1, y1, wide, sign ]
+    ptr int c = cells
+    int stride = w add 2
+    int row = y0 as int
+    float y = y0
+    float x = x0
+    int at = row mul stride
+    while [y lt y1] [
+        float below = row add 1
+        if [below gt y1] [ below = y1 ]
+        float tall = below sub y
+        float next = x add [slope mul tall]
+        if [below eq y1] [ next = x1 ]
+        float d = tall mul sign
+        float a = x
+        float b = next
+        if [a gt b] [
+            a = next
+            b = x
+        ]
+        if [a lt 0.0] [ a = 0.0 ]
+        if [b gt wide] [ b = wide ]
+        int first = a as int
+        int last = b as int
+        if [first eq last or b eq [first add 1]] [
+            float mid = [a add b] mul 0.5 sub first
+            int all = d as int
+            int right = [d mul mid] as int
+            c[at add first] = c[at add first] add all sub right
+            c[at add first add 1] = c[at add first add 1] add right
+        ] else [
+            # Across several columns: a triangle, trapezoids and a triangle.
+            float step = d div [b sub a]
+            float part = first add 1.0 sub a
+            float before = 0.5 mul step mul part mul part
+            int given = before as int
+            int sum = given
+            c[at add first] = c[at add first] add given
+            float slab = step mul [part add 0.5]
+            float reached = slab
+            int k = first add 1
+            while [k lt last] [
+                # Coverage of column k so far, less what is passed on already.
+                int upto = reached as int
+                c[at add k] = c[at add k] add upto sub sum
+                sum = upto
+                reached = reached add step
+                k = k add 1
+            ]
+            float rest = b sub last
+            int upto = [d sub [0.5 mul step mul rest mul rest]] as int
+            int all = d as int
+            if [rest gt 0.0] [
+                c[at add last] = c[at add last] add upto sub sum
+                c[at add last add 1] = c[at add last add 1] add all sub upto
+            ] else [ c[at add last] = c[at add last] add all sub sum ]
+        ]
+        x = next
+        y = below
+        row = row add 1
+        at = at add stride
+    ]
+    = 0
+]
+
+# Cuts an edge where it leaves the window sideways.
+fn split [float x0, float y0, float x1, float y1, float x, float sign] int [
+    float y = y0 add [[x sub x0] div [x1 sub x0] mul [y1 sub y0]]
+    if [y lt y0] [ y = y0 ]
+    if [y gt y1] [ y = y1 ]
+    if [sign lt 0.0] [
+        line x, y, x0, y0
+        = line x1, y1, x, y
+    ]
+    line x0, y0, x, y
+    = line x, y, x1, y1
+]
+
+# Adds contours c0 to c1 (without c1) moved by m, which leads to pixels.
+pub fn add_fill [ptr o.Shape s, ptr float m, int c0, int c1] int [
+    float m0 = m[0]
+    float m1 = m[1]
+    float m2 = m[2]
+    float m3 = m[3]
+    float m4 = m[4] sub wx
+    float m5 = m[5] sub wy
+    ptr float d = s.d
+    while [c0 lt c1] [
+        int first = s.first[c0]
+        int n = s.first[c0 add 1] sub first
+        int i = 0
+        if [n gt 1] [
+            int at = first mul 6
+            float x = d[at]
+            float y = d[at add 1]
+            float ax = m0 mul x add [m2 mul y] add m4
+            float ay = m1 mul x add [m3 mul y] add m5
+            float hx = m0 mul d[at add 4] add [m2 mul d[at add 5]]
+            float hy = m1 mul d[at add 4] add [m3 mul d[at add 5]]
+            float sx = ax
+            float sy = ay
+            int last = n
+            if [not s.closed[c0]] [ last = n sub 1 ]
+            while [i lt last] [
+                at = at add 6
+                if [i eq n sub 1] [ at = first mul 6 ]
+                x = d[at]
+                y = d[at add 1]
+                float ix = d[at add 2]
+                float iy = d[at add 3]
+                float bx = m0 mul x add [m2 mul y] add m4
+                float by = m1 mul x add [m3 mul y] add m5
+                float jx = m0 mul ix add [m2 mul iy]
+                float jy = m1 mul ix add [m3 mul iy]
+                if [hx eq 0.0 and hy eq 0.0 and jx eq 0.0 and jy eq 0.0] [ line ax, ay, bx, by ]
+                else [ bend ax, ay, [ax add hx], [ay add hy], [bx add jx], [by add jy], bx, by ]
+                ax = bx
+                ay = by
+                hx = m0 mul d[at add 4] add [m2 mul d[at add 5]]
+                hy = m1 mul d[at add 4] add [m3 mul d[at add 5]]
+                i = i add 1
+            ]
+            if [not s.closed[c0]] [ line ax, ay, sx, sy ]
+        ]
+        c0 = c0 add 1
+    ]
+    = 0
+]
+
+# A curve in short lines that stay within 1/30 of a pixel.
+fn bend [float ax, float ay, float bx, float by, float cx, float cy, float ex, float ey] int [
+    float lo = o.least [o.least ay, by], [o.least cy, ey]
+    float hi = o.most [o.most ay, by], [o.most cy, ey]
+    if [hi le 0.0 or lo ge h] [ = 0 ]
+    if [o.least [o.least ax, bx], [o.least cx, ex] ge w] [ = 0 ]
+    if [o.most [o.most ax, bx], [o.most cx, ex] le 0.0] [ = line ax, ay, ex, ey ]
+    float ux = ax sub bx sub bx add cx
+    float uy = ay sub by sub by add cy
+    float vx = bx sub cx sub cx add ex
+    float vy = by sub cy sub cy add ey
+    float worst = o.most [ux mul ux add [uy mul uy]], [vx mul vx add [vy mul vy]]
+    float want = sqrt [sqrt worst mul 22.0]
+    int n = [o.within want, 0.0, 1000.0] as int add 1
+    float step = 1.0 div n
+    float x = ax
+    float y = ay
+    int i = 1
+    while [i lt n] [
+        float u = step mul i
+        float t = 1.0 sub u
+        float p = t mul t mul t
+        float q = 3.0 mul t mul t mul u
+        float r = 3.0 mul t mul u mul u
+        float s = u mul u mul u
+        float nx = p mul ax add [q mul bx] add [r mul cx] add [s mul ex]
+        float ny = p mul ay add [q mul by] add [r mul cy] add [s mul ey]
+        line x, y, nx, ny
+        x = nx
+        y = ny
+        i = i add 1
+    ]
+    = line x, y, ex, ey
+]
+
+# Or it is a hole, by the number of times it winds around.
+pub bool open_twice = false
+fn fold_up [ptr int to, int at, ptr int c, int from, int n] int [
+    int sum = 0
+    int x = 0
+    while [x lt n] [
+        sum = sum add c[from add x]
+        int v = sum
+        if [v lt 0] [ v = 0 sub v ]
+        v = v band 2097151
+        if [v gt 1048576] [ v = 2097152 sub v ]
+        to[at add x] = [v add 64] shr 7
+        x = x add 1
+    ]
+    = 0
+]
+
+fn add_up [ptr int to, int at, ptr int c, int from, int n] int [
+    int sum = 0
+    int x = 0
+    while [x lt n] [
+        sum = sum add c[from add x]
+        to[at add x] = sum
+        x = x add 1
+    ]
+    x = 0
+    while [x lt n] [
+        int v = to[at add x]
+        if [v lt 0] [ v = 0 sub v ]
+        if [v gt 1048576] [ v = 1048576 ]
+        to[at add x] = [v add 64] shr 7
+        x = x add 1
+    ]
+    = 0
+]
+
+# Adds the rows up into `cover`. What winds around twice counts once, or not at
+# all with `open_twice`.
+pub fn end_fill [] int [
+    int need = w mul h
+    cover = room_for cover, cover_room, need
+    if [need gt cover_room] [ cover_room = need ]
+    ptr int c = cells
+    ptr int out = cover
+    int width = w
+    int y = 0
+    while [y lt h] [
+        if [open_twice] [ fold_up out, [y mul width], c, [y mul [width add 2]], width ]
+        else [ add_up out, [y mul width], c, [y mul [width add 2]], width ]
+        y = y add 1
+    ]
+    = 0
+]
+
+# A stroke that comes as an outline to fill. Before the fill it goes with.
+pub fn stroke_outline [ptr o.Shape s, ptr float m] int [
+    start_fill []
+    add_fill s, m, 0, s.count
+    end_fill []
+    ptr int swap = cover
+    cover = edge
+    edge = swap
+    int room = cover_room
+    cover_room = edge_room
+    edge_room = room
+    = 0
+]
+
+# Strokes. Cairo knows caps, joins and dashes; four rows for each row of pixels
+# make up for its coarse steps between rows.
+ptr int sheet = null
+int sheet_room = 0
+ptr float device = null
+ptr float dashes = null
+
+# The matrix also scales the width. Joins: 0 sharp, 1 round, 2 bevel; ends:
+# 0 flat, 1 round, 2 square. Lands in `edge`.
+pub fn stroke [ptr o.Shape s, ptr float m, float width, int cap, int join, float dash, float gap, float offset] int [
+    int need = w mul h
+    edge = room_for edge, edge_room, need
+    if [need gt edge_room] [ edge_room = need ]
+    if [not device] [
+        device = sys.alloc 6
+        dashes = sys.alloc 2
+    ]
+    int across = [w add 3] div 4
+    need = across mul h mul 4
+    sheet = room_for sheet, sheet_room, need
+    if [need gt sheet_room] [ sheet_room = need ]
+    memset sheet, 0, [need mul 4]
+    float det = m[0] mul m[3] sub [m[1] mul m[2]]
+    float scale = o.stretch m
+    if [o.size_of det gt 0.0000000001 and width mul scale gt 0.0001 and scale gt 0.0 and scale lt 1000000.0] [
+        # Format 2 is one byte of coverage a pixel.
+        ptr char surface = cairo_image_surface_create_for_data sheet, 2, w, [h mul 4], [across mul 4]
+        ptr char ctx = cairo_create surface
+        device[0] = m[0]
+        device[1] = m[1] mul 4.0
+        device[2] = m[2]
+        device[3] = m[3] mul 4.0
+        device[4] = m[4] sub wx
+        device[5] = [m[5] sub wy] mul 4.0
+        cairo_set_matrix ctx, device
+        cairo_set_antialias ctx, 6
+        cairo_set_tolerance ctx, 0.05
+        cairo_set_line_width ctx, width
+        cairo_set_line_cap ctx, cap
+        cairo_set_line_join ctx, join
+        cairo_set_miter_limit ctx, 10.0
+        if [dash gt 0.0 and gap le 0.0] [ gap = dash ]
+        if [cap eq 0 and dash le 0.0] [ gap = 0.0 ]
+        # Finer than a pixel, or endlessly many, is only noise and takes forever.
+        bool broken = gap gt 0.0 and [dash add gap] mul scale gt 0.25
+        if [broken] [ broken = [o.total s] div [dash add gap] lt 20000.0 ]
+        if [broken] [
+            dashes[0] = dash
+            dashes[1] = gap
+            float turn = offset div [dash add gap]
+            turn = turn sub floor turn
+            cairo_set_dash ctx, dashes, 2, [turn mul [dash add gap]]
+        ]
+        trace ctx, s
+        cairo_stroke ctx
+        cairo_destroy ctx
+        cairo_surface_flush surface
+        cairo_surface_destroy surface
+    ]
+    = gather across
+]
+
+fn trace [ptr char ctx, ptr o.Shape s] int [
+    cairo_new_path ctx
+    ptr float d = s.d
+    int c = 0
+    while [c lt s.count] [
+        int first = s.first[c]
+        int n = s.first[c add 1] sub first
+        int at = first mul 6
+        if [n gt 1] [
+            cairo_move_to ctx, d[at], d[at add 1]
+            int i = 1
+            int last = n
+            if [s.closed[c]] [ last = n add 1 ]
+            while [i lt last] [
+                int from = at
+                at = [first add [i mod n]] mul 6
+                float ax = d[from add 4]
+                float ay = d[from add 5]
+                float bx = d[at add 2]
+                float by = d[at add 3]
+                float x = d[at]
+                float y = d[at add 1]
+                bool line = ax eq 0.0 and ay eq 0.0 and bx eq 0.0 and by eq 0.0
+                if [line] [ if [i lt n] [ cairo_line_to ctx, x, y ] ]
+                else [ cairo_curve_to ctx, [d[from] add ax], [d[from add 1] add ay], [x add bx], [y add by], x, y ]
+                i = i add 1
+            ]
+            if [s.closed[c]] [ cairo_close_path ctx ]
+        ]
+        c = c add 1
+    ]
+    = 0
+]
+
+# Four rows of bytes to one of `edge`.
+fn gather [int across] int [
+    ptr int out = edge
+    ptr int from = sheet
+    int width = w
+    int row = 0
+    while [row lt h] [
+        int a = row mul 4 mul across
+        int b = a add across
+        int c = b add across
+        int d = c add across
+        int to = row mul width
+        int full = width div 4
+        int k = 0
+        while [k lt full] [
+            int p = from[a add k]
+            int q = from[b add k]
+            int r = from[c add k]
+            int s = from[d add k]
+            # Two bytes in each half, so both can be added at once.
+            int even = [p band 16711935] add [q band 16711935] add [r band 16711935] add [s band 16711935]
+            int odd = [[p shr 8] band 16711935] add [[q shr 8] band 16711935] add [[r shr 8] band 16711935] add [[s shr 8] band 16711935]
+            int at = to add [k mul 4]
+            out[at] = [[even band 65535] mul 8224 add 512] shr 10
+            out[at add 1] = [[odd band 65535] mul 8224 add 512] shr 10
+            out[at add 2] = [[[even shr 16] band 65535] mul 8224 add 512] shr 10
+            out[at add 3] = [[[odd shr 16] band 65535] mul 8224 add 512] shr 10
+            k = k add 1
+        ]
+        int x = full mul 4
+        while [x lt width] [
+            int shift = [x sub [full mul 4]] mul 8
+            int sum = [[from[a add full] shr shift] band 255] add [[from[b add full] shr shift] band 255] add [[from[c add full] shr shift] band 255] add [[from[d add full] shr shift] band 255]
+            out[to add x] = [sum mul 8224 add 512] shr 10
+            x = x add 1
+        ]
+        row = row add 1
+    ]
+    = 0
+]
+
+# Blur. Three boxes in a row are close to a bell curve; their edges count in
+# part, so any amount works and a growing one glides.
+ptr float column = null
+int column_room = 0
+ptr int swap_sheet = null
+int swap_room = 0
+int fine = 6
+
+# How far a blur reaches, in pixels.
+pub fn blur_reach [float sigma] int [
+    if [not [sigma gt 0.0]] [ = 0 ]
+    float r = 0.5 mul [sqrt [4.0 mul sigma mul sigma add 1.0]] sub 0.5
+    = [r as int] mul 3 add 3
+]
+
+pub fn blur [ptr int d, int width, int height, float sigma] int [
+    if [not [sigma gt 0.02]] [ = 0 ]
+    int n = width mul height
+    swap_sheet = room_for swap_sheet, swap_room, n
+    if [n gt swap_room] [ swap_room = n ]
+    if [width gt column_room] [
+        if [column] [ sys.free column ]
+        column = sys.alloc width
+        column_room = width
+    ]
+    float part = sigma mul sigma div 3.0
+    float r = floor [0.5 mul [sqrt [12.0 mul part add 1.0]] sub 0.5]
+    float edge_part = [2.0 mul r add 1.0] mul [r mul [r add 1.0] sub [3.0 mul part]] div [6.0 mul [part sub [[r add 1.0] mul [r add 1.0]]]]
+    int k = 0
+    while [k lt n] [
+        d[k] = d[k] shl 6
+        k = k add 1
+    ]
+    int reach = r as int
+    float one = 1.0 div [2.0 mul r add 1.0 add [2.0 mul edge_part]]
+    int pass = 0
+    ptr int a = d
+    ptr int b = swap_sheet
+    while [pass lt 6] [
+        if [pass lt 3] [ across a, b, width, height, reach, one, edge_part ]
+        else [ down a, b, width, height, reach, one, edge_part ]
+        ptr int t = a
+        a = b
+        b = t
+        pass = pass add 1
+    ]
+    k = 0
+    while [k lt n] [
+        d[k] = [d[k] add 32] shr 6
+        k = k add 1
+    ]
+    = 0
+]
+
+# Rows with nothing around them, so the sums need no special cases.
+ptr int padded = null
+ptr int sums = null
+int padded_room = 0
+
+fn across [ptr int from, ptr int to, int width, int height, int r, float one, float part] int [
+    int long = width add [2 mul r] add 2
+    if [long gt padded_room] [
+        if [padded] [
+            sys.free padded
+            sys.free sums
+        ]
+        padded = sys.alloc long
+        sums = sys.alloc long
+        padded_room = long
+    ]
+    memset padded, 0, [long mul 4]
+    int y = 0
+    while [y lt height] [
+        across_row from, [y mul width], to, padded, sums, width, r, one, [one mul part]
+        y = y add 1
+    ]
+    = 0
+]
+
+fn across_row [ptr int from, int row, ptr int to, ptr int p, ptr int s, int n, int r, float one, float rim] int [
+    int x = 0
+    int lead = r add 1
+    while [x lt n] [
+        p[lead add x] = from[row add x]
+        x = x add 1
+    ]
+    int sum = 0
+    x = 1
+    while [x lt lead add r] [
+        sum = sum add p[x]
+        x = x add 1
+    ]
+    # `sum` misses its last one: it is added first in the loop.
+    int next = lead add r
+    x = 0
+    while [x lt n] [
+        sum = sum add p[next add x]
+        s[x] = sum
+        sum = sum sub p[x add 1]
+        x = x add 1
+    ]
+    int far = next add 1
+    x = 0
+    while [x lt n] [
+        float inner = s[x]
+        float outer = p[x] add p[far add x]
+        to[row add x] = [inner mul one add [outer mul rim] add 0.5] as int
+        x = x add 1
+    ]
+    = 0
+]
+
+fn down [ptr int from, ptr int to, int width, int height, int r, float one, float part] int [
+    ptr float sum = column
+    float rim = one mul part
+    int x = 0
+    while [x lt width] [
+        sum[x] = 0.0
+        x = x add 1
+    ]
+    int y = 0
+    while [y lt r and y lt height] [
+        add_row sum, from, [y mul width], width
+        y = y add 1
+    ]
+    y = 0
+    while [y lt height] [
+        if [y add r lt height] [ add_row sum, from, [[y add r] mul width], width ]
+        int above = [y sub r sub 1] mul width
+        int below = [y add r add 1] mul width
+        float up = rim
+        float low = rim
+        if [above lt 0] [
+            up = 0.0
+            above = 0
+        ]
+        if [y add r add 1 ge height] [
+            low = 0.0
+            below = 0
+        ]
+        int row = y mul width
+        down_row to, row, sum, from, above, below, width, one, up, low
+        if [y sub r ge 0] [ take_row sum, from, [[y sub r] mul width], width ]
+        y = y add 1
+    ]
+    = 0
+]
+fn down_row [ptr int to, int row, ptr float sum, ptr int from, int above, int below, int n, float one, float up, float low] int [
+    int x = 0
+    while [x lt n] [
+        to[row add x] = [sum[x] mul one add [up mul from[above add x]] add [low mul from[below add x]] add 0.5] as int
+        x = x add 1
+    ]
+    = 0
+]
+fn add_row [ptr float sum, ptr int from, int row, int width] int [
+    int x = 0
+    while [x lt width] [
+        sum[x] = sum[x] add from[row add x]
+        x = x add 1
+    ]
+    = 0
+]
+fn take_row [ptr float sum, ptr int from, int row, int width] int [
+    int x = 0
+    while [x lt width] [
+        sum[x] = sum[x] sub from[row add x]
+        x = x add 1
+    ]
+    = 0
+]
+
+struct Px [
+    int r
+    int g
+    int b
+    int a
+]
+
+# Painting. Colours are red, green, blue and alpha from 0 to 1.
+pub struct Paint [
+    # 0 nothing, 1 one colour, 2 from one line to another, 3 around a point.
+    pub int kind
+    pub arr float 4 first
+    pub arr float 4 last
+    # Up to three colours between, four numbers each, and where they lie (0 to 1).
+    pub int middles
+    pub arr float 12 middle
+    pub arr float 3 middle_at
+    # The stroke has the colours of the gradient too. Then the opacity of the fill
+    # is `fill_fade` and not in the colours, and the stroke has that of `line`.
+    pub bool shaded
+    pub float fill_fade
+    # Where the gradient begins and ends, before the matrix.
+    pub float x0
+    pub float y0
+    pub float x1
+    pub float y1
+    pub bool stroked
+    pub arr float 4 line
+    pub float opacity
+]
+
+fn part_of [float x] int [ = [o.within x, 0.0, 1.0 mul 8192.0 add 0.5] as int ]
+
+fn flat_row [ptr Px d, int to, ptr int c, int from, int n, int re, int gr, int bl, int al] int [
+    int x = 0
+    while [x lt n] [
+        int v = c[from add x]
+        int keep = 8192 sub [[v mul al add 4096] shr 13]
+        d[to add x].r = [v mul re add [d[to add x].r mul keep] add 4096] shr 13
+        d[to add x].g = [v mul gr add [d[to add x].g mul keep] add 4096] shr 13
+        d[to add x].b = [v mul bl add [d[to add x].b mul keep] add 4096] shr 13
+        d[to add x].a = [v mul al add [d[to add x].a mul keep] add 4096] shr 13
+        x = x add 1
+    ]
+    = 0
+]
+
+# One colour through coverage onto picture `img`, whose space the window is in.
+pub fn flat [int img, ptr int c, float r, float g, float b, float a] int [
+    int al = part_of a
+    if [al eq 0] [ = 0 ]
+    float k = al div 1.0
+    int re = [o.within r, 0.0, 16.0 mul k add 0.5] as int
+    int gr = [o.within g, 0.0, 16.0 mul k add 0.5] as int
+    int bl = [o.within b, 0.0, 16.0 mul k add 0.5] as int
+    int left = wx sub pix.imgs[img].x
+    int top = wy sub pix.imgs[img].y
+    int wide = pix.imgs[img].w
+    int tall = pix.imgs[img].h
+    ptr Px d = pix.imgs[img].d as ptr Px
+    int y = 0
+    int x0 = 0
+    int x1 = w
+    if [left lt 0] [ x0 = 0 sub left ]
+    if [left add x1 gt wide] [ x1 = wide sub left ]
+    while [y lt h] [
+        if [y add top ge 0 and y add top lt tall] [
+            int row = y mul w
+            int to = [y add top] mul wide add left add x0
+            flat_row d, to, c, [row add x0], [x1 sub x0], re, gr, bl, al
+        ]
+        y = y add 1
+    ]
+    = 0
+]
+
+# One row of colours of the fill, premultiplied, four ints a pixel.
+ptr Px tint = null
+ptr Px mixed = null
+ptr int places = null
+int row_room = 0
+ptr float back = null
+
+fn rows_for [int n] int [
+    if [not back] [ back = sys.alloc 6 ]
+    if [n le row_room] [ = 0 ]
+    if [tint] [
+        sys.free tint
+        sys.free mixed
+        sys.free places
+    ]
+    row_room = n
+    tint = sys.alloc n
+    mixed = sys.alloc n
+    places = sys.alloc n
+    = 0
+]
+
+# Fill through `cover` and stroke through `edge` as one thing, moved by m.
+pub fn paint [int img, ptr Paint p, ptr float m] int [
+    if [not [p.opacity gt 0.0]] [ = 0 ]
+    bool whole_thing = p.opacity ge 1.0 or not p.stroked or p.kind eq 0
+    if [p.kind le 1 and whole_thing] [
+        if [p.kind eq 1] [ flat img, cover, p.first[0], p.first[1], p.first[2], [p.first[3] mul p.opacity] ]
+        if [p.stroked] [ flat img, edge, p.line[0], p.line[1], p.line[2], [p.line[3] mul p.opacity] ]
+        = 0
+    ]
+    rows_for w
+    bool solid = p.kind ne 2 and p.kind ne 3
+    if [not solid] [ if [not o.invert back, m] [ solid = true ] ]
+    ptr Px q = tint
+    int width = w
+    int x = 0
+    float gx = p.x1 sub p.x0
+    float gy = p.y1 sub p.y0
+    float long = gx mul gx add [gy mul gy]
+    int al = part_of p.first[3]
+    int re = [p.first[0] mul al add 0.5] as int
+    int gr = [p.first[1] mul al add 0.5] as int
+    int bl = [p.first[2] mul al add 0.5] as int
+    while [x lt width] [
+        q[x] = Px [re, gr, bl, al]
+        x = x add 1
+    ]
+    int top = wy sub pix.imgs[img].y
+    int left = wx sub pix.imgs[img].x
+    int wide = pix.imgs[img].w
+    int tall = pix.imgs[img].h
+    ptr Px d = pix.imgs[img].d as ptr Px
+    int all = part_of p.opacity
+    int x0 = 0
+    int x1 = w
+    if [left lt 0] [ x0 = 0 sub left ]
+    if [left add x1 gt wide] [ x1 = wide sub left ]
+    int sa = 0
+    int sr = 0
+    int sg = 0
+    int sb = 0
+    if [p.stroked] [
+        sa = part_of p.line[3]
+        sr = [p.line[0] mul sa add 0.5] as int
+        sg = [p.line[1] mul sa add 0.5] as int
+        sb = [p.line[2] mul sa add 0.5] as int
+    ]
+    int y = 0
+    while [y lt h] [
+        if [y add top ge 0 and y add top lt tall] [
+            if [not solid] [ gradient_row p, y, gx, gy, long ]
+            int row = y mul width
+            if [p.shaded and not solid] [
+                shaded_row mixed, q, cover, row, width, [part_of p.fill_fade]
+                if [p.stroked] [ shaded_line mixed, q, edge, row, width, [part_of p.line[3]] ]
+            ] else [ cut_row mixed, q, cover, row, width ]
+            if [p.stroked and [not p.shaded or solid]] [ flat_row mixed, 0, edge, row, width, sr, sg, sb, sa ]
+            lay_row d, [[y add top] mul wide add left], mixed, x0, x1, all
+        ]
+        y = y add 1
+    ]
+    = 0
+]
+
+# The fill as far as it covers each pixel.
+fn cut_row [ptr Px to, ptr Px q, ptr int c, int from, int n] int [
+    int x = 0
+    while [x lt n] [
+        int f = c[from add x]
+        to[x].r = [f mul q[x].r add 4096] shr 13
+        to[x].g = [f mul q[x].g add 4096] shr 13
+        to[x].b = [f mul q[x].b add 4096] shr 13
+        to[x].a = [f mul q[x].a add 4096] shr 13
+        x = x add 1
+    ]
+    = 0
+]
+
+# The same where the opacity of the fill is not in the colours, and the stroke in
+# these colours.
+fn shaded_row [ptr Px to, ptr Px q, ptr int c, int from, int n, int fade] int [
+    int x = 0
+    while [x lt n] [
+        int f = [c[from add x] mul fade add 4096] shr 13
+        to[x].r = [f mul q[x].r add 4096] shr 13
+        to[x].g = [f mul q[x].g add 4096] shr 13
+        to[x].b = [f mul q[x].b add 4096] shr 13
+        to[x].a = [f mul q[x].a add 4096] shr 13
+        x = x add 1
+    ]
+    = 0
+]
+fn shaded_line [ptr Px to, ptr Px q, ptr int c, int from, int n, int fade] int [
+    int x = 0
+    while [x lt n] [
+        int f = [c[from add x] mul fade add 4096] shr 13
+        int keep = 8192 sub [[f mul q[x].a add 4096] shr 13]
+        to[x].r = [f mul q[x].r add [to[x].r mul keep] add 4096] shr 13
+        to[x].g = [f mul q[x].g add [to[x].g mul keep] add 4096] shr 13
+        to[x].b = [f mul q[x].b add [to[x].b mul keep] add 4096] shr 13
+        to[x].a = [f mul q[x].a add [to[x].a mul keep] add 4096] shr 13
+        x = x add 1
+    ]
+    = 0
+]
+
+# Lays a finished row on the picture.
+fn lay_row [ptr Px d, int to, ptr Px s, int x, int end, int all] int [
+    while [x lt end] [
+        int keep = 8192 sub [[s[x].a mul all add 4096] shr 13]
+        d[to add x].r = [s[x].r mul all add [d[to add x].r mul keep] add 4096] shr 13
+        d[to add x].g = [s[x].g mul all add [d[to add x].g mul keep] add 4096] shr 13
+        d[to add x].b = [s[x].b mul all add [d[to add x].b mul keep] add 4096] shr 13
+        d[to add x].a = [s[x].a mul all add [d[to add x].a mul keep] add 4096] shr 13
+        x = x add 1
+    ]
+    = 0
+]
+
+# The colours of one row of the window. `back` leads from pixels to the shape.
+fn gradient_row [ptr Paint p, int y, float gx, float gy, float long] int [
+    ptr int t = places
+    int width = w
+    float fx = wx add 0.5
+    float fy = wy add 0.5
+    fy = fy add y
+    float sx = back[0] mul fx add [back[2] mul fy] add back[4] sub p.x0
+    float sy = back[1] mul fx add [back[3] mul fy] add back[5] sub p.y0
+    float hx = back[0]
+    float hy = back[1]
+    int x = 0
+    if [not [long gt 0.0]] [
+        while [x lt width] [
+            t[x] = 8192
+            x = x add 1
+        ]
+    ] else [
+        if [p.kind eq 2] [
+            float from = [sx mul gx add [sy mul gy]] div long mul 8192.0 add 0.5
+            float step = [hx mul gx add [hy mul gy]] div long mul 8192.0
+            while [x lt width] [
+                float v = from add [step mul x]
+                if [v lt 0.0] [ v = 0.0 ]
+                if [v gt 8192.0] [ v = 8192.0 ]
+                t[x] = v as int
+                x = x add 1
+            ]
+        ] else [
+            float k = 8192.0 div [sqrt long]
+            while [x lt width] [
+                float vx = sx add [hx mul x]
+                float vy = sy add [hy mul x]
+                float v = [sqrt [vx mul vx add [vy mul vy]]] mul k add 0.5
+                if [v gt 8192.0] [ v = 8192.0 ]
+                t[x] = v as int
+                x = x add 1
+            ]
+        ]
+    ]
+    if [p.middles gt 0] [ = mix_many p, width ]
+    = mix_row tint, places, width, [part_of p.first[0]], [part_of p.first[1]], [part_of p.first[2]], [part_of p.first[3]], [part_of p.last[0]], [part_of p.last[1]], [part_of p.last[2]], [part_of p.last[3]]
+]
+
+# With colours between: finds the two colours around each place first.
+arr int 5 stop_at = [0, 0, 0, 0, 0]
+arr int 20 stop_c = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+fn mix_many [ptr Paint p, int n] int [
+    int k = 0
+    int top = 0
+    while [k lt p.middles] [
+        # Never before the one ahead of it.
+        int at = part_of p.middle_at[k]
+        if [at lt top] [ at = top ]
+        top = at
+        stop_at[k add 1] = at
+        int d = 0
+        while [d lt 4] [
+            stop_c[k mul 4 add 4 add d] = part_of p.middle[k mul 4 add d]
+            d = d add 1
+        ]
+        k = k add 1
+    ]
+    int last = p.middles add 1
+    stop_at[0] = 0
+    stop_at[last] = 8192
+    int d = 0
+    while [d lt 4] [
+        stop_c[d] = part_of p.first[d]
+        stop_c[last mul 4 add d] = part_of p.last[d]
+        d = d add 1
+    ]
+    ptr Px q = tint
+    ptr int t = places
+    int x = 0
+    int at = 0
+    while [x lt n] [
+        int v = t[x]
+        while [at gt 0 and v lt stop_at[at]] [ at = at sub 1 ]
+        while [at lt [last sub 1] and v ge stop_at[at add 1]] [ at = at add 1 ]
+        int span = stop_at[at add 1] sub stop_at[at]
+        int u = 8192
+        if [span gt 0] [ u = m_low [[v sub stop_at[at]] mul 8192 div span], 8192 ]
+        int a = at mul 4
+        int b = a add 4
+        int al = stop_c[a add 3] add [[[stop_c[b add 3] sub stop_c[a add 3]] mul u add 4096] shr 13]
+        q[x].r = [[stop_c[a] add [[[stop_c[b] sub stop_c[a]] mul u add 4096] shr 13]] mul al add 4096] shr 13
+        q[x].g = [[stop_c[a add 1] add [[[stop_c[b add 1] sub stop_c[a add 1]] mul u add 4096] shr 13]] mul al add 4096] shr 13
+        q[x].b = [[stop_c[a add 2] add [[[stop_c[b add 2] sub stop_c[a add 2]] mul u add 4096] shr 13]] mul al add 4096] shr 13
+        q[x].a = al
+        x = x add 1
+    ]
+    = 0
+]
+fn m_low [int a, int b] int [
+    if [a lt b] [ = a ]
+    = b
+]
+
+fn mix_row [ptr Px q, ptr int t, int n, int r0, int g0, int b0, int a0, int r1, int g1, int b1, int a1] int [
+    int x = 0
+    r1 = r1 sub r0
+    g1 = g1 sub g0
+    b1 = b1 sub b0
+    a1 = a1 sub a0
+    while [x lt n] [
+        int v = t[x]
+        int k = a0 add [[a1 mul v add 4096] shr 13]
+        q[x].r = [[r0 add [[r1 mul v add 4096] shr 13]] mul k add 4096] shr 13
+        q[x].g = [[g0 add [[g1 mul v add 4096] shr 13]] mul k add 4096] shr 13
+        q[x].b = [[b0 add [[b1 mul v add 4096] shr 13]] mul k add 4096] shr 13
+        q[x].a = k
+        x = x add 1
+    ]
+    = 0
+]

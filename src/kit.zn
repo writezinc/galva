@@ -1,0 +1,315 @@
+# The controls of Galva: everything a panel needs to paint itself and to know
+# what the mouse and the keyboard do to it. The look is in docs/LOOK.md, the
+# colours and sizes in theme.zn, the pictures in icons.zn.
+#
+# There are no widget objects. Every frame a panel calls these functions with
+# the place and the present value of each control; a function paints the control
+# and says what happened to it. The caller keeps the value:
+#
+#     blur = kit.slider [kit.id my_panel, 4], x, y, 120.0, blur, 0.0, 50.0
+#     if [kit.settled] [ session.remember 'Blur' ]
+#
+#     while not kit.quit [
+#         kit.wait 1000           # or less, when the engine has to be asked
+#         if [kit.fresh or something_new] [
+#             kit.begin []
+#             ... panels ...
+#             ... dialogs and popovers with own content, after all panels ...
+#             ... shortcuts: if [kit.chord 'Ctrl+S'] [ ... ] ...
+#             kit.finish []
+#         ]
+#     ]
+#
+# Good to know
+# - Every control has an id that stays the same from frame to frame and is
+#   different from all others: `kit.id some_number_of_the_panel, slot`.
+# - A frame has at most one press, one key or one piece of typed text, so
+#   nothing gets lost and nothing happens in the wrong order.
+# - After a control that has a value: `changed` is true in every frame in which
+#   the value differs from what was passed in, `began` when a drag or typing
+#   starts, `settled` once when it is over. Put one undo step at `settled`.
+#   Escape gives the old value back and settles too.
+# - Strings the kit returns live until the next frame. Copy what you keep.
+# - Controls are `tall` high (28; dialogs set 34). `off` true paints them faint
+#   and makes them deaf, `bare` true leaves out the fill until the mouse is on
+#   them (rows of the timeline). Both stay until you set them back. `lead` puts
+#   a letter in front of the next number or field: kit.lead = 'X'.
+# - Lists are one string with commas between: 'Full,Half,Third'. With a new line
+#   between instead, the words may have commas. An entry that starts with '-' is
+#   a heading and does not count.
+# - Keys are written as people read them: 'Ctrl+Shift+D', 'Space', 'F9', 'Up'.
+#   The same words work in tips, in menus and in `chord`.
+# - Menus, colours, questions, files and messages are painted by `finish`. Only
+#   `dialog` and `popover` are painted where they are called, so call them after
+#   the panels.
+#
+#
+# Frame
+#   start [] int                  after rve.stage_open: fonts, sizes, memory
+#   stop [] int                   before rve.stage_close
+#   wait [int ms] int             sleeps until something happens, at most ms, feeds it, returns its kind (0: nothing came)
+#   event [int kind] int          the same for a loop that calls rve.stage_wait itself
+#   begin [] int                  starts the picture, the ground is theme.bg
+#   finish [] int                 paints menus, dialogs, tips and messages, ends the picture
+#   again [] int                  asks for another frame right after this one
+#   later [int ms] int            asks for another frame in so many milliseconds
+#
+# Keys
+#   chord [str keys] bool         'Ctrl+Shift+S', 'F9', 'Space': pressed now, and no field or window above wants it. Uses it up
+#   holding [int code] bool       is this key down (key_space for the hand tool)
+#   use_key [] int                nobody after this sees the key of this frame
+#   keys_free [] bool             ask before reading `key` yourself: no window above wants it
+#   focus_on [int id] int         gives a control the keyboard, 0 takes it away
+#   focused [int id] bool
+#
+# Mouse
+#   id [int a, int b] int         one id out of two numbers, for lists: kit.id 1200, layer
+#   over [float x, float y, float w, float h] bool          the mouse is on it: not clipped, not covered, nobody else holds the mouse
+#   near [float x, float y, float w, float h] bool          the same, and still while a press that began on it is held: for rows whose buttons show only then
+#   touch [int id, float x, float y, float w, float h] bool the left button went down on it just now, it holds the mouse from here on
+#   touch_with [int button, int id, float x, float y, float w, float h] bool  the same with button 2 (middle) or 3 (right)
+#   held [int id] bool            still holds the mouse; see grab_x, grab_y, move_x, move_y, moved
+#   let_go [int id] bool          the button came up just now
+#   click [int id, float x, float y, float w, float h] bool pressed and let go on it, or Enter or Space when it has the keyboard
+#   double_click [float x, float y, float w, float h] bool  the second press just now
+#   right_click [float x, float y, float w, float h] bool   the right button went down on it
+#   hold [int id] int             takes the mouse over in the middle of a press
+#   drop_hold [] int              lets the mouse go early
+#   cursor [int kind] int         rve.cursor_hand and so on, for this frame
+#
+# Clip and scroll
+#   clip [float x, float y, float w, float h] int           painting and the mouse stay inside; may be nested
+#   unclip [] int
+#   scroll [int id, float x, float y, float w, float h, float all] float   clips, returns how far down it is: paint at y sub that
+#   scroll_end [] int             the wheel and the bar; call it after painting the inside
+#   scroll_at [int id] float
+#   scroll_to [int id, float at] int
+#   scroll_show [int id, float at, float size] int          moves just far enough to see this part
+#   bar [int id, float x, float y, float length, bool upright, float at, float seen, float all] float   a bar of its own, returns the new place
+#
+# Memory and movement
+#   memory [int id, int n] float  four numbers for each id, 0 at first
+#   remember [int id, int n, float value] int
+#   ease [int id, float goal, float ms] float               moves there softly over some frames; the first time it is there at once
+#
+# Painting
+#   words [float x, float y, float w, float h, str text, float size, int weight, int color, int side] float   one line, side 0 left 1 middle 2 right, cut with … to fit w; returns its width
+#   label [float x, float y, float w, str text] float       13, quiet colour, as high as a control
+#   width [str text, float size, int weight] float
+#   paragraph [float x, float y, float w, str text, float size, int color] float   breaks lines, returns the height
+#   panel [float x, float y, float w, float h] int          the soft ground of a panel
+#   box [float x, float y, float w, float h, float radius, int color] int
+#   icon [str data, float x, float y, float size, int color] int
+#   key_mark [float x, float y, float size, int shape, int color, bool picked] int   a keyframe with its middle at x, y; shape 0 diamond 1 hourglass 2 square 3 circle
+#   mix [int from, int to, float part] int                  a colour between two
+#
+# Strings
+#   temp [str owned] str          frees an owned string when the next frame begins
+#   join [str a, str b] str
+#   join3 [str a, str b, str c] str
+#   number_text [float value, int places] str               '12.5', no zeros at the end
+#   timecode [float frame, float fps] str                   '0:00:01:12'
+#   seconds_text [float seconds] str                        '1.48 s', '2:05'
+#   parse_time [str text, float fps] float                  frames from '1:12', '45' or '2.5s'; -1 when it is none
+#   parse_number [str text, float now] bool                 1920/2, +=10, 50%; the result is in kit.parsed
+#
+# Buttons
+#   button [int id, float x, float y, float w, str label] bool         soft; w 0 takes what it needs, see last_w
+#   main_button [int id, float x, float y, float w, str label] bool    the one main thing of a window
+#   plain_button [int id, float x, float y, float w, str label] bool   only words
+#   danger_button [int id, float x, float y, float w, str label] bool
+#   button_with [int id, float x, float y, float w, str icon, str label] bool   soft, with an icon
+#   icon_button [int id, float x, float y, float size, str icon, str tip, str keys] bool
+#   icon_toggle [int id, float x, float y, float size, str icon, bool on, str tip, str keys] bool   a tool or a mode; true when pressed
+#   switch_icon [int id, float x, float y, float size, str icon, bool on, str tip] bool   for rows: full when on, faint when off, no fill
+#   tip [str text, str keys] int  a hint for the control painted just before
+#   tip_on [float x, float y, float w, float h, str text, str keys] int
+#
+# Values
+#   check [int id, float x, float y, str label, bool on] bool          returns what it is now
+#   switch [int id, float x, float y, bool on] bool
+#   segments [int id, float x, float y, float w, int now, str list] int
+#   icon_segments [int id, float x, float y, float w, int now, str icons, str tips] int   names from icons.named
+#   tabs [int id, float x, float y, float w, int now, str list] int
+#   slider [int id, float x, float y, float w, float value, float lo, float hi] float
+#   number [int id, float x, float y, float w, float value, float lo, float hi, float step, str unit] float
+#   time_field [int id, float x, float y, float w, float frame, float fps] float
+#   angle [int id, float x, float y, float w, float value] float
+#   choice [int id, float x, float y, float w, int now, str list] int
+#   choice_text [int id, float x, float y, float w, str now, str list] bool   the picked words are in kit.text
+#   field [int id, float x, float y, float w, str text, str hint] bool    true when it changed, the new words are in kit.text
+#   search [int id, float x, float y, float w, str text, str hint] bool
+#   area [int id, float x, float y, float w, float h, str text, str hint] bool   several lines
+#   color [int id, float x, float y, float w, float r, float g, float b, float a] bool   new values in kit.red, green, blue, alpha
+#   color_int [int id, float x, float y, float w, int rgb] int
+#   sampled [int rgb] int         answers a sampling click, see kit.sampling
+#   progress [float x, float y, float w, float part] int
+#
+# Lists
+#   section [int id, float x, float y, float w, str label, bool open] bool   returns whether it is open now
+#   row [int id, float x, float y, float w, float h, str icon, str label, float indent, bool picked] bool   true when pressed
+#   reorder [int id, float x, float y, float w, float row, int index, int count] int   after row; the new place once it is dropped, else -1
+#   empty [float x, float y, float w, float h, str icon, str title, str why] int
+#   empty_with [int id, float x, float y, float w, float h, str icon, str title, str why, str button] bool
+#
+# Menus
+#   menu_start [] int             forgets the lines of the last menu
+#   menu_item [int action, str icon, str label, str keys] int
+#   menu_off [] int               the line before it can not be picked
+#   menu_check [bool on] int      the line before it has a check or room for one
+#   menu_gap [] int
+#   menu_title [str label] int
+#   menu_sub [str icon, str label] int
+#   menu_sub_end [] int
+#   menu_open [int id, float x, float y] int                at the mouse
+#   menu_under [int id, float x, float y, float w, float h] int   under a button
+#   menu_picked [int id] int      the picked action, once; 0 when nothing was picked
+#   menu_shown [int id] bool
+#   menu_bar [int id, float x, float y, float h, str names] int   which menu has to be filled now, or -1: fill it, then menu_bar_show
+#   menu_bar_show [] int
+#
+# Windows
+#   dialog_open [int id] int
+#   dialog_close [int id] int
+#   dialog_shown [int id] bool
+#   dialog [int id, str title, float w, float h] bool       true while it shows: paint between in_x, in_y, in_w, in_h, then dialog_end
+#   dialog_buttons [str main, str other] int                0 nothing yet, 1 the main one, 2 the other one
+#   dialog_end [] int
+#   popover_open [int id, float x, float y, float w, float h] int   next to this button
+#   popover_close [int id] int
+#   popover_shown [int id] bool
+#   popover [int id, float w, float h] bool                 like dialog, with popover_end
+#   popover_end [] int
+#   ask [int id, str title, str text, str yes, str no, bool danger] int   a question; no '' leaves the middle button out
+#   answer [int id] int           once: 1 yes, 2 no, 3 cancelled, 0 still open
+#   toast [str text] int
+#   toast_with [int id, str text, str button] int
+#   toast_pressed [int id] bool
+#   problem [str text] int        something went wrong: stays longer, with the warning icon
+#   open_file [int id, str title, str types, bool many] int types 'Projects:galva;Pictures:png,jpg'
+#   save_file [int id, str title, str types, str name] int
+#   open_folder [int id, str title] int
+#   picked_file [int id] str      once: the path, several with a new line between, or null
+#
+# Also
+#   on [float x, float y, float w, float h] bool          like over, but also while something else holds the mouse: where a drag may drop
+#   focusable [int id] bool       this control takes part in Tab; true when it has the keyboard
+#   type_here [int id, float x, float y, float w, float h] int   text edited by a panel: call it every frame while editing.
+#                                 The text comes in kit.typed and kit.composing, keys in kit.key; use_key what was used
+#   layer_begin [int id, float x, float y, float w, float h, bool modal] int   what follows lies above all painted before
+#   layer_end [] int
+#   paragraph_height [float w, str text, float size] float
+#   recent_files str              paths, one a line, that the file dialog offers; set it, the kit does not free it
+#
+# More globals
+#   wait sets fresh when the next picture will differ; busy is true while
+#   something moves; quit when the window was closed. still makes everything jump
+#   to its end instead of moving there. w, h, now: the window, milliseconds.
+#   mx my dx dy; down pressed released: 0 or a button, 1 left 2 middle 3 right;
+#   clicks; wheel_x wheel_y are 0 once used. grab_x grab_y move_x move_y moved are
+#   for whoever holds the mouse. right_click and double_click go to who asks
+#   first: ask for the small thing before the ground below it.
+#   key is 0 when there is none or it was used; shift ctrl alt super; typing is
+#   true while a field has the keyboard; typed is '' without text; dropped is a
+#   file let go at mx, my, or null.
+#   sampling: someone wants a colour from the picture. The next press sets sample
+#   for one frame, and who knows the pixel at mx, my calls `sampled`. Without an
+#   answer the kit takes the colour from the window.
+
+use 'rve' as rve
+use './kit_core.zn' as core
+use './kit_menu.zn' as menu
+use './kit_windows.zn' as windows
+use './kit_color.zn' as picker
+use './kit_files.zn' as files
+
+pub use './kit_core.zn' only [fresh, busy, quit, still, w, h, now, mx, my, dx, dy, down, pressed, released, clicks, wheel_x, wheel_y, grab_x, grab_y, move_x, move_y, moved]
+pub use './kit_core.zn' only [key, repeat, shift, ctrl, alt, super, typing, typed, composing, dropped, tall, off, bare, lead, changed, began, settled, text, last_w, last_x, last_y, last_h, parsed]
+pub use './kit_core.zn' only [idle, wait, event, again, later, chord, keys_free, holding, use_key, focus_on, focused, focusable, type_here, id, on, over, near, touch, touch_with, held, let_go, click, double_click, right_click, hold, drop_hold, cursor]
+pub use './kit_core.zn' only [clip, unclip, hidden, layer_begin, layer_end, memory, remember, ease, words, label, width_of as width, paragraph, paragraph_height, panel, box, icon, key_mark, mix, temp, join, join3, number_text, timecode, seconds_text, tip, tip_on]
+pub use './kit_edit.zn' only [parse_time, parse_number]
+pub use './kit_basic.zn' only [scroll, scroll_end, scroll_at, scroll_to, scroll_show, bar, button, main_button, plain_button, danger_button, button_with, icon_button, icon_toggle, switch_icon]
+pub use './kit_basic.zn' only [check, switch, segments, icon_segments, tabs, slider, progress, section, row, reorder, empty, empty_with]
+pub use './kit_text.zn' only [number, time_field, angle, field, search, area]
+pub use './kit_menu.zn' only [choice, choice_text, menu_start, menu_item, menu_off, menu_check, menu_gap, menu_title, menu_sub, menu_sub_end, menu_open, menu_under, menu_picked, menu_shown, menu_bar, menu_bar_show]
+pub use './kit_windows.zn' only [in_x, in_y, in_w, in_h, dialog_open, dialog_close, dialog_shown, dialog, dialog_buttons, dialog_end, popover_open, popover_close, popover_shown, popover, popover_end, ask, answer, toast, toast_with, toast_pressed, problem]
+pub use './kit_color.zn' only [red, green, blue, alpha, sampling, sample, color, color_int, sampled]
+pub use './kit_files.zn' only [recent_files, open_file, save_file, open_folder, picked_file]
+
+# Codes for `key` and `holding`.
+pub int key_enter = 13
+pub int key_escape = 27
+pub int key_tab = 9
+pub int key_space = 32
+pub int key_back = 8
+pub int key_delete = 127
+pub int key_right = 1073741903
+pub int key_left = 1073741904
+pub int key_down = 1073741905
+pub int key_up = 1073741906
+pub int key_home = 1073741898
+pub int key_end = 1073741901
+pub int key_page_up = 1073741899
+pub int key_page_down = 1073741902
+pub int key_num_enter = 1073741912
+
+extern fn readlink [str path, ptr int out, long n] int
+
+# Inter lies in the assets, beside the program or where it was built.
+fn find_font [] int [
+    str name = 'assets/fonts/InterVariable.ttf'
+    if [fs.exists name] [ if [rve.stage_font_file name] [ = 0 ] ]
+    ptr int room = sys.alloc 1025
+    int i = 0
+    while [i lt 1025] [
+        room[i] = 0
+        i = i add 1
+    ]
+    int n = readlink '/proc/self/exe', room, 4096
+    if [n gt 0] [
+        str path = room as str
+        int ups = 0
+        while [ups lt 5] [
+            n = n sub 1
+            while [n gt 0 and [str.at path, n] ne 47] [ n = n sub 1 ]
+            if [n le 0] [ break ]
+            str dir = core.part path, 0, n
+            str here = core.join3 dir, '/', name
+            if [fs.exists here] [
+                if [rve.stage_font_file here] [ break ]
+            ]
+            here = core.join3 dir, '/share/galva/', name
+            if [fs.exists here] [
+                if [rve.stage_font_file here] [ break ]
+            ]
+            ups = ups add 1
+        ]
+        if [ups eq 5 or n le 0] [ rve.stage_font 'Inter' ]
+    ]
+    sys.free room
+    = 0
+]
+
+pub fn start [] int [
+    core.start []
+    find_font []
+    = 0
+]
+pub fn stop [] int [ = core.stop [] ]
+
+pub fn begin [] int [
+    core.begin []
+    picker.before []
+    = 0
+]
+
+pub fn finish [] int [
+    core.off = false
+    core.bare = false
+    picker.draw []
+    files.draw []
+    windows.draw []
+    menu.draw []
+    windows.draw_last []
+    = core.finish []
+]

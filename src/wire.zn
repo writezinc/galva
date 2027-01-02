@@ -1,0 +1,285 @@
+# Lines of text between programs: over standard input and output, and over a
+# socket that only the same person can open. An open Galva window listens on
+# one, so that `galva mcp` can work in it.
+use './shared.zn' as sh
+extern fn socket [int family, int kind, int protocol] int
+extern fn bind [int fd, ptr int address, int size] int
+extern fn connect [int fd, ptr int address, int size] int
+extern fn send [int fd, ptr int from, long n, int flags] long
+extern fn chmod [str path, int mode] int
+extern fn mkdir [str path, int mode] int
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+extern fn getenv [str name] str
+extern fn close [int descriptor] int
+extern fn accept4 [int fd, ptr int address, ptr int size, int flags] int
+extern fn unlink [str path] int
+extern fn listen [int fd, int room] int
+extern fn read [int fd, ptr int to, long n] int
+
+# Reading. Eight descriptors at most.
+struct Reader [
+    int fd
+    bytes page
+    int room
+    int from
+    int len
+    # Up to here there is no end of a line.
+    int seen
+    bool ended
+]
+ptr Reader readers = null
+int most = 8
+# No line may be longer.
+int longest = 33554432
+
+# The last line that `take` gave, without its end. Valid until the next one.
+pub bytes line = null
+pub int line_len = 0
+
+pub fn open [int fd] int [
+    int i = 0
+    if [not readers] [
+        readers = sys.alloc most
+        while [i lt most] [
+            readers[i] = Reader [[0 sub 1], null, 0, 0, 0, 0, true]
+            i = i add 1
+        ]
+        i = 0
+    ]
+    while [i lt most] [
+        if [readers[i].fd lt 0] [
+            if [not readers[i].page] [
+                readers[i].page = bytes.alloc 65536
+                readers[i].room = 65536
+            ]
+            readers[i].fd = fd
+            readers[i].from = 0
+            readers[i].len = 0
+            readers[i].seen = 0
+            readers[i].ended = false
+            = i
+        ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+pub fn shut [int r] int [
+    if [r lt 0] [ = 0 ]
+    if [readers[r].fd ge 0] [ close readers[r].fd ]
+    readers[r].fd = 0 sub 1
+    readers[r].ended = true
+    = 0
+]
+# The other side is gone and everything it said was taken.
+pub fn over [int r] bool [
+    if [r lt 0] [ = true ]
+    = readers[r].ended
+]
+pub fn number [int r] int [ = readers[r].fd ]
+
+fn cut [int r] bool [
+    int i = readers[r].seen
+    while [i lt readers[r].len] [
+        if [[bytes.at readers[r].page, i] eq 10] [
+            if [line] [ bytes.free line ]
+            line_len = i sub readers[r].from
+            line = bytes.slice readers[r].page, readers[r].from, i
+            readers[r].from = i add 1
+            readers[r].seen = i add 1
+            if [readers[r].from eq readers[r].len] [
+                readers[r].from = 0
+                readers[r].seen = 0
+                readers[r].len = 0
+            ]
+            = true
+        ]
+        i = i add 1
+    ]
+    readers[r].seen = i
+    = false
+]
+
+# Makes room behind what is there: the start is given up first.
+fn widen [int r] bool [
+    if [readers[r].len lt readers[r].room] [ = true ]
+    int have = readers[r].len sub readers[r].from
+    int room = readers[r].room
+    if [have mul 2 gt room] [ room = room mul 2 ]
+    if [room gt longest] [ = false ]
+    bytes bigger = bytes.alloc room
+    memcpy [[bytes.ptr bigger] as ptr int], [sh.byte_at [[bytes.ptr readers[r].page] as ptr int], readers[r].from], have
+    bytes.free readers[r].page
+    readers[r].page = bigger
+    readers[r].room = room
+    readers[r].seen = readers[r].seen sub readers[r].from
+    readers[r].from = 0
+    readers[r].len = have
+    = true
+]
+
+# Waits this many milliseconds for the next line.
+pub fn take [int r, int ms] bool [
+    if [r lt 0] [ = false ]
+    if [cut r] [ = true ]
+    while [not readers[r].ended] [
+        if [not [sh.heard readers[r].fd, ms]] [ = false ]
+        if [not [widen r]] [
+            readers[r].ended = true
+            = false
+        ]
+        int n = read readers[r].fd, [sh.byte_at [[bytes.ptr readers[r].page] as ptr int], readers[r].len], [readers[r].room sub readers[r].len]
+        if [n le 0] [
+            readers[r].ended = true
+            = false
+        ]
+        readers[r].len = readers[r].len add n
+        if [cut r] [ = true ]
+    ]
+    = false
+]
+
+# A line through a socket. False when nobody takes it.
+pub fn say [int r, str text] bool [
+    if [r lt 0] [ = false ]
+    if [readers[r].fd lt 0] [ = false ]
+    str whole = str.concat text, '
+'
+    int n = str.len whole
+    int done = 0
+    bool ok = true
+    while [ok and done lt n] [
+        # Not waiting for ever, and no signal when the other side is gone.
+        if [not [sh.takes readers[r].fd, 5000]] [
+            ok = false
+            continue
+        ]
+        int k = send readers[r].fd, [sh.byte_at [whole as ptr int], done], [n sub done], 16448
+        if [k le 0] [ ok = false ]
+        else [ done = done add k ]
+    ]
+    sys.free whole
+    if [not ok] [ readers[r].ended = true ]
+    = ok
+]
+
+# Where the windows listen.
+
+pub int places = 8
+str folder = ''
+fn place [int i] str [
+    if [[str.len folder] eq 0] [
+        str base = getenv 'XDG_RUNTIME_DIR'
+        # Empty counts as not set.
+        if [base] [ if [not [str.starts base, '/']] [ base = null ] ]
+        if [base] [ folder = path.join base, 'galva' ]
+        else [
+            str home = getenv 'HOME'
+            if [not home] [ home = '/tmp' ]
+            folder = path.join home, '.config/galva'
+        ]
+        mkdir folder, 448
+    ]
+    str number = int.str i
+    str name = str.concat number, '.window'
+    str full = path.join folder, name
+    sys.free number
+    sys.free name
+    = full
+]
+
+ptr int address = null
+# The address of a socket file. Its size, or 0 when the name is too long.
+fn aim [str file] int [
+    int n = str.len file
+    if [n gt 106] [ = 0 ]
+    if [not address] [ address = sys.alloc 28 ]
+    int i = 0
+    while [i lt 28] [
+        address[i] = 0
+        i = i add 1
+    ]
+    address[0] = 1
+    memcpy [sh.byte_at address, 2], [file as ptr int], n
+    = n add 3
+]
+fn new_socket [] int [ = socket 1, 524289, 0 ]
+
+# A connection to the window at this place, or -1.
+pub fn call_window [int i] int [
+    str file = place i
+    int size = aim file
+    sys.free file
+    if [size eq 0] [ = 0 sub 1 ]
+    int fd = new_socket []
+    if [fd lt 0] [ = fd ]
+    if [[connect fd, address, size] ne 0] [
+        close fd
+        = 0 sub 1
+    ]
+    = open fd
+]
+
+int ear = 0
+str ear_file = ''
+# Starts listening at the first free place.
+pub fn listen_here [] bool [
+    if [ear gt 0] [ = true ]
+    int i = 0
+    while [i lt places] [
+        str file = place i
+        int size = aim file
+        int fd = new_socket []
+        i = i add 1
+        if [size eq 0 or fd lt 0] [ = false ]
+        if [[connect fd, address, size] eq 0] [
+            # Another window is there.
+            close fd
+            sys.free file
+            continue
+        ]
+        close fd
+        unlink file
+        fd = new_socket []
+        if [[bind fd, address, size] eq 0] [
+            chmod file, 384
+            if [[listen fd, 4] eq 0] [
+                ear = fd
+                ear_file = file
+                = true
+            ]
+        ]
+        close fd
+        sys.free file
+    ]
+    = false
+]
+pub fn listening [] bool [ = ear gt 0 ]
+pub fn stop_listening [] int [
+    if [ear le 0] [ = 0 ]
+    unlink ear_file
+    sys.free ear_file
+    close ear
+    ear = 0
+    = 0
+]
+# Somebody new, or -1.
+pub fn visitor [] int [
+    if [ear le 0] [ = 0 sub 1 ]
+    if [not [sh.heard ear, 0]] [ = 0 sub 1 ]
+    int fd = accept4 ear, null, null, 524288
+    if [fd lt 0] [ = fd ]
+    int r = open fd
+    if [r lt 0] [ close fd ]
+    = r
+]
+# Has the other side hung up, with nothing left to read? Asks without waiting
+# and keeps what it said.
+pub fn gone [int r] bool [
+    if [readers[r].ended] [ = true ]
+    if [not [sh.heard readers[r].fd, 0]] [ = false ]
+    if [not [widen r]] [ = true ]
+    int n = read readers[r].fd, [sh.byte_at [[bytes.ptr readers[r].page] as ptr int], readers[r].len], [readers[r].room sub readers[r].len]
+    if [n le 0] [ readers[r].ended = true ]
+    else [ readers[r].len = readers[r].len add n ]
+    = readers[r].ended
+]

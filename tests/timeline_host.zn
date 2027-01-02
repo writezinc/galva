@@ -1,0 +1,147 @@
+# The timeline alone in a window, with a project that has a bit of everything.
+#   timeline_host [light] [graph] [many]
+# F5 writes the state to state.txt, F6 a picture to shot.bmp, both here.
+use 'rve' as rve
+use '../src/catalog.zn' as cat
+use '../src/model.zn' as m
+use '../src/session.zn' as s
+use '../src/kit.zn' as kit
+use '../src/theme.zn' as theme
+use '../src/toolbar.zn' as toolbar
+use '../src/timeline.zn' as timeline
+extern fn clock_gettime [int clock, ptr int out] int
+int none = 0
+
+fn micros [] int [
+    ptr int t = sys.alloc 2
+    clock_gettime 1, t
+    int now = t[0] mul 1000000 add [t[1] div 1000]
+    sys.free t
+    = now
+]
+
+fn host_key [int p, float t, float a, float b, int ease] int [
+    int k = m.add_key p, t
+    m.props[p].keys[k].v[0] = a
+    m.props[p].keys[k].v[1] = b
+    if [ease eq 1] [ m.ease_key p, k, true, true ]
+    if [ease gt 1] [ m.props[p].keys[k].out_kind = ease ]
+    = k
+]
+
+fn host_project [bool many] int [
+    int inner = s.new_comp 800, 600, 30.0, 120
+    s.add_text 'Inside'
+    s.new_comp 1920, 1080, 30.0, 300
+    s.add_solid 0.1, 0.2, 0.5
+    int v = m.new_asset m.a_video, '/tmp/clip.mp4', 'City at night.mp4', 1920, 1080, 30.0, 200, true
+    s.add_asset v
+    int a = m.new_asset m.a_audio, '/tmp/song.wav', 'Song.wav', 0, 0, 30.0, 900, true
+    s.add_asset a
+    s.add_comp inner
+    s.add_null []
+    s.add_camera []
+    s.add_adjustment []
+    int l = s.add_shape 'rect'
+    int p = m.prop l, none, 'position'
+    host_key p, 10.0, 200.0, 500.0, 1
+    host_key p, 60.0, 1400.0, 300.0, 1
+    host_key p, 110.0, 900.0, 800.0, 0
+    p = m.prop l, none, 'scale'
+    host_key p, 10.0, 0.0, 0.0, 4
+    host_key p, 50.0, 100.0, 100.0, 0
+    m.layers[l].open = true
+    m.new_part l, [cat.find_entry cat.in_mask, 'mask']
+    int t = s.add_text 'Hello Galva'
+    p = m.prop t, none, 'opacity'
+    host_key p, 0.0, 0.0, 0.0, 0
+    host_key p, 20.0, 100.0, 0.0, 2
+    host_key p, 90.0, 40.0, 0.0, 3
+    host_key p, 140.0, 100.0, 0.0, 0
+    m.set_expr [m.prop t, none, 'rotation'], 'wiggle(2, 30)', true
+    int i = 0
+    int count = 5
+    if [many] [ count = 190 ]
+    while [i lt count] [
+        l = s.add_shape 'ellipse'
+        s.shift l, [i mul 7]
+        m.layers[l].last = m.layers[l].first add 90
+        int k = 0
+        while [k lt 20] [
+            host_key [m.prop l, none, 'rotation'], [k mul 5.0], [k mul 9.0], 0.0, [k mod 2]
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    s.clear_selection []
+    s.done 'Start', 0
+    = s.go 40
+]
+
+fn host_command [] int [
+    if [toolbar.chosen lt 0] [ = 0 ]
+    int c = toolbar.chosen
+    toolbar.chosen = 0 sub 1
+    io.print '[c]'
+    = 0
+]
+
+fn main [int argc, ptr str argv] int [
+    none = 0 sub 1
+    s.init []
+    toolbar.init []
+    bool many = false
+    int i = 1
+    while [i lt argc] [
+        if [str.eq argv[i], 'light'] [ theme.set_light [] ]
+        if [str.eq argv[i], 'graph'] [ s.graph = true ]
+        if [str.eq argv[i], 'many'] [ many = true ]
+        i = i add 1
+    ]
+    host_project many
+    if [not rve.stage_open 'Timeline', 1600, 420] [ = 1 ]
+    rve.stage_font_file 'assets/fonts/InterVariable.ttf'
+    rve.stage_font 'Inter'
+    kit.start []
+    int spent = 0
+    int drawn = 0
+    while [not kit.quit] [
+        kit.wait 200
+        if [kit.fresh] [
+            int begun = micros []
+            kit.begin []
+            timeline.draw 6.0, 6.0, [kit.w sub 12.0], [kit.h sub 12.0]
+            host_command []
+            if [kit.chord 'Delete'] [ s.delete [] ]
+            if [kit.chord 'Ctrl+Z'] [ s.undo [] ]
+            if [kit.chord 'Enter'] [ timeline.rename [] ]
+            if [kit.chord '='] [ timeline.zoom_in [] ]
+            if [kit.chord '-'] [ timeline.zoom_out [] ]
+            if [kit.chord ';'] [ timeline.zoom_fit [] ]
+            if [kit.chord 'D'] [ timeline.scroll_to_playhead [] ]
+            if [kit.chord 'F4'] [ timeline.next_columns [] ]
+            if [kit.chord 'Shift+F3'] [ s.graph = not s.graph ]
+            if [kit.chord 'U'] [ s.show_rows s.rows_animated, false ]
+            if [kit.chord 'F9'] [ s.set_ease m.k_bezier, 3 ]
+            if [kit.chord 'F5'] [
+                str text = m.save_text []
+                fs.write_text 'state.txt', text
+                sys.free text
+                int head = s.playhead
+                int keys = s.picked_keys []
+                int layers = s.picked_count []
+                int each = spent div [drawn add 1]
+                str undo = s.undo_label []
+                io.print 'head [head] keys [keys] layers [layers] us [each] last [undo]'
+            ]
+            bool shot = kit.chord 'F6'
+            spent = spent add [micros []] sub begun
+            drawn = drawn add 1
+            if [shot] [ rve.stage_shot 'shot.bmp' ]
+            kit.finish []
+        ]
+    ]
+    kit.stop []
+    rve.stage_close []
+    = 0
+]

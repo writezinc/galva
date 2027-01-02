@@ -1,0 +1,154 @@
+# Logo reveal: the drawing behind the mark comes first, line by line, and then
+# the mark falls into it. Ink on yellow, no more. 6 seconds.
+use './model.zn' as m
+use './demo_kit.zn' as d
+extern fn cos [float x] float
+extern fn sin [float x] float
+
+float seconds = 6.0
+# Pixels of one of the mark's 24 units.
+float unit = 30.0
+float hit = 2.35
+
+fn ink [int l, int part, str key] int [ = d.dye l, part, key, 20, 18, 16 ]
+fn yellow [int l, int part, str key] int [ = d.dye l, part, key, 255, 208, 0 ]
+
+# A thin line that draws itself.
+fn line [int l, float x0, float y0, float x1, float y1, float at, float long, float width] int [
+    int p = d.shape l, 'path'
+    int slot = m.edit_path [m.prop l, p, 'path'], 0.0
+    m.size_path slot, 2
+    m.paths[slot].closed = false
+    m.set_point slot, 0, x0, y0, 0.0, 0.0, 0.0, 0.0
+    m.set_point slot, 1, x1, y1, 0.0, 0.0, 0.0, 0.0
+    d.stroke l, p, width
+    ink l, p, 'stroke'
+    d.go l, p, 'trim_end', at, 0.0, [at add long], 100.0, d.fast
+    = p
+]
+fn round [int l, float radius, float at, float long, float width, float dash] int [
+    int p = d.shape l, 'ellipse'
+    d.set l, p, 'size', [radius mul 2.0], [radius mul 2.0], 0.0
+    d.stroke l, p, width
+    ink l, p, 'stroke'
+    d.one l, p, 'dash', dash
+    d.one l, p, 'gap', dash
+    d.go l, p, 'trim_end', at, 0.0, [at add long], 100.0, d.gentle
+    = p
+]
+fn note [str text, float x, float y, float at, str counts] int [
+    int l = d.words text, 'Note', at, [hit add 0.12], 30.0, 5
+    d.place l, x, y
+    d.one l, d.own, 'align', 0.0
+    ink l, d.own, 'fill'
+    if [[str.len counts] gt 0] [ d.says l, d.own, 'source', counts ]
+    = l
+]
+
+# How the mark is made: what it is measured from.
+fn drawing [] int [
+    int l = d.layer m.l_shape, 'Drawing', 0.0, [hit add 0.12]
+    float r = 8.6 mul unit
+    float half = 2.0 mul unit
+    line l, [d.minus 960.0], 0.0, 960.0, 0.0, 0.0, 0.8, 2.5
+    line l, 0.0, 540.0, 0.0, [d.minus 540.0], 0.1, 0.8, 2.5
+    line l, [d.minus r sub half], [d.minus 540.0], [d.minus r sub half], 540.0, 0.25, 0.7, 1.5
+    line l, [r add half], 540.0, [r add half], [d.minus 540.0], 0.3, 0.7, 1.5
+    line l, 960.0, [d.minus r sub half], [d.minus 960.0], [d.minus r sub half], 0.35, 0.7, 1.5
+    line l, [d.minus 960.0], [r add half], 960.0, [r add half], 0.4, 0.7, 1.5
+    # The opening: 42 degrees up from the middle.
+    float a = 41.98 mul 0.0174532925
+    line l, 0.0, 0.0, [900.0 mul [cos a]], [d.minus 900.0 mul [sin a]], 0.6, 0.7, 1.5
+    round l, [r sub half], 0.35, 1.1, 2.5, 0.0
+    round l, [r add half], 0.45, 1.2, 2.5, 0.0
+    round l, r, 0.7, 1.0, 2.0, 9.0
+    # Where the stroke ends.
+    int p = round l, half, 0.95, 0.6, 2.5, 0.0
+    d.set l, p, 'position', [r mul [cos a]], [d.minus r mul [sin a]], 0.0
+    p = round l, half, 1.05, 0.6, 2.5, 0.0
+    d.set l, p, 'position', [2.0 mul unit], 0.0, 0.0
+    # Small marks at the measures.
+    int i = 0
+    while [i lt 24] [
+        float t = i mul 0.2617993878
+        float long = 14.0
+        if [i mod 6 eq 0] [ long = 30.0 ]
+        float from = r add half add 26.0
+        line l, [from mul [cos t]], [from mul [sin t]], [[from add long] mul [cos t]], [[from add long] mul [sin t]], [0.7 add [i mul 0.025]], 0.25, 2.5
+        i = i add 1
+    ]
+    float cx = 960.0
+    note 'r = 8.6', [cx add 14.0], [540.0 sub r add 34.0], 0.9, 'const v = ease(time, 0.9, 1.5, 0, 8.6); "r = " + v.toFixed(1)'
+    note '42°', [cx add 420.0], [540.0 sub 392.0], 1.0, 'Math.round(ease(time, 1, 1.6, 0, 42)) + "°"'
+    note '4.0', [cx sub r sub half add 12.0], [540.0 sub 14.0], 1.1, ''
+    note '24 × 24', [cx add r add half add 14.0], [540.0 add r add half sub 14.0], 1.2, ''
+    = l
+]
+
+pub fn build [] int [
+    int main = d.comp_of 'Logo reveal', 1920, 1080, 60.0, seconds
+    yellow [d.sheet 'Yellow', 0.0, seconds, 0, 0, 0], d.own, 'color'
+    drawing []
+
+    # When the keyframe lands, the picture turns over from where it lands.
+    int turn = d.layer m.l_shape, 'Turning black', [hit sub 0.02], seconds
+    int p = d.shape turn, 'ellipse'
+    ink turn, p, 'fill'
+    d.go2 turn, p, 'size', hit, 60.0, 60.0, [hit add 0.55], 2300.0, 2300.0, d.gentle
+    int echo = d.layer m.l_shape, 'Echo', hit, [hit add 1.2]
+    int i = 0
+    while [i lt 3] [
+        p = d.shape echo, 'ellipse'
+        d.stroke echo, p, 3.0
+        yellow echo, p, 'stroke'
+        float at = hit add 0.12 add [i mul 0.10]
+        d.go2 echo, p, 'size', at, 400.0, 400.0, [at add 0.8], 2300.0, 2300.0, d.slow_down
+        d.go echo, p, 'stroke_width', at, 26.0, [at add 0.8], 0.0, d.linear
+        i = i add 1
+    ]
+
+    # Both parts of the mark hang on one point, which makes room for the word.
+    float away = 3.35
+    int hub = d.layer m.l_null, 'Mark', 0.0, seconds
+    d.go2 hub, d.own, 'position', away, 960.0, 540.0, [away add 0.6], 462.0, 540.0, d.fast
+    d.size_to hub, d.own, hit, 100.0, [hit add 0.10], 92.0, d.slow_down
+    d.size_to hub, d.own, [hit add 0.10], 92.0, [hit add 0.5], 100.0, d.back
+    d.size_to hub, d.own, away, 100.0, [away add 0.6], 78.0, d.fast
+
+    int word = d.words 'Galva', 'Word', [away add 0.05], seconds, 372.0, 7
+    d.one word, d.own, 'align', 0.0
+    d.one word, d.own, 'tracking', [d.minus 28.0]
+    yellow word, d.own, 'fill'
+    # It slides out from behind the mark; the matte hides what is not out yet.
+    d.go2 word, d.own, 'position', [away add 0.05], [d.minus 420.0], 675.0, [away add 0.8], 768.0, 675.0, d.fast
+    int gate = d.layer m.l_shape, 'Gate', [away add 0.05], seconds
+    p = d.shape gate, 'rect'
+    d.set gate, p, 'size', 1200.0, 700.0, 0.0
+    d.go2 gate, d.own, 'position', away, 1690.0, 540.0, [away add 0.6], 1333.0, 540.0, d.fast
+    m.layers[gate].visible = false
+    m.layers[word].matte = m.matte_alpha
+    m.layers[word].matte_layer = gate
+
+    int ring = d.layer m.l_shape, 'Ring', 1.2, seconds
+    d.hang ring, hub
+    d.place ring, 0.0, 0.0
+    p = d.mark_ring ring, unit
+    ink ring, p, 'stroke'
+    d.go ring, p, 'trim_end', 1.25, 0.0, 1.95, 100.0, d.fast
+    d.go ring, p, 'stroke_width', 1.75, 5.0, 2.15, [4.0 mul unit], d.back
+    d.go_color ring, p, 'stroke', [hit add 0.08], 20, 18, 16, [hit add 0.12], 255, 208, 0, d.linear
+
+    # The keyframe falls in and turns once more on every beat.
+    int key = d.layer m.l_shape, 'Keyframe', 1.95, seconds
+    d.hang key, hub
+    p = d.mark_key key, unit
+    ink key, p, 'fill'
+    d.go2 key, d.own, 'position', 2.0, 0.0, [d.minus 760.0], hit, 0.0, 0.0, d.leave
+    d.go2 key, d.own, 'scale', 2.0, 70.0, 150.0, hit, 100.0, 100.0, d.leave
+    d.go_color key, p, 'fill', hit, 20, 18, 16, [hit add 0.05], 255, 250, 235, d.linear
+    d.go key, d.own, 'rotation', hit, 0.0, [hit add 0.5], 90.0, d.back
+    d.go key, d.own, 'rotation', 4.4, 90.0, 4.85, 180.0, d.back
+    d.go key, d.own, 'rotation', 4.9, 180.0, 5.35, 270.0, d.back
+    m.main_comp = main
+    = main
+]

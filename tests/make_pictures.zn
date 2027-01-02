@@ -1,0 +1,115 @@
+# Test pictures and looking at results. Files are PPM; `convert a.ppm a.png`
+# turns one into a PNG.
+use fs
+use '../src/pix.zn' as pix
+use '../src/blend.zn' as blend
+
+# Saves w times h pixels of 0xAARRGGBB, over a checkerboard where transparent.
+pub fn save [str path, ptr int d, int w, int h] bool [
+    str a = int.str w
+    str b = int.str h
+    str one = str.concat 'P6 ', a
+    str two = str.concat one, ' '
+    str three = str.concat two, b
+    str head = str.concat three, ' 255 '
+    int start = str.len head
+    bytes out = bytes.alloc [start add [w mul h mul 3]]
+    int i = 0
+    while [i lt start] [
+        bytes.set out, i, [str.at head, i]
+        i = i add 1
+    ]
+    int y = 0
+    while [y lt h] [
+        int x = 0
+        while [x lt w] [
+            int p = d[y mul w add x]
+            int alpha = [p shr 24] band 255
+            int tile = 150
+            if [[[x shr 3] add [y shr 3]] band 1 eq 0] [ tile = 105 ]
+            int k = 0
+            while [k lt 3] [
+                int c = [p shr [16 sub [k mul 8]]] band 255
+                bytes.set out, i, [[c mul alpha add [tile mul [255 sub alpha]]] div 255]
+                i = i add 1
+                k = k add 1
+            ]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    bool ok = fs.write_bytes path, out
+    bytes.free out
+    sys.free a
+    sys.free b
+    sys.free one
+    sys.free two
+    sys.free three
+    sys.free head
+    = ok
+]
+
+# The same for a picture of pix.
+pub fn save_pix [str path, int img] bool [
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    ptr int d = sys.alloc [w mul h]
+    int x = pix.imgs[img].x
+    int y = pix.imgs[img].y
+    pix.imgs[img].x = 0
+    pix.imgs[img].y = 0
+    blend.show img, d, w, 0, 0, w, h, 0, true
+    pix.imgs[img].x = x
+    pix.imgs[img].y = y
+    bool ok = save path, d, w, h
+    sys.free d
+    = ok
+]
+
+# A picture with everything that shows bad scaling: a colour ramp, thin lines,
+# a fine checkerboard, rings and a border one pixel wide.
+pub fn card [int w, int h] int [
+    int img = pix.take_raw 0, 0, w, h
+    ptr blend.Px d = pix.imgs[img].d as ptr blend.Px
+    int y = 0
+    while [y lt h] [
+        int x = 0
+        while [x lt w] [
+            int r = x mul 8192 div w
+            int g = y mul 8192 div h
+            int b = 4096
+            bool light = false
+            bool dark = false
+            if [x lt [w div 4] and y lt [h div 4]] [
+                light = [x add y] band 1 eq 0
+                dark = not light
+            ]
+            if [x gt [w mul 3 div 4] and y lt [h div 4]] [
+                light = x mod 8 eq 0 or y mod 8 eq 0
+                dark = not light
+            ]
+            int cx = x sub [w div 2]
+            int cy = y sub [h div 2]
+            int far = cx mul cx add [cy mul cy]
+            if [far lt [h mul h div 12]] [
+                light = [far div [h mul 2]] band 1 eq 0
+                dark = not light
+            ]
+            if [x eq 0 or y eq 0 or x eq [w sub 1] or y eq [h sub 1]] [ light = true ]
+            if [dark] [
+                r = 400
+                g = 400
+                b = 400
+            ]
+            if [light] [
+                r = 8192
+                g = 8192
+                b = 8192
+            ]
+            d[y mul w add x] = blend.Px [r, g, b, 8192]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = img
+]

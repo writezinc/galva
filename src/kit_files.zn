@@ -1,0 +1,616 @@
+# Picking files and folders in the look of the kit. See kit.zn.
+use 'rve' as rve
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './kit_core.zn' as core
+use './kit_basic.zn' as basic
+use './kit_text.zn' as field
+use './kit_menu.zn' as menu
+use './kit_windows.zn' as windows
+extern fn getenv [str name] str
+extern fn statx [int dirfd, str path, int flags, int mask, ptr int result] int
+extern fn mkdir [str path, int mode] int
+
+pub str recent_files = null
+
+int box_id = 90501
+int replace_id = 90502
+# 0 open one, 1 open several, 2 save, 3 a folder.
+int mode = 0
+int owner = 0
+str title = null
+str types = null
+int type_at = 0
+str dir = null
+str name = null
+str find = null
+str making = null
+int picked_owner = 0
+str result = null
+bool fresh_dir = false
+bool entered = false
+
+struct Item [
+    str name
+    bool folder
+    float size
+    float time
+    bool on
+]
+ptr Item items = null
+int room = 0
+int count = 0
+int at = 0
+bool failed = false
+ptr int info = null
+
+fn swap [str old, str new] str [
+    if [old] [ sys.free old ]
+    = core.copy new
+]
+
+# Fills size and time; 0 none, 1 file, 2 folder.
+float stat_size = 0.0
+float stat_time = 0.0
+fn look [str path] int [
+    if [not info] [ info = sys.alloc 64 ]
+    if [statx [0 sub 100], path, 0, 2047, info ne 0] [ = 0 ]
+    int kind = info[7] band 61440
+    float low = info[10]
+    if [low lt 0.0] [ low = low add 4294967296.0 ]
+    stat_size = low add info[11] mul 4294967296.0
+    stat_time = info[28]
+    if [kind eq 16384] [ = 2 ]
+    if [kind eq 32768] [ = 1 ]
+    = 0
+]
+
+fn base_at [str path] int [
+    int i = str.len path
+    while [i gt 0 and [str.at path, [i sub 1]] ne 47] [ i = i sub 1 ]
+    = i
+]
+fn inside [str folder, str file] str [
+    if [str.eq folder, '/'] [ = core.join '/', file ]
+    = core.join3 folder, '/', file
+]
+fn above [str path] str [
+    int i = base_at path
+    if [i le 1] [ = '/' ]
+    = core.part path, 0, [i sub 1]
+]
+fn home [] str [
+    str h = getenv 'HOME'
+    if [h] [ = h ]
+    = '/'
+]
+
+fn order [str a, str b] int [
+    int i = 0
+    while [true] [
+        int x = core.small_letter [str.at a, i]
+        int y = core.small_letter [str.at b, i]
+        if [x ne y] [ = x sub y ]
+        if [x eq 0] [ = 0 ]
+        i = i add 1
+    ]
+    = 0
+]
+fn goes_first [int a, int b] bool [
+    if [items[a].folder ne items[b].folder] [ = items[a].folder ]
+    = [order items[a].name, items[b].name] lt 0
+]
+fn sift [int from, int n] int [
+    while [from mul 2 add 1 lt n] [
+        int child = from mul 2 add 1
+        if [child add 1 lt n and [goes_first child, [child add 1]]] [ child = child add 1 ]
+        if [not goes_first from, child] [ = 0 ]
+        Item keep = items[from]
+        items[from] = items[child]
+        items[child] = keep
+        from = child
+    ]
+    = 0
+]
+fn sort [] int [
+    int i = count div 2
+    while [i gt 0] [
+        i = i sub 1
+        sift i, count
+    ]
+    i = count
+    while [i gt 1] [
+        i = i sub 1
+        Item keep = items[0]
+        items[0] = items[i]
+        items[i] = keep
+        sift 0, i
+    ]
+    = 0
+]
+
+fn read_dir [] int [
+    int i = 0
+    while [i lt count] [
+        sys.free items[i].name
+        i = i add 1
+    ]
+    count = 0
+    at = 0 sub 1
+    str all = fs.list dir
+    failed = not all
+    if [not all] [ = 0 ]
+    int n = str.len all
+    int from = 0
+    while [from lt n and count lt 5000] [
+        int to = core.entry_end all, 10, from
+        if [to gt from and [str.at all, from] ne 46] [
+            str file = str.slice all, from, to
+            int kind = look [inside dir, file]
+            if [kind eq 0] [ sys.free file ]
+            else [
+                if [count eq room] [
+                    room = room mul 2 add 256
+                    if [items] [ items = sys.realloc items, room ]
+                    else [ items = sys.alloc room ]
+                ]
+                items[count] = Item [file, kind eq 2, stat_size, stat_time, false]
+                count = count add 1
+            ]
+        ]
+        from = to add 1
+    ]
+    sys.free all
+    sort []
+    = 0
+]
+
+fn go [str path] int [
+    str to = core.copy path
+    int n = str.len to
+    if [n gt 1 and [str.at to, [n sub 1]] eq 47] [
+        str cut = str.slice to, 0, [n sub 1]
+        sys.free to
+        to = cut
+    ]
+    if [dir] [ sys.free dir ]
+    dir = to
+    find = swap find, ''
+    read_dir []
+    fresh_dir = true
+    core.again []
+    = 0
+]
+
+# The endings of type number n, like 'png,jpg'.
+fn endings [int n] str [
+    int i = 0
+    int all = str.len types
+    while [i lt all] [
+        int to = core.entry_end types, 59, i
+        if [n eq 0] [
+            int colon = core.entry_end types, 58, i
+            if [colon ge to] [ = '' ]
+            = core.part types, [colon add 1], to
+        ]
+        n = n sub 1
+        i = to add 1
+    ]
+    = ''
+]
+fn type_names [] str [
+    str out = ''
+    int i = 0
+    int all = str.len types
+    while [i lt all] [
+        int to = core.entry_end types, 59, i
+        int colon = core.entry_end types, 58, i
+        if [colon gt to] [ colon = to ]
+        out = core.join3 out, [core.part types, i, colon], '\n'
+        i = to add 1
+    ]
+    = core.join out, 'All files'
+]
+fn ends_in [str file, str ending] bool [
+    int n = [str.len file] sub [str.len ending]
+    if [n lt 1] [ = false ]
+    if [[str.at file, [n sub 1]] ne 46] [ = false ]
+    = core.same_letters file, n, ending
+]
+fn fits [int i] bool [
+    if [[str.len find] gt 0] [ if [not core.has_words items[i].name, find] [ = false ] ]
+    if [items[i].folder] [ = true ]
+    if [mode eq 3] [ = false ]
+    str list = endings type_at
+    if [[str.len list] eq 0] [ = true ]
+    int k = 0
+    int all = str.len list
+    while [k lt all] [
+        int to = core.entry_end list, 44, k
+        if [ends_in items[i].name, [core.part list, k, to]] [ = true ]
+        k = to add 1
+    ]
+    = false
+]
+
+fn show [int id, str words, str kinds, int how] int [
+    owner = id
+    mode = how
+    title = swap title, words
+    types = swap types, kinds
+    type_at = 0
+    picked_owner = 0
+    if [making] [ sys.free making ]
+    making = null
+    if [dir] [ go dir ]
+    else [ go [home []] ]
+    if [count eq 0 and failed] [ go [home []] ]
+    windows.dialog_open box_id
+    if [how eq 3] [ = 0 ]
+    # The name can be typed at once; its ending stays.
+    core.marks_next = 0
+    int cut = str.len name
+    int i = cut sub 1
+    while [i gt 0] [
+        if [[str.at name, i] eq 46] [
+            cut = i
+            break
+        ]
+        i = i sub 1
+    ]
+    core.focus_on [core.id box_id, 7]
+    core.marks_next = cut
+    = 0
+]
+pub fn open_file [int id, str words, str kinds, bool many] int [
+    name = swap name, ''
+    int how = 0
+    if [many] [ how = 1 ]
+    = show id, words, kinds, how
+]
+pub fn save_file [int id, str words, str kinds, str file] int [
+    int cut = 0
+    if [file] [ cut = base_at file ]
+    if [cut gt 1] [ dir = swap dir, [core.part file, 0, [cut sub 1]] ]
+    if [file] [ name = swap name, [core.part file, cut, [str.len file]] ]
+    else [ name = swap name, '' ]
+    = show id, words, kinds, 2
+]
+pub fn open_folder [int id, str words] int [
+    name = swap name, ''
+    = show id, words, '', 3
+]
+pub fn picked_file [int id] str [
+    if [picked_owner ne id or id eq 0 or not result] [ = null ]
+    picked_owner = 0
+    str r = core.temp result
+    result = null
+    = r
+]
+
+fn done [str path] int [
+    result = swap result, path
+    picked_owner = owner
+    windows.dialog_close box_id
+    core.again []
+    = 0
+]
+
+# Typed text may be a whole path, or start with ~ for the home folder.
+fn full_path [str words] str [
+    if [[str.at words, 0] eq 47] [ = words ]
+    if [[str.at words, 0] eq 126] [ = core.join [home []], [core.part words, 1, [str.len words]] ]
+    = inside dir, words
+]
+
+fn accept [] int [
+    if [mode eq 3] [
+        if [at ge 0] [ = done [inside dir, items[at].name] ]
+        = done dir
+    ]
+    if [mode eq 1] [
+        str all = ''
+        int i = 0
+        while [i lt count] [
+            if [items[i].on and not items[i].folder] [
+                if [[str.len all] gt 0] [ all = core.join all, '\n' ]
+                all = core.join all, [inside dir, items[i].name]
+            ]
+            i = i add 1
+        ]
+        if [[str.len all] gt 0] [ = done all ]
+    ]
+    if [[str.len name] eq 0] [
+        if [at ge 0] [ if [items[at].folder] [ = go [inside dir, items[at].name] ] ]
+        = 0
+    ]
+    str path = full_path name
+    int kind = look path
+    if [kind eq 2] [
+        name = swap name, ''
+        = go path
+    ]
+    if [mode ne 2] [
+        if [kind eq 1] [ = done path ]
+        = windows.problem 'There is no file with this name. Check the spelling.'
+    ]
+    # A new file gets the ending of its type.
+    str list = endings type_at
+    if [[str.len list] gt 0] [
+        str first = core.part list, 0, [core.entry_end list, 44, 0]
+        bool has = false
+        int k = 0
+        while [k lt str.len list] [
+            int to = core.entry_end list, 44, k
+            if [ends_in path, [core.part list, k, to]] [ has = true ]
+            k = to add 1
+        ]
+        if [not has] [ path = core.join3 path, '.', first ]
+    ]
+    if [look [above path] ne 2] [ = windows.problem 'This folder does not exist. Choose another one.' ]
+    if [look path eq 1] [
+        result = swap result, path
+        = windows.ask replace_id, 'Replace the file?', [core.join3 'There already is a file named ', [core.part path, [base_at path], [str.len path]], '. What is in it will be lost.'], 'Replace', null, true
+    ]
+    = done path
+]
+
+fn size_text [float size] str [
+    if [size lt 1000.0] [ = core.join [core.number_text size, 0], ' B' ]
+    if [size lt 1000000.0] [ = core.join [core.number_text [size div 1000.0], 0], ' KB' ]
+    if [size lt 1000000000.0] [ = core.join [core.number_text [size div 1000000.0], 1], ' MB' ]
+    = core.join [core.number_text [size div 1000000000.0], 1], ' GB'
+]
+fn icon_for [str file] str [
+    if [ends_in file, 'galva'] [ = icons.mark ]
+    str list = 'png,jpg,jpeg,webp,gif,bmp,svg,tif,tiff,mp4,mov,webm,mkv,avi,m4v,wav,mp3,ogg,flac,m4a,aac'
+    int n = core.entries list
+    int i = 0
+    while [i lt n] [
+        if [ends_in file, [core.entry list, i]] [
+            if [i lt 9] [ = icons.image ]
+            if [i lt 15] [ = icons.video ]
+            = icons.sound
+        ]
+        i = i add 1
+    ]
+    = icons.file
+]
+
+fn place [int n, float x, float y, float w, str icon, str label, str path] float [
+    if [look path ne 2] [ = y ]
+    if [basic.row [core.id box_id, [100 add n]], x, y, w, theme.row, icon, label, 0.0, [str.eq dir, path]] [ go path ]
+    = y add theme.row
+]
+
+pub fn draw [] int [
+    if [windows.answer replace_id eq 1] [
+        str path = core.temp result
+        result = null
+        done path
+    ]
+    if [not windows.dialog box_id, title, 760.0, 540.0] [ = 0 ]
+    float x = windows.in_x
+    float y = windows.in_y
+    float w = windows.in_w
+    float h = windows.in_h
+    core.tall = theme.control
+    float side = 150.0
+    float px = x sub 8.0
+    str me = home []
+    float py = y
+    py = place 0, px, py, side, icons.home, 'Home', me
+    py = place 1, px, py, side, icons.solid, 'Desktop', [inside me, 'Desktop']
+    py = place 2, px, py, side, icons.file, 'Documents', [inside me, 'Documents']
+    py = place 3, px, py, side, icons.import, 'Downloads', [inside me, 'Downloads']
+    py = place 4, px, py, side, icons.image, 'Pictures', [inside me, 'Pictures']
+    py = place 5, px, py, side, icons.video, 'Videos', [inside me, 'Videos']
+    py = place 6, px, py, side, icons.sound, 'Music', [inside me, 'Music']
+    py = place 7, px, py, side, icons.folder, 'Computer', '/'
+    if [recent_files] [
+        py = py add 12.0
+        core.words_at [px add 8.0], py, side, 24.0, 'Recent', theme.small, 500, theme.mu, 0
+        py = py add 24.0
+        int from = 0
+        int k = 0
+        while [from lt str.len recent_files and py add theme.row le y add h] [
+            int to = core.entry_end recent_files, 10, from
+            str path = core.part recent_files, from, to
+            if [basic.row [core.id box_id, [120 add k]], px, py, side, theme.row, null, [core.part path, [base_at path], [str.len path]], 0.0, false] [
+                if [mode eq 0 and [look path] eq 1] [ done path ]
+                else [ go [above path] ]
+            ]
+            py = py add theme.row
+            k = k add 1
+            from = to add 1
+        ]
+    ]
+
+    # Where we are: every part of the path goes there.
+    float lx = x add side add 12.0
+    float lw = w sub side sub 12.0
+    float find_w = 150.0
+    if [basic.icon_button [core.id box_id, 1], [lx sub 4.0], y, 28.0, icons.arrow_up, 'One folder up', 'Alt+Up'] [ go [above dir] ]
+    if [core.chord 'Alt+Up'] [ go [above dir] ]
+    float cx = lx add 28.0
+    float limit = lx add lw sub find_w sub 44.0
+    int start = 0
+    int n = str.len dir
+    while [start lt n and [core.width_of [core.part dir, start, n], theme.text, 500] add 60.0 gt limit sub cx] [
+        start = [core.entry_end dir, 47, [start add 1]]
+    ]
+    int cut = start
+    int k = 0
+    while [cut lt n and cx lt limit] [
+        int to = core.entry_end dir, 47, [cut add 1]
+        str words = core.part dir, [cut add 1], to
+        if [n eq 1] [ words = 'Computer' ]
+        if [k gt 0] [
+            core.icon icons.right, cx, [y add 9.0], 10.0, theme.faint
+            cx = cx add 10.0
+        ]
+        if [basic.plain_button [core.id box_id, [60 add k]], cx, y, [core.low [limit sub cx], [16.0 add core.width_of words, theme.text, 500]], words] [
+            go [core.part dir, 0, to]
+            break
+        ]
+        cx = cx add core.last_w
+        k = k add 1
+        cut = to
+    ]
+    if [mode ge 2] [
+        if [basic.icon_button [core.id box_id, 2], [lx add lw sub find_w sub 36.0], y, 28.0, icons.folder_new, 'New folder', null] [
+            making = core.copy 'New folder'
+            core.focus_on [core.id box_id, 3]
+        ]
+    ]
+    field.search [core.id box_id, 4], [lx add lw sub find_w], y, find_w, find, 'Search'
+    if [core.changed] [
+        find = swap find, core.text
+        at = 0 sub 1
+    ]
+    y = y add 38.0
+    float bottom = windows.in_y add h
+    float list_h = bottom sub y
+    if [making] [
+        core.icon icons.folder_new, [lx add 4.0], [y add 6.0], 16.0, theme.mu
+        bool made = core.key_here 13 or core.key_here core.key_num_enter
+        field.field [core.id box_id, 3], [lx add 28.0], y, [lw sub 28.0], making, 'Name of the folder'
+        str typed = core.text
+        if [core.settled] [
+            str path = inside dir, typed
+            bool cancel = not made or [str.len typed] eq 0
+            if [not cancel] [
+                if [mkdir path, 493 eq 0] [ go path ]
+                else [ windows.problem 'The folder could not be made here. Try another name or place.' ]
+            ]
+            if [making] [ sys.free making ]
+            making = null
+        ]
+        y = y add 36.0
+        list_h = list_h sub 36.0
+    ]
+    if [mode ne 3] [ list_h = list_h sub 44.0 ]
+
+    int rows = 0
+    int i = 0
+    while [i lt count] [
+        if [fits i] [ rows = rows add 1 ]
+        i = i add 1
+    ]
+    int list_id = core.id box_id, 5
+    # Arrows walk through the list, also while a name is typed.
+    int step = 0
+    if [not core.off] [
+        if [core.key_here core.key_down] [ step = 1 ]
+        if [core.key_here core.key_up] [ step = 0 sub 1 ]
+    ]
+    if [step ne 0] [
+        core.use_key []
+        int to = at
+        while [true] [
+            to = to add step
+            if [to lt 0 or to ge count] [
+                to = at
+                break
+            ]
+            if [fits to] [ break ]
+        ]
+        pick to, false
+        int line = 0
+        i = 0
+        while [i lt to] [
+            if [fits i] [ line = line add 1 ]
+            i = i add 1
+        ]
+        basic.scroll_show list_id, [line mul theme.row], theme.row
+    ]
+    if [fresh_dir] [
+        basic.scroll_to list_id, 0.0
+        fresh_dir = false
+    ]
+    if [rows eq 0] [
+        if [failed] [ basic.empty lx, y, lw, list_h, icons.lock, 'This folder can not be opened', 'Choose another one on the left.' ]
+        else [
+            if [[str.len find] gt 0] [ basic.empty lx, y, lw, list_h, icons.search, 'Nothing found', 'Try another word.' ]
+            else [ basic.empty lx, y, lw, list_h, icons.folder, 'Nothing here', 'No files that fit are in this folder.' ]
+        ]
+    ] else [
+        float top = y sub basic.scroll list_id, lx, y, lw, list_h, [rows mul theme.row]
+        str go_to = null
+        bool take = false
+        i = 0
+        while [i lt count] [
+            if [fits i] [
+                if [not core.hidden lx, top, lw, theme.row] [
+                    str icon = icons.folder
+                    if [not items[i].folder] [ icon = icon_for items[i].name ]
+                    bool twice = core.double_click lx, top, lw, theme.row
+                    if [basic.row [core.id list_id, i], lx, top, [lw sub 90.0], theme.row, icon, items[i].name, 0.0, items[i].on] [
+                        pick i, [mode eq 1 and [core.ctrl or core.shift]]
+                    ]
+                    if [not items[i].folder] [ core.words_at [lx add lw sub 88.0], top, 74.0, theme.row, [size_text items[i].size], theme.small, 400, theme.mu, 2 ]
+                    if [twice] [
+                        if [items[i].folder] [ go_to = inside dir, items[i].name ]
+                        else [ take = true ]
+                    ]
+                ]
+                top = top add theme.row
+            ]
+            i = i add 1
+        ]
+        basic.scroll_end []
+        if [go_to] [ go go_to ]
+        if [take] [ accept [] ]
+    ]
+    if [mode ne 3] [
+        float fy = bottom sub 30.0
+        float type_w = 0.0
+        if [[str.len types] gt 0] [
+            type_w = 180.0
+            type_at = menu.choice [core.id box_id, 6], [lx add lw sub type_w], fy, type_w, type_at, [type_names []]
+            type_w = type_w add 8.0
+        ]
+        bool enter = core.focused [core.id box_id, 7] and [core.key_here 13 or core.key_here core.key_num_enter]
+        field.field [core.id box_id, 7], lx, fy, [lw sub type_w], name, 'Name or path'
+        if [core.changed] [ name = swap name, core.text ]
+        # Enter in the name hands it in and goes on.
+        entered = enter and not core.off
+    ]
+    core.tall = theme.control_big
+    str main = 'Open'
+    if [mode eq 2] [ main = 'Save' ]
+    if [mode eq 3] [ main = 'Choose' ]
+    int did = windows.dialog_buttons main, 'Cancel'
+    if [did eq 1 or entered] [ accept [] ]
+    entered = false
+    windows.dialog_end []
+    = 0
+]
+fn pick [int i, bool more] int [
+    if [i lt 0 or i ge count] [ = 0 ]
+    int k = 0
+    if [not more] [
+        while [k lt count] [
+            items[k].on = false
+            k = k add 1
+        ]
+    ]
+    if [more and core.shift and at ge 0] [
+        k = at
+        int end = i
+        if [k gt end] [
+            k = i
+            end = at
+        ]
+        while [k le end] [
+            if [fits k] [ items[k].on = true ]
+            k = k add 1
+        ]
+    ] else [
+        if [more] [ items[i].on = not items[i].on ]
+        else [ items[i].on = true ]
+    ]
+    at = i
+    if [not items[i].folder and mode ne 3] [ name = swap name, items[i].name ]
+    = 0
+]

@@ -1,0 +1,488 @@
+# The picture of the viewer with what lies over it, and the strip below it:
+# size, quality, guides, playing, the time and the kept picture.
+use 'rve' as rve
+use './model.zn' as m
+use './session.zn' as s
+use './engine.zn' as engine
+use './kit.zn' as kit
+use './theme.zn' as look
+use './icons.zn' as icons
+use './viewer_eye.zn' as eye
+use './viewer_snap.zn' as snap
+
+pub bool checker_on = false
+pub bool safe_on = false
+pub bool rulers_on = false
+# The outlines of masks and paths, and the frames of layers.
+pub bool shapes_on = true
+
+int image = 0
+int kept_image = 0
+ptr int kept_pixels = null
+int kept_w = 0
+int kept_h = 0
+bool kept_fresh = false
+bool showing_kept = false
+int kept_since = 0
+
+int shown_w = 0
+int shown_h = 0
+int shown_mark = 0
+int late_since = 0
+bool late = false
+
+pub int picture_div = 1
+
+# As few pixels as the size on the screen needs.
+fn div_now [] int [
+    if [s.quality ge 1] [ = s.quality ]
+    int div = [1.0 div eye.eye_mag add 0.15] as int
+    = m.high 1, [m.low 4, div]
+]
+
+fn take_picture [] bool [
+    picture_div = div_now []
+    float at = s.playhead
+    engine.view s.comp, picture_div, at, s.playing
+    bool exact = engine.cached s.comp, s.playhead, picture_div
+    ptr int pixels = engine.nearest s.comp, s.playhead, picture_div
+    if [exact or s.playing or engine.failed s.comp, s.playhead, picture_div] [ late = false ]
+    else [
+        if [not late] [
+            late = true
+            late_since = kit.now
+        ]
+    ]
+    if [not pixels or engine.frame_w lt 1 or engine.frame_h lt 1] [ = false ]
+    int w = engine.frame_w
+    int h = engine.frame_h
+    int mark = engine.frame_mark
+    if [image eq 0] [ image = rve.image_new w, h ]
+    if [mark ne shown_mark or w ne shown_w or h ne shown_h or rve.image_lost image] [
+        if [not rve.image_put image, pixels, w, h] [ = false ]
+        shown_mark = mark
+        shown_w = w
+        shown_h = h
+    ]
+    = true
+]
+
+# The colour of the picture under the mouse, -1 beside it.
+pub fn color_at [float sx, float sy] int [
+    ptr int pixels = engine.nearest s.comp, s.playhead, picture_div
+    if [not pixels] [ = 0 sub 1 ]
+    float cx = eye.comp_x sx
+    float cy = eye.comp_y sy
+    if [cx lt 0.0 or cy lt 0.0 or cx ge m.comps[s.comp].w or cy ge m.comps[s.comp].h] [ = 0 sub 1 ]
+    int x = [cx mul engine.frame_w div m.comps[s.comp].w] as int
+    int y = [cy mul engine.frame_h div m.comps[s.comp].h] as int
+    x = m.low x, [engine.frame_w sub 1]
+    y = m.low y, [engine.frame_h sub 1]
+    = pixels[y mul engine.frame_w add x] band 16777215
+]
+
+fn keep_picture [] int [
+    ptr int pixels = engine.nearest s.comp, s.playhead, picture_div
+    if [not pixels] [ = 0 ]
+    int n = engine.frame_w mul engine.frame_h
+    if [kept_pixels] [ sys.free kept_pixels ]
+    kept_pixels = sys.alloc n
+    int i = 0
+    while [i lt n] [
+        kept_pixels[i] = pixels[i]
+        i = i add 1
+    ]
+    kept_w = engine.frame_w
+    kept_h = engine.frame_h
+    kept_fresh = true
+    = 1
+]
+
+fn paint_checker [float x, float y, float w, float h] int [
+    int light = 3421236
+    int dark = 2631720
+    if [not look.dark] [
+        light = 16777215
+        dark = 14737632
+    ]
+    rve.paint_fill x, y, w, h, light, 255
+    float size = 10.0
+    # Only the squares that can be seen.
+    float x0 = eye.most x, eye.eye_x
+    float y0 = eye.most y, eye.eye_y
+    float x1 = eye.least [x add w], [eye.eye_x add eye.eye_w]
+    float y1 = eye.least [y add h], [eye.eye_y add eye.eye_h]
+    int row = [[y0 sub y] div size] as int
+    while [y add [row mul size] lt y1] [
+        int col = [[x0 sub x] div size] as int
+        if [[row add col] mod 2 eq 0] [ col = col add 1 ]
+        while [x add [col mul size] lt x1] [
+            float px = x add [col mul size]
+            float py = y add [row mul size]
+            rve.paint_fill px, py, [eye.least size, [x add w sub px]], [eye.least size, [y add h sub py]], dark, 255
+            col = col add 2
+        ]
+        row = row add 1
+    ]
+    = 0
+]
+
+pub fn picture_paint [] int [
+    float x = eye.eye_left
+    float y = eye.eye_top
+    float w = m.comps[s.comp].w mul eye.eye_zoom
+    float h = m.comps[s.comp].h mul eye.eye_zoom
+    bool some = take_picture []
+    rve.paint_shadow x, [y add 4.0], w, h, 2.0, 24.0, 0, 70
+    if [checker_on] [ paint_checker x, y, w, h ]
+    else [ if [not some] [ rve.paint_fill x, y, w, h, m.comps[s.comp].background, 255 ] ]
+    if [showing_kept and kept_pixels] [
+        if [kept_image eq 0] [
+            kept_image = rve.image_new kept_w, kept_h
+            kept_fresh = true
+        ]
+        if [kept_fresh or rve.image_lost kept_image] [ rve.image_put kept_image, kept_pixels, kept_w, kept_h ]
+        kept_fresh = false
+        rve.paint_image kept_image, x, y, w, h, 255, [eye.eye_mag lt 2.0]
+        eye.tag [eye.eye_x add [eye.eye_w div 2.0]], [eye.eye_y add 10.0], 'Kept picture', 1
+        = 0
+    ]
+    if [some] [ rve.paint_image image, x, y, w, h, 255, [eye.eye_mag lt 2.0] ]
+    = 0
+]
+
+# The picture around a place much larger, to put a point exactly. `x`, `y` in
+# pixels of the composition; it is shown beside that place.
+pub fn loupe [float x, float y] int [
+    if [image eq 0 or engine.frame_w lt 8] [ = 0 ]
+    float size = 132.0
+    float seen = 26.0
+    float per = engine.frame_w div m.comps[s.comp].w
+    float sx = eye.across x
+    float sy = eye.down_at y
+    float left = sx add 34.0
+    float top = sy sub size sub 34.0
+    if [left add size gt eye.eye_x add eye.eye_w sub 8.0] [ left = sx sub size sub 34.0 ]
+    if [top lt eye.eye_y add 8.0] [ top = sy add 34.0 ]
+    rve.paint_shadow left, top, size, size, 14.0, 24.0, 0, 110
+    rve.paint_round [left sub 2.0], [top sub 2.0], [size add 4.0], [size add 4.0], 6.0, eye.grip_white, 255
+    rve.paint_fill left, top, size, size, m.comps[s.comp].background, 255
+    # Only what is inside the picture.
+    float x0 = x sub [seen div 2.0]
+    float y0 = y sub [seen div 2.0]
+    float big = size div seen
+    float cx0 = eye.most x0, 0.0
+    float cy0 = eye.most y0, 0.0
+    float cx1 = eye.least [x0 add seen], m.comps[s.comp].w
+    float cy1 = eye.least [y0 add seen], m.comps[s.comp].h
+    if [cx1 gt cx0 and cy1 gt cy0] [ rve.paint_image_part image, [cx0 mul per], [cy0 mul per], [[cx1 sub cx0] mul per], [[cy1 sub cy0] mul per], [left add [[cx0 sub x0] mul big]], [top add [[cy0 sub y0] mul big]], [[cx1 sub cx0] mul big], [[cy1 sub cy0] mul big], 255, false ]
+    float mx = left add [size div 2.0]
+    float my = top add [size div 2.0]
+    eye.stroke [mx sub 14.0], my, [mx sub 4.0], my, 1.5, look.ac
+    eye.stroke [mx add 4.0], my, [mx add 14.0], my, 1.5, look.ac
+    eye.stroke mx, [my sub 14.0], mx, [my sub 4.0], 1.5, look.ac
+    = eye.stroke mx, [my add 4.0], mx, [my add 14.0], 1.5, look.ac
+]
+
+# Only when a picture takes its time.
+pub fn late_paint [] int [
+    if [not late] [ = 0 ]
+    int passed = kit.now sub late_since
+    if [passed lt 300] [ = kit.later [301 sub passed] ]
+    = eye.tag [eye.eye_x add eye.eye_w sub 10.0], [eye.eye_y add eye.eye_h sub 32.0], 'Rendering', 2
+]
+
+fn frame_line [float part] int [
+    float w = m.comps[s.comp].w
+    float h = m.comps[s.comp].h
+    float x = eye.across [w mul part]
+    float y = eye.down_at [h mul part]
+    float ww = w mul [1.0 sub [part mul 2.0]] mul eye.eye_zoom
+    float hh = h mul [1.0 sub [part mul 2.0]] mul eye.eye_zoom
+    rve.paint_ring [x sub 1.0], [y sub 1.0], [ww add 2.0], [hh add 2.0], 0.0, 3.0, 0, 50
+    = rve.paint_ring x, y, ww, hh, 0.0, 1.0, eye.grip_white, 170
+]
+
+pub int guide_color = 5164136
+pub fn guides_paint [] int [
+    float w = m.comps[s.comp].w
+    float h = m.comps[s.comp].h
+    float left = eye.across 0.0
+    float top = eye.down_at 0.0
+    float right = eye.across w
+    float low = eye.down_at h
+    if [snap.grid_on and snap.grid_step mul eye.eye_zoom ge 4.0] [
+        float at = snap.grid_step
+        while [at lt w] [
+            rve.paint_line [eye.across at], top, [eye.across at], low, 1.0, eye.grip_white, 46
+            at = at add snap.grid_step
+        ]
+        at = snap.grid_step
+        while [at lt h] [
+            rve.paint_line left, [eye.down_at at], right, [eye.down_at at], 1.0, eye.grip_white, 46
+            at = at add snap.grid_step
+        ]
+    ]
+    if [safe_on] [
+        frame_line 0.05
+        frame_line 0.1
+        float x = eye.across [w div 2.0]
+        float y = eye.down_at [h div 2.0]
+        eye.stroke [x sub 8.0], y, [x add 8.0], y, 1.0, eye.grip_white
+        eye.stroke x, [y sub 8.0], x, [y add 8.0], 1.0, eye.grip_white
+    ]
+    if [snap.guides_on] [
+        int i = 0
+        while [i lt m.guide_count] [
+            if [not snap.guide_here i] [
+                i = i add 1
+                continue
+            ]
+            float at = snap.guide_at i
+            if [snap.guide_upright i] [ rve.paint_line [eye.across at], eye.eye_y, [eye.across at], [eye.eye_y add eye.eye_h], 1.0, guide_color, 220 ]
+            else [ rve.paint_line eye.eye_x, [eye.down_at at], [eye.eye_x add eye.eye_w], [eye.down_at at], 1.0, guide_color, 220 ]
+            i = i add 1
+        ]
+    ]
+    = 0
+]
+# Rulers along the top and the left, in pixels of the composition. The caller
+# has made room for them.
+pub float ruler_top = 18.0
+pub float ruler_left = 32.0
+
+# The smallest round step that is not crowded.
+fn ruler_step [] float [
+    float step = 1.0
+    int i = 0
+    while [step mul eye.eye_zoom lt 56.0 and i lt 24] [
+        if [i mod 3 eq 1] [ step = step mul 2.5 ]
+        else [ step = step mul 2.0 ]
+        i = i add 1
+    ]
+    = step
+]
+
+pub fn rulers_paint [float x, float y, float w, float h] int [
+    int ground = look.s1
+    int mark = look.mu
+    rve.paint_fill x, y, w, ruler_top, ground, 255
+    rve.paint_fill x, y, ruler_left, h, ground, 255
+    float step = ruler_step []
+    float part = step div 5.0
+    bool over = kit.on x, y, w, h
+    kit.clip [x add ruler_left], y, [w sub ruler_left], ruler_top
+    float at = part mul eye.whole_below [[eye.comp_x eye.eye_x] div part]
+    float end = eye.comp_x [x add w]
+    while [at le end] [
+        float px = eye.across at
+        bool big = eye.magnitude [at sub [step mul eye.nearest_whole [at div step]]] lt [part mul 0.1]
+        if [big] [
+            rve.paint_line px, [y add ruler_top sub 7.0], px, [y add ruler_top], 1.0, mark, 200
+            rve.paint_text [px add 3.0], [y add 2.0], [kit.number_text at, 0], 10.0, 500, mark, 255
+        ] else [ rve.paint_line px, [y add ruler_top sub 3.0], px, [y add ruler_top], 1.0, mark, 130 ]
+        at = at add part
+    ]
+    if [over] [ rve.paint_line kit.mx, y, kit.mx, [y add ruler_top], 1.0, look.ac, 255 ]
+    kit.unclip []
+    kit.clip x, [y add ruler_top], ruler_left, [h sub ruler_top]
+    at = part mul eye.whole_below [[eye.comp_y eye.eye_y] div part]
+    end = eye.comp_y [y add h]
+    while [at le end] [
+        float py = eye.down_at at
+        bool big = eye.magnitude [at sub [step mul eye.nearest_whole [at div step]]] lt [part mul 0.1]
+        if [big] [
+            rve.paint_line [x add ruler_left sub 7.0], py, [x add ruler_left], py, 1.0, mark, 200
+            rve.paint_text [x add 4.0], [py add 1.0], [kit.number_text at, 0], 10.0, 500, mark, 255
+        ] else [ rve.paint_line [x add ruler_left sub 3.0], py, [x add ruler_left], py, 1.0, mark, 130 ]
+        at = at add part
+    ]
+    if [over] [ rve.paint_line x, kit.my, [x add ruler_left], kit.my, 1.0, look.ac, 255 ]
+    kit.unclip []
+    rve.paint_fill x, y, ruler_left, ruler_top, ground, 255
+    = 0
+]
+
+pub fn guide_near [float sx, float sy] int [
+    if [not snap.guides_on] [ = 0 sub 1 ]
+    int i = 0
+    while [i lt m.guide_count] [
+        float at = snap.guide_at i
+        float far = 0.0
+        if [snap.guide_upright i] [ far = sx sub eye.across at ]
+        else [ far = sy sub eye.down_at at ]
+        if [snap.guide_here i and eye.magnitude far lt 5.0] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn play_or_stop [] int [
+    int c = s.comp
+    s.playing = not s.playing
+    if [not s.playing] [ = 0 ]
+    if [s.playhead lt m.comps[c].work_first or s.playhead ge m.comps[c].work_last sub 1] [ s.go m.comps[c].work_first ]
+    = 1
+]
+
+fn zoom_menu [int id, float x, float y, float w] int [
+    str words = kit.join [kit.number_text [eye.eye_mag mul 100.0], 0], '%'
+    if [kit.plain_button id, x, y, w, words] [
+        kit.menu_start []
+        kit.menu_item 1, icons.fit, 'Fit', 'Shift+/'
+        kit.menu_check eye.eye_fits
+        kit.menu_item 2, icons.full, '100%', '/'
+        kit.menu_gap []
+        kit.menu_item 3, null, '25%', ''
+        kit.menu_item 4, null, '50%', ''
+        kit.menu_item 5, null, '200%', ''
+        kit.menu_item 6, null, '400%', ''
+        kit.menu_item 7, null, '800%', ''
+        kit.menu_item 8, null, '1600%', ''
+        kit.menu_under id, x, y, w, kit.tall
+    ]
+    kit.tip 'Size of the picture', ''
+    int got = kit.menu_picked id
+    if [got eq 0] [ = 0 ]
+    if [got eq 1] [ = eye.eye_fit [] ]
+    float to = 1.0
+    if [got eq 3] [ to = 0.25 ]
+    if [got eq 4] [ to = 0.5 ]
+    if [got eq 5] [ to = 2.0 ]
+    if [got eq 6] [ to = 4.0 ]
+    if [got eq 7] [ to = 8.0 ]
+    if [got eq 8] [ to = 16.0 ]
+    = eye.eye_zoom_to to, [eye.eye_x add [eye.eye_w div 2.0]], [eye.eye_y add [eye.eye_h div 2.0]]
+]
+
+fn set_checker [] int [
+    checker_on = not checker_on
+    engine.alpha = checker_on
+    = engine.sync []
+]
+
+fn view_menu [int id, float x, float y, float size] int [
+    bool on = safe_on or snap.grid_on or [snap.guides_on and snap.guide_number [] gt 0] or rulers_on
+    if [kit.icon_toggle id, x, y, size, icons.guides, on, 'Guides and overlays', ''] [
+        kit.menu_start []
+        kit.menu_item 1, icons.safe, 'Safe areas', ''
+        kit.menu_check safe_on
+        kit.menu_item 2, icons.grid, 'Grid', ''
+        kit.menu_check snap.grid_on
+        kit.menu_item 3, icons.guides, 'Guides', ''
+        kit.menu_check snap.guides_on
+        kit.menu_item 9, icons.guides, 'Rulers', 'Ctrl+R'
+        kit.menu_check rulers_on
+        kit.menu_item 4, icons.mask, 'Masks and paths', ''
+        kit.menu_check shapes_on
+        kit.menu_item 5, icons.checker, 'Transparency', ''
+        kit.menu_check checker_on
+        kit.menu_gap []
+        kit.menu_item 6, icons.plus, 'Add upright guide', ''
+        kit.menu_item 7, icons.plus, 'Add level guide', ''
+        kit.menu_item 8, icons.trash, 'Remove all guides', ''
+        kit.menu_under id, x, y, size, size
+    ]
+    int got = kit.menu_picked id
+    if [got eq 1] [ safe_on = not safe_on ]
+    if [got eq 2] [ snap.grid_on = not snap.grid_on ]
+    if [got eq 3] [ snap.guides_on = not snap.guides_on ]
+    if [got eq 4] [ shapes_on = not shapes_on ]
+    if [got eq 5] [ set_checker [] ]
+    if [got eq 6 or got eq 7] [
+        snap.guides_on = true
+        if [got eq 6] [ snap.guide_add true, [m.comps[s.comp].w div 2.0] ]
+        else [ snap.guide_add false, [m.comps[s.comp].h div 2.0] ]
+        s.done 'Add guide', 0
+    ]
+    if [got eq 8] [
+        int i = m.guide_count sub 1
+        while [i ge 0] [
+            if [snap.guide_here i] [ m.free_guide i ]
+            i = i sub 1
+        ]
+        s.done 'Remove guides', 0
+    ]
+    if [got eq 9] [ rulers_on = not rulers_on ]
+    = got
+]
+
+fn snapshot_button [int id, float x, float y, float size] int [
+    showing_kept = false
+    kit.icon_button id, x, y, size, icons.snapshot, 'Keep this picture, hold to compare', ''
+    if [kit.held id] [
+        if [kit.pressed eq 1] [ kept_since = kit.now ]
+        int passed = kit.now sub kept_since
+        if [kept_pixels and passed ge 220] [ showing_kept = true ]
+        if [kit.let_go id] [
+            showing_kept = false
+            if [passed lt 220 or not kept_pixels] [
+                if [keep_picture [] gt 0] [ kit.toast 'Picture kept. Hold the button to compare.' ]
+            ]
+        ] else [ kit.later 40 ]
+    ]
+    = 0
+]
+
+pub fn strip_paint [int me, float x, float y, float w, float h] int [
+    float size = 28.0
+    float top = y add [[h sub size] div 2.0]
+    bool wide = w ge 620.0
+    bool middle = w ge 480.0
+    float at = x add 6.0
+    zoom_menu [kit.id me, 40], at, top, 56.0
+    at = at add 58.0
+    if [middle] [
+        int now = kit.choice [kit.id me, 41], at, top, 74.0, s.quality, 'Auto,Full,Half,Third,Quarter'
+        if [now ne s.quality] [ s.quality = now ]
+        kit.tip 'Quality of the picture', ''
+        at = at add 80.0
+    ]
+    view_menu [kit.id me, 42], at, top, size
+    at = at add size add 2.0
+    if [wide] [
+        if [kit.icon_toggle [kit.id me, 43], at, top, size, icons.checker, checker_on, 'Transparency', ''] [ set_checker [] ]
+        at = at add size add 2.0
+        if [kit.icon_toggle [kit.id me, 44], at, top, size, icons.mask, shapes_on, 'Masks and paths', ''] [ shapes_on = not shapes_on ]
+        at = at add size add 2.0
+    ]
+    float end = x add w sub 6.0
+    end = end sub size
+    snapshot_button [kit.id me, 45], end, top, size
+    if [w ge 400.0] [
+        float fps = m.comps[s.comp].fps
+        float frame = s.playhead
+        end = end sub 92.0
+        float to = kit.time_field [kit.id me, 46], end, top, 86.0, frame, fps
+        if [to ne frame] [ s.go [[to add 0.5] as int] ]
+        end = end sub 6.0
+    ]
+    # Playing sits in the middle, or in what is left of the room.
+    float all = size mul 6.0
+    float from = x add [[w sub all] div 2.0]
+    from = eye.most [eye.least from, [end sub all]], [at add 4.0]
+    if [from add all gt end add 2.0] [ all = end sub from ]
+    int last = m.comps[s.comp].frames sub 1
+    int i = 0
+    while [i lt 6] [
+        float bx = from add [size mul i]
+        i = i add 1
+        if [bx add size gt end add 2.0] [ break ]
+        int id = kit.id me, [50 add i]
+        if [i eq 1] [ if [kit.icon_button id, bx, top, size, icons.first, 'First frame', 'Home'] [ s.go 0 ] ]
+        if [i eq 2] [ if [kit.icon_button id, bx, top, size, icons.prev_frame, 'Previous frame', 'Page Up'] [ s.go [s.playhead sub 1] ] ]
+        if [i eq 3] [
+            str icon = icons.play
+            str tip = 'Play'
+            if [s.playing] [
+                icon = icons.pause
+                tip = 'Stop'
+            ]
+            if [kit.icon_button id, bx, top, size, icon, tip, 'Space'] [ play_or_stop [] ]
+        ]
+        if [i eq 4] [ if [kit.icon_button id, bx, top, size, icons.next_frame, 'Next frame', 'Page Down'] [ s.go [s.playhead add 1] ] ]
+        if [i eq 5] [ if [kit.icon_button id, bx, top, size, icons.last, 'Last frame', 'End'] [ s.go last ] ]
+        if [i eq 6] [ if [kit.icon_toggle id, bx, top, size, icons.loop, s.looping, 'Loop', 'Ctrl+L'] [ s.looping = not s.looping ] ]
+    ]
+    = 0
+]

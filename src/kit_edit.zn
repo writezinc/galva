@@ -1,0 +1,561 @@
+# Editing one piece of text: caret, selection, words, lines and undo. Offsets
+# count bytes. Knows no window, so it can be tested alone. See kit_text.zn.
+use './kit_core.zn' as core
+
+pub str buffer = null
+pub int caret = 0
+pub int anchor = 0
+# The clipboard. The caller fills it before `paste` and reads it after `copy`.
+pub str pocket = null
+pub bool pocket_new = false
+
+int undo_most = 200
+int undo_count = 0
+int undo_at = 0
+ptr str undo_text = null
+ptr int undo_caret = null
+ptr int undo_anchor = null
+# What the last change was, so a typed word is one step back.
+int last_kind = 0
+int last_caret = 0
+
+pub fn length [] int [
+    if [not buffer] [ = 0 ]
+    = str.len buffer
+]
+pub fn from [] int [
+    if [caret lt anchor] [ = caret ]
+    = anchor
+]
+pub fn to [] int [
+    if [caret gt anchor] [ = caret ]
+    = anchor
+]
+pub fn selected [] bool [ = caret ne anchor ]
+
+fn set_buffer [str owned] int [
+    if [buffer] [ sys.free buffer ]
+    buffer = owned
+    = 0
+]
+
+fn drop_undo [int n] int [
+    while [undo_count gt n] [
+        undo_count = undo_count sub 1
+        sys.free undo_text[undo_count]
+    ]
+    = 0
+]
+
+fn keep_step [] int [
+    if [not undo_text] [
+        undo_text = sys.alloc undo_most
+        undo_caret = sys.alloc undo_most
+        undo_anchor = sys.alloc undo_most
+    ]
+    if [undo_count eq undo_most] [
+        sys.free undo_text[0]
+        int i = 1
+        while [i lt undo_most] [
+            undo_text[i sub 1] = undo_text[i]
+            undo_caret[i sub 1] = undo_caret[i]
+            undo_anchor[i sub 1] = undo_anchor[i]
+            i = i add 1
+        ]
+        undo_count = undo_count sub 1
+    ]
+    undo_text[undo_count] = core.copy buffer
+    undo_caret[undo_count] = caret
+    undo_anchor[undo_count] = anchor
+    undo_count = undo_count add 1
+    undo_at = undo_count sub 1
+    = 0
+]
+
+pub fn open [str s] int [
+    set_buffer [core.copy s]
+    drop_undo 0
+    caret = length []
+    anchor = caret
+    last_kind = 0
+    keep_step []
+    = 0
+]
+pub fn close [] int [
+    drop_undo 0
+    if [buffer] [ sys.free buffer ]
+    buffer = null
+    caret = 0
+    anchor = 0
+    = 0
+]
+
+# Zero-width marks belong to the letter before them.
+fn joins [int c] bool [
+    if [c ge 768 and c le 879] [ = true ]
+    if [c ge 65024 and c le 65039 or c eq 8205 or c eq 8419] [ = true ]
+    = c ge 127995 and c le 127999
+]
+fn code_at [str s, int i] int [
+    int c = str.at s, i
+    if [c lt 192] [ = c ]
+    if [c lt 224] [ = [c band 31] mul 64 add [[str.at s, [i add 1]] band 63] ]
+    if [c lt 240] [ = [c band 15] mul 4096 add [[str.at s, [i add 1]] band 63] mul 64 add [[str.at s, [i add 2]] band 63] ]
+    = [c band 7] mul 262144 add [[str.at s, [i add 1]] band 63] mul 4096 add [[str.at s, [i add 2]] band 63] mul 64 add [[str.at s, [i add 3]] band 63]
+]
+fn step_right [str s, int i, int n] int [
+    if [i ge n] [ = n ]
+    i = i add 1
+    while [i lt n and [[str.at s, i] band 192] eq 128] [ i = i add 1 ]
+    = i
+]
+fn step_left [str s, int i] int [
+    if [i le 0] [ = 0 ]
+    i = i sub 1
+    while [i gt 0 and [[str.at s, i] band 192] eq 128] [ i = i sub 1 ]
+    = i
+]
+pub fn after [int i] int [
+    int n = length []
+    i = step_right buffer, i, n
+    while [i lt n] [
+        int c = code_at buffer, i
+        if [not joins c] [ = i ]
+        i = step_right buffer, i, n
+        # A joiner also takes what follows it.
+        if [c eq 8205] [ i = step_right buffer, i, n ]
+    ]
+    = i
+]
+pub fn before [int i] int [
+    i = step_left buffer, i
+    while [i gt 0] [
+        int c = code_at buffer, i
+        int p = step_left buffer, i
+        if [not joins c and [code_at buffer, p] ne 8205] [ = i ]
+        i = p
+    ]
+    = i
+]
+
+# 0 space, 1 letters and numbers, 2 the rest
+fn kind_of [int c] int [
+    if [c eq 32 or c eq 9 or c eq 10] [ = 0 ]
+    if [c ge 48 and c le 57 or c ge 65 and c le 90 or c ge 97 and c le 122 or c eq 95 or c ge 128] [ = 1 ]
+    = 2
+]
+pub fn word_right [int i] int [
+    int n = length []
+    if [i ge n] [ = n ]
+    int kind = kind_of [str.at buffer, i]
+    while [i lt n and kind ne 0 and [kind_of [str.at buffer, i]] eq kind] [ i = i add 1 ]
+    while [i lt n and [kind_of [str.at buffer, i]] eq 0] [ i = i add 1 ]
+    = i
+]
+pub fn word_left [int i] int [
+    while [i gt 0 and [kind_of [str.at buffer, [i sub 1]]] eq 0] [ i = i sub 1 ]
+    if [i eq 0] [ = 0 ]
+    int kind = kind_of [str.at buffer, [i sub 1]]
+    while [i gt 0 and [kind_of [str.at buffer, [i sub 1]]] eq kind] [ i = i sub 1 ]
+    = i
+]
+pub fn line_start [int i] int [
+    while [i gt 0 and [str.at buffer, [i sub 1]] ne 10] [ i = i sub 1 ]
+    = i
+]
+pub fn line_end [int i] int [
+    int n = length []
+    while [i lt n and [str.at buffer, i] ne 10] [ i = i add 1 ]
+    = i
+]
+
+pub fn mark [int start, int end] int [
+    anchor = start
+    caret = end
+    last_kind = 0
+    = 0
+]
+pub fn select_all [] int [ = mark 0, [length []] ]
+# The word around this place, for a double click.
+pub fn select_word [int i] int [
+    int n = length []
+    if [n eq 0] [ = 0 ]
+    if [i ge n] [ i = before n ]
+    int kind = kind_of [str.at buffer, i]
+    int a = i
+    int b = i
+    while [a gt 0 and [kind_of [str.at buffer, [a sub 1]]] eq kind] [ a = a sub 1 ]
+    while [b lt n and [kind_of [str.at buffer, b]] eq kind] [ b = b add 1 ]
+    = mark a, b
+]
+pub fn move_to [int i, bool keep] int [
+    caret = i
+    if [not keep] [ anchor = i ]
+    last_kind = 0
+    = 0
+]
+
+# Puts this in place of the selection. Kind 1 is typing, 2 is deleting: such
+# steps in a row are one step back.
+fn replace [int a, int b, str s, int kind] int [
+    str head = str.slice buffer, 0, a
+    str tail = str.slice buffer, b, [length []]
+    str half = str.concat head, s
+    bool same = kind ne 0 and kind eq last_kind and caret eq last_caret and undo_count gt 1
+    # A new word is a new step.
+    if [kind eq 1 and [str.at s, 0] eq 32] [ same = false ]
+    drop_undo [undo_at add 1]
+    if [undo_count gt 0] [
+        undo_caret[undo_count sub 1] = caret
+        undo_anchor[undo_count sub 1] = anchor
+    ]
+    if [same] [ drop_undo [undo_count sub 1] ]
+    set_buffer [str.concat half, tail]
+    sys.free head
+    sys.free tail
+    sys.free half
+    caret = a add str.len s
+    anchor = caret
+    last_kind = kind
+    last_caret = caret
+    keep_step []
+    = 0
+]
+# New lines become spaces when there is only one line.
+pub fn insert [str s, bool many] int [
+    if [str.eq s, ''] [ = 0 ]
+    int n = str.len s
+    bool plain = true
+    int i = 0
+    while [i lt n] [
+        int c = str.at s, i
+        if [c eq 13 or c lt 32 and c ne 10 and c ne 9 or c eq 127 or c eq 10 and not many] [ plain = false ]
+        i = i add 1
+    ]
+    int kind = 0
+    if [n le 4] [ kind = 1 ]
+    if [plain] [ = replace [from []], [to []], s, kind ]
+    str clean = str.slice '', 0, 0
+    int start = 0
+    i = 0
+    while [i le n] [
+        int c = str.at s, i
+        if [i eq n or c eq 13 or c lt 32 and c ne 10 and c ne 9 or c eq 127 or c eq 10 and not many] [
+            str piece = str.slice s, start, i
+            str more = str.concat clean, piece
+            sys.free clean
+            sys.free piece
+            clean = more
+            if [c eq 10 and i lt n and i add 1 lt n] [
+                more = str.concat clean, ' '
+                sys.free clean
+                clean = more
+            ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    replace [from []], [to []], clean, 0
+    sys.free clean
+    = 0
+]
+pub fn erase [int a, int b] int [
+    if [a ge b] [ = 0 ]
+    = replace a, b, '', 2
+]
+pub fn set_all [str s] int [
+    replace 0, [length []], s, 0
+    = select_all []
+]
+
+fn go_step [int n] bool [
+    if [n lt 0 or n ge undo_count] [ = false ]
+    undo_at = n
+    set_buffer [core.copy undo_text[n]]
+    caret = undo_caret[n]
+    anchor = undo_anchor[n]
+    last_kind = 0
+    = true
+]
+pub fn undo [] bool [ = go_step [undo_at sub 1] ]
+pub fn redo [] bool [ = go_step [undo_at add 1] ]
+
+pub fn copy [] int [
+    if [not selected []] [ = 0 ]
+    if [pocket] [ sys.free pocket ]
+    pocket = str.slice buffer, [from []], [to []]
+    pocket_new = true
+    = 0
+]
+pub fn paste [bool many] int [
+    if [not pocket] [ = 0 ]
+    = insert pocket, many
+]
+
+fn go [int i, bool shift] int [ = move_to i, shift ]
+
+# What a key does to the text. False when it means nothing here.
+pub fn press [int key, bool shift, bool ctrl, bool many] bool [
+    if [key eq core.key_left] [
+        if [selected [] and not shift and not ctrl] [ go [from []], false ]
+        else [
+            if [ctrl] [ go [word_left caret], shift ]
+            else [ go [before caret], shift ]
+        ]
+        = true
+    ]
+    if [key eq core.key_right] [
+        if [selected [] and not shift and not ctrl] [ go [to []], false ]
+        else [
+            if [ctrl] [ go [word_right caret], shift ]
+            else [ go [after caret], shift ]
+        ]
+        = true
+    ]
+    if [key eq core.key_home] [
+        if [ctrl] [ go 0, shift ]
+        else [ go [line_start caret], shift ]
+        = true
+    ]
+    if [key eq core.key_end] [
+        if [ctrl] [ go [length []], shift ]
+        else [ go [line_end caret], shift ]
+        = true
+    ]
+    if [key eq core.key_back] [
+        if [selected []] [ erase [from []], [to []] ]
+        else [
+            if [ctrl] [ erase [word_left caret], caret ]
+            else [ erase [before caret], caret ]
+        ]
+        = true
+    ]
+    if [key eq core.key_delete] [
+        if [selected []] [ erase [from []], [to []] ]
+        else [
+            if [ctrl] [ erase caret, [word_right caret] ]
+            else [ erase caret, [after caret] ]
+        ]
+        = true
+    ]
+    if [many and [key eq 13 or key eq core.key_num_enter] and not ctrl] [
+        insert '\n', true
+        = true
+    ]
+    if [not ctrl] [ = false ]
+    if [key eq 97] [
+        select_all []
+        = true
+    ]
+    if [key eq 99] [
+        copy []
+        = true
+    ]
+    if [key eq 120] [
+        copy []
+        erase [from []], [to []]
+        = true
+    ]
+    if [key eq 118] [
+        paste many
+        = true
+    ]
+    if [key eq 122 and not shift] [
+        undo []
+        = true
+    ]
+    if [key eq 121 or key eq 122] [
+        redo []
+        = true
+    ]
+    = false
+]
+
+# --- Numbers
+
+# A small calculator: + - * / and brackets, percent of nothing is itself.
+str sum = null
+int sum_at = 0
+bool sum_ok = true
+
+fn skip [] int [
+    while [[str.at sum, sum_at] eq 32] [ sum_at = sum_at add 1 ]
+    = str.at sum, sum_at
+]
+fn sum_number [] float [
+    float v = 0.0
+    bool any = false
+    while [[str.at sum, sum_at] ge 48 and [str.at sum, sum_at] le 57] [
+        v = v mul 10.0 add [str.at sum, sum_at] sub 48.0
+        sum_at = sum_at add 1
+        any = true
+    ]
+    int c = str.at sum, sum_at
+    # A comma works like a point: many keyboards have it on the number block.
+    if [c eq 46 or c eq 44] [
+        sum_at = sum_at add 1
+        float share = 0.1
+        while [[str.at sum, sum_at] ge 48 and [str.at sum, sum_at] le 57] [
+            v = v add share mul [[str.at sum, sum_at] sub 48.0]
+            share = share div 10.0
+            sum_at = sum_at add 1
+            any = true
+        ]
+    ]
+    if [not any] [ sum_ok = false ]
+    = v
+]
+fn sum_one [int deep] float [
+    if [deep gt 30] [
+        sum_ok = false
+        = 0.0
+    ]
+    int c = skip []
+    if [c eq 45] [
+        sum_at = sum_at add 1
+        = 0.0 sub sum_one [deep add 1]
+    ]
+    if [c eq 43] [
+        sum_at = sum_at add 1
+        = sum_one [deep add 1]
+    ]
+    if [c eq 40] [
+        sum_at = sum_at add 1
+        float v = sum_all [deep add 1]
+        if [skip [] eq 41] [ sum_at = sum_at add 1 ]
+        else [ sum_ok = false ]
+        = v
+    ]
+    = sum_number []
+]
+fn sum_times [int deep] float [
+    float v = sum_one deep
+    while [sum_ok] [
+        int c = skip []
+        if [c ne 42 and c ne 47 and c ne 120] [ = v ]
+        sum_at = sum_at add 1
+        float b = sum_one deep
+        if [c eq 47] [
+            if [b eq 0.0] [ sum_ok = false ]
+            else [ v = v div b ]
+        ] else [ v = v mul b ]
+    ]
+    = v
+]
+fn sum_all [int deep] float [
+    float v = sum_times deep
+    while [sum_ok] [
+        int c = skip []
+        if [c ne 43 and c ne 45] [ = v ]
+        sum_at = sum_at add 1
+        float b = sum_times deep
+        if [c eq 43] [ v = v add b ]
+        else [ v = v sub b ]
+    ]
+    = v
+]
+
+# '1920/2', '+=10', '*=2', '50%'. A unit after the number does not matter.
+pub fn parse_number [str s, float now] bool [
+    if [not s] [ = false ]
+    sum = s
+    sum_at = 0
+    sum_ok = true
+    int c = skip []
+    int does = 0
+    if [[str.at s, [sum_at add 1]] eq 61 and [c eq 43 or c eq 45 or c eq 42 or c eq 47]] [
+        does = c
+        sum_at = sum_at add 2
+    ]
+    if [c eq 61] [ sum_at = sum_at add 1 ]
+    float v = sum_all 0
+    if [not sum_ok] [ = false ]
+    c = skip []
+    # Only a unit may follow: letters, %, ° and the like.
+    if [c ge 48 and c le 57 or c eq 40 or c eq 41 or c eq 61] [ = false ]
+    core.parsed = match does [
+        is 43 [ now add v ]
+        is 45 [ now sub v ]
+        is 42 [ now mul v ]
+        else [ v ]
+    ]
+    if [does eq 47] [
+        if [v eq 0.0] [ = false ]
+        core.parsed = now div v
+    ]
+    = core.parsed eq core.parsed
+]
+
+# Frames from '1:12', '45', '200' (two seconds, as in 2:00) or '2.5s'.
+pub fn parse_time [str s, float fps] float [
+    float bad = 0.0 sub 1.0
+    if [not s] [ = bad ]
+    int base = core.round_fps fps
+    int n = str.len s
+    int i = 0
+    int parts = 0
+    int digits = 0
+    float total = 0.0
+    float now = 0.0
+    bool colon = false
+    bool dot = false
+    bool seconds = false
+    float share = 1.0
+    arr float 4 seen = [0.0, 0.0, 0.0, 0.0]
+    while [i lt n] [
+        int c = str.at s, i
+        if [c ge 48 and c le 57] [
+            if [dot] [
+                share = share div 10.0
+                now = now add share mul [c sub 48]
+            ] else [ now = now mul 10.0 add c sub 48.0 ]
+            digits = digits add 1
+        ] else [
+            if [c eq 58 or c eq 59] [
+                if [parts ge 3 or dot] [ = bad ]
+                seen[parts] = now
+                parts = parts add 1
+                now = 0.0
+                colon = true
+            ] else [
+                if [[c eq 46 or c eq 44] and not dot] [ dot = true ]
+                else [
+                    if [c eq 115 and digits gt 0] [ seconds = true ]
+                    else [
+                        if [c ne 32 and c ne 102] [ = bad ]
+                    ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    if [digits eq 0] [ = bad ]
+    if [dot or seconds and not colon] [ = core.floor [now mul fps add 0.5] ]
+    if [not colon] [
+        if [digits le 2] [ = now ]
+        # Pairs from the right: hours, minutes, seconds, frames.
+        float left = now
+        float unit = 1.0
+        int k = 0
+        while [k lt 4] [
+            float pair = left sub [core.floor [left div 100.0]] mul 100.0
+            if [k eq 3] [ pair = left ]
+            total = total add pair mul unit
+            left = core.floor [left div 100.0]
+            if [k eq 0] [ unit = base ]
+            else [ unit = unit mul 60.0 ]
+            k = k add 1
+        ]
+        = total
+    ]
+    float unit = 1.0
+    total = now
+    unit = base
+    i = parts sub 1
+    while [i ge 0] [
+        total = total add seen[i] mul unit
+        unit = unit mul 60.0
+        i = i sub 1
+    ]
+    = total
+]

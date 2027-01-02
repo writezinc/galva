@@ -1,0 +1,133 @@
+# One frame as a PNG picture in memory, made by a copy of this process, so the
+# window stays quick.
+use './model.zn' as m
+use './media.zn' as media
+use './render.zn' as render
+use './shared.zn' as sh
+
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+
+pub str problem = ''
+pub bytes picture = null
+pub int picture_len = 0
+pub int comp = 0
+pub int frame = 0
+pub int w = 0
+pub int h = 0
+
+int child = 0
+# Word 0: how many bytes, 1: it went well.
+ptr int note = null
+int room = 0
+
+fn no [str why] bool [
+    problem = why
+    = false
+]
+
+fn work [int c, int f, int wide] int [
+    media.patient = true
+    media.halt = null
+    int div = 1
+    while [div lt 4 and render.size_w c, [div add 1] ge wide] [ div = div add 1 ]
+    int fw = render.size_w c, div
+    int fh = render.size_h c, div
+    ptr int px = sys.alloc [fw mul fh]
+    if [not [render.frame c, f, div, px, 0, 0, fw, fh]] [ = 0 ]
+    # Red, green, blue, over the color behind everything.
+    bytes raw = bytes.alloc [fw mul fh mul 3]
+    int i = 0
+    while [i lt fw mul fh] [
+        bytes.set raw, [i mul 3], [[px[i] shr 16] band 255]
+        bytes.set raw, [i mul 3 add 1], [[px[i] shr 8] band 255]
+        bytes.set raw, [i mul 3 add 2], [px[i] band 255]
+        i = i add 1
+    ]
+    ptr int ends = sys.alloc 4
+    if [not [sh.pipe ends]] [ = 0 ]
+    if [not [sh.pipe [sh.at ends, 2]]] [ = 0 ]
+    str size = str.concat [int.str fw], 'x'
+    size = str.concat size, [int.str fh]
+    str to = str.concat 'scale=', [int.str w]
+    to = str.concat to, ':'
+    to = str.concat to, [int.str h]
+    sh.begin 'ffmpeg'
+    sh.arg2 '-v', 'error'
+    sh.arg2 '-f', 'rawvideo'
+    sh.arg2 '-pix_fmt', 'rgb24'
+    sh.arg2 '-s', size
+    sh.arg2 '-i', '-'
+    sh.arg2 '-vf', to
+    sh.arg2 '-f', 'image2pipe'
+    sh.arg2 '-c:v', 'png'
+    sh.arg '-'
+    int pid = sh.launch ends[0], ends[3], [0 sub 1], [0 sub 1], null
+    sh.shut ends[0]
+    sh.shut ends[3]
+    if [pid le 0] [ = 0 ]
+    if [not [sh.write_all ends[1], [[bytes.ptr raw] as ptr int], [fw mul fh mul 3]]] [ = 0 ]
+    sh.shut ends[1]
+    int n = sh.read_all ends[2], [sh.at note, 16], [room mul 4 sub 64], 20000
+    note[0] = n
+    if [n gt 60 and not sh.silent] [ sh.store [sh.at note, 1], 1 ]
+    = 0
+]
+
+# Begins a picture of this frame, at most `wide` pixels wide.
+pub fn start [int c, int f, int wide] bool [
+    if [child gt 0] [ = no 'Another picture is still being made.' ]
+    problem = ''
+    comp = c
+    frame = f
+    w = m.low wide, m.comps[c].w
+    h = m.high 1, [w mul m.comps[c].h div m.comps[c].w]
+    if [h gt 1920] [
+        h = 1920
+        w = m.high 1, [h mul m.comps[c].w div m.comps[c].h]
+    ]
+    int words = w mul h add 65536
+    if [note and words gt room] [
+        sh.unmap note, [room mul 4]
+        note = null
+    ]
+    if [not note] [
+        room = words
+        note = sh.memory room
+        if [not note] [ = no 'There is not enough memory.' ]
+    ]
+    note[0] = 0
+    note[1] = 0
+    child = sh.split []
+    if [child eq 0] [
+        sh.ignore_broken_pipes []
+        work c, f, wide
+        sh.leave 0
+    ]
+    if [child lt 0] [
+        child = 0
+        = no 'There is not enough memory.'
+    ]
+    = true
+]
+
+# True once it is there, or `problem` says why not.
+pub fn ready [] bool [
+    if [child le 0] [ = true ]
+    if [not [sh.ended child]] [ = false ]
+    child = 0
+    picture = null
+    picture_len = 0
+    if [note[1] ne 1] [
+        problem = 'The picture could not be made.'
+        = true
+    ]
+    picture_len = note[0]
+    picture = bytes.alloc picture_len
+    memcpy [[bytes.ptr picture] as ptr int], [sh.at note, 16], picture_len
+    = true
+]
+pub fn stop [] int [
+    if [child gt 0] [ sh.stop child ]
+    child = 0
+    = 0
+]

@@ -1,0 +1,726 @@
+# Finds out by itself how the camera moved, so a shaky shot can be calmed down
+# without track points. From every frame to the next it follows some hundred
+# corners spread over the picture, and takes the movement that most of them
+# agree on. What moves by itself in front of the camera is outvoted.
+#
+# Copies of this process share the frames. `pump` says when they are done;
+# latch.zn makes keyframes of what they found.
+use './model.zn' as m
+use './space.zn' as space
+use './pix.zn' as pix
+use './media.zn' as media
+use './render.zn' as render
+use './shared.zn' as sh
+link 'm'
+extern fn sqrt [float x] float
+extern fn floor [float x] float
+extern fn atan2 [float y, float x] float
+extern fn log [float x] float
+
+pub bool running = false
+pub str problem = ''
+pub int layer = 0
+# The first frame, and how many steps from one frame to the next there are.
+pub int first = 0
+pub int total = 0
+pub int done = 0
+# For every step five numbers: 1 when it is known, how far the middle of the
+# picture moved right and down, in pixels of the layer, the turn in radians and
+# the logarithm of the growth.
+pub ptr float steps = null
+
+# Words of the shared memory: how many steps each copy has done, from 16 on
+# whether it finished, from 64 on the steps.
+ptr int note = null
+int note_words = 0
+int hands = 0
+arr int 8 child = [0, 0, 0, 0, 0, 0, 0, 0]
+arr int 8 over = [0, 0, 0, 0, 0, 0, 0, 0]
+
+fn no [str why] bool [
+    problem = why
+    = false
+]
+fn low [int a, int b] int [
+    if [a lt b] [ = a ]
+    = b
+]
+fn high [int a, int b] int [
+    if [a gt b] [ = a ]
+    = b
+]
+fn size [float x] float [
+    if [x lt 0.0] [ = 0.0 sub x ]
+    = x
+]
+
+# A place in the picture before and where it is in the newest one. `hold` says
+# how well it can be followed.
+struct Point [
+    float x
+    float y
+    float to_x
+    float to_y
+    float hold
+    bool good
+]
+
+# The two pictures, each with smaller ones. Which one is the new one takes turns.
+int deepest = 6
+ptr ptr float grey = null
+int newest = 0
+int levels = 0
+arr int 6 wide = [0, 0, 0, 0, 0, 0]
+arr int 6 tall = [0, 0, 0, 0, 0, 0]
+# Pixels of the layer for one of the largest picture.
+int unit = 1
+
+fn prepare [int w, int h] int [
+    unit = [[high w, h] sub 1] div 1400 add 1
+    int nw = high 8, [w div unit]
+    int nh = high 8, [h div unit]
+    grey = sys.alloc [deepest mul 2]
+    levels = 0
+    while [levels lt deepest] [
+        if [levels gt 0 and [nw lt 20 or nh lt 20]] [ break ]
+        wide[levels] = nw
+        tall[levels] = nh
+        grey[levels] = sys.alloc [nw mul nh]
+        grey[deepest add levels] = sys.alloc [nw mul nh]
+        nw = nw div 2
+        nh = nh div 2
+        levels = levels add 1
+    ]
+    if [not points] [
+        points = sys.alloc most
+        mine = sys.alloc [side mul side]
+        rise_x = sys.alloc [side mul side]
+        rise_y = sys.alloc [side mul side]
+        rim = sys.alloc [[side add 2] mul [side add 2]]
+    ]
+    = 0
+]
+
+# Reads frame t as the newest picture.
+fn see [int l, int t, int x0, int y0, int w, int h] bool [
+    int img = render.piece l, t, x0, y0, [x0 add w], [y0 add h]
+    if [img lt 0] [ = false ]
+    newest = 1 sub newest
+    ptr float g = grey[newest mul deepest]
+    ptr int d = pix.imgs[img].d
+    int nw = wide[0]
+    int nh = tall[0]
+    int ox = x0 sub pix.imgs[img].x
+    int oy = y0 sub pix.imgs[img].y
+    int iw = pix.imgs[img].w
+    int ih = pix.imgs[img].h
+    float part = 1.0 div [8192.0 mul unit mul unit]
+    int y = 0
+    while [y lt nh] [
+        int x = 0
+        while [x lt nw] [
+            float sum = 0.0
+            int j = 0
+            while [j lt unit] [
+                int sy = high 0, [low [ih sub 1], [y mul unit add j add oy]]
+                int i = 0
+                while [i lt unit] [
+                    int sx = high 0, [low [iw sub 1], [x mul unit add i add ox]]
+                    int at = [sy mul iw add sx] mul 4
+                    sum = sum add [d[at] mul 0.2126] add [d[at add 1] mul 0.7152] add [d[at add 2] mul 0.0722]
+                    i = i add 1
+                ]
+                j = j add 1
+            ]
+            g[y mul nw add x] = sum mul part
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    pix.drop img
+    # A little soft, first along the rows and then down, against noise.
+    y = 0
+    while [y lt nh] [
+        int r = y mul nw
+        float before = g[r]
+        int x = 0
+        while [x lt nw] [
+            float now = g[r add x]
+            float next = now
+            if [x add 1 lt nw] [ next = g[r add x add 1] ]
+            g[r add x] = [before add now add now add next] div 4.0
+            before = now
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    int x = 0
+    while [x lt nw] [
+        float before = g[x]
+        y = 0
+        while [y lt nh] [
+            int r = y mul nw add x
+            float now = g[r]
+            float next = now
+            if [y add 1 lt nh] [ next = g[r add nw] ]
+            g[r] = [before add now add now add next] div 4.0
+            before = now
+            y = y add 1
+        ]
+        x = x add 1
+    ]
+    int k = 1
+    while [k lt levels] [
+        ptr float big = grey[newest mul deepest add k sub 1]
+        ptr float to = grey[newest mul deepest add k]
+        int bw = wide[k sub 1]
+        y = 0
+        while [y lt tall[k]] [
+            int i = 0
+            while [i lt wide[k]] [
+                int at = y mul 2 mul bw add [i mul 2]
+                to[y mul wide[k] add i] = [big[at] add big[at add 1] add big[at add bw] add big[at add bw add 1]] div 4.0
+                i = i add 1
+            ]
+            y = y add 1
+        ]
+        k = k add 1
+    ]
+    = true
+]
+
+# Corners. The picture before the newest one is cut into tiles, and each gives
+# the place that holds on best. Places are pixels of the largest picture, the
+# middle of the first one at 0.
+int most = 160
+int tiles_x = 16
+int tiles_y = 10
+ptr Point points = null
+int count = 0
+
+fn corners [] int [
+    int k = low 1, [levels sub 1]
+    ptr float g = grey[[1 sub newest] mul deepest add k]
+    int w = wide[k]
+    int h = tall[k]
+    int edge = 8
+    float best = 0.0
+    count = 0
+    int tile = 0
+    while [tile lt tiles_x mul tiles_y] [
+        int tx = tile mod tiles_x
+        int ty = tile div tiles_x
+        int x0 = edge add [[w sub [edge mul 2]] mul tx div tiles_x]
+        int x1 = edge add [[w sub [edge mul 2]] mul [tx add 1] div tiles_x]
+        int y0 = edge add [[h sub [edge mul 2]] mul ty div tiles_y]
+        int y1 = edge add [[h sub [edge mul 2]] mul [ty add 1] div tiles_y]
+        float top = 0.0
+        int px = 0
+        int py = 0
+        int y = y0
+        while [y lt y1] [
+            int x = x0
+            while [x lt x1] [
+                float xx = 0.0
+                float yy = 0.0
+                float xy = 0.0
+                int j = 0 sub 3
+                while [j le 3] [
+                    int r = [y add j] mul w add x
+                    int i = 0 sub 3
+                    while [i le 3] [
+                        float gx = g[r add i add 1] sub g[r add i sub 1]
+                        float gy = g[r add i add w] sub g[r add i sub w]
+                        xx = xx add [gx mul gx]
+                        yy = yy add [gy mul gy]
+                        xy = xy add [gx mul gy]
+                        i = i add 1
+                    ]
+                    j = j add 1
+                ]
+                float mid = [xx add yy] div 2.0
+                float off = [xx sub yy] div 2.0
+                float weak = mid sub sqrt [[off mul off] add [xy mul xy]]
+                if [weak gt top] [
+                    top = weak
+                    px = x
+                    py = y
+                ]
+                x = x add 2
+            ]
+            y = y add 2
+        ]
+        if [top gt 0.0008] [
+            float up = [1 shl k] as float
+            float fx = [px add 0.5] mul up sub 0.5
+            float fy = [py add 0.5] mul up sub 0.5
+            points[count] = Point [fx, fy, fx, fy, top, false]
+            count = count add 1
+            if [top gt best] [ best = top ]
+        ]
+        tile = tile add 1
+    ]
+    # What is a hundred times weaker than the best is most likely noise.
+    int kept = 0
+    int i = 0
+    while [i lt count] [
+        if [points[i].hold gt best mul 0.004] [
+            points[kept] = points[i]
+            kept = kept add 1
+        ]
+        i = i add 1
+    ]
+    count = kept
+    = count
+]
+
+# Following one place from one picture into the other, on the smallest first.
+int side = 21
+ptr float mine = null
+ptr float rise_x = null
+ptr float rise_y = null
+ptr float rim = null
+float went_x = 0.0
+float went_y = 0.0
+
+fn pick [ptr float g, int w, int h, float x, float y] float [
+    if [x lt 0.0] [ x = 0.0 ]
+    if [y lt 0.0] [ y = 0.0 ]
+    if [x gt w sub 1.001] [ x = w sub 1.001 ]
+    if [y gt h sub 1.001] [ y = h sub 1.001 ]
+    int ix = x as int
+    int iy = y as int
+    float u = x sub ix
+    float v = y sub iy
+    int r = iy mul w add ix
+    float a = g[r] add [[g[r add 1] sub g[r]] mul u]
+    float b = g[r add w] add [[g[r add w add 1] sub g[r add w]] mul u]
+    = a add [[b sub a] mul v]
+]
+
+# From picture `from` (0 or 1) to the other one, beginning with a move of
+# went_x, went_y; leaves the better one there.
+fn follow [int from, float x, float y] bool [
+    int half = side div 2
+    int n = side mul side
+    float full = [1 shl [levels sub 1]] as float
+    float dx = went_x div full
+    float dy = went_y div full
+    int k = levels sub 1
+    while [k ge 0] [
+        ptr float a = grey[from mul deepest add k]
+        ptr float b = grey[[1 sub from] mul deepest add k]
+        int w = wide[k]
+        int h = tall[k]
+        float up = [1 shl k] as float
+        float cx = [x add 0.5] div up sub 0.5
+        float cy = [y add 0.5] div up sub 0.5
+        int j = 0
+        int big = side add 2
+        while [j lt big] [
+            int i = 0
+            while [i lt big] [
+                rim[j mul big add i] = pick a, w, h, [cx add i sub half sub 1.0], [cy add j sub half sub 1.0]
+                i = i add 1
+            ]
+            j = j add 1
+        ]
+        float mean_x = 0.0
+        float mean_y = 0.0
+        float mean = 0.0
+        j = 0
+        while [j lt side] [
+            int i = 0
+            while [i lt side] [
+                int r = [j add 1] mul big add i add 1
+                int at = j mul side add i
+                mine[at] = rim[r]
+                rise_x[at] = [rim[r add 1] sub rim[r sub 1]] div 2.0
+                rise_y[at] = [rim[r add big] sub rim[r sub big]] div 2.0
+                mean = mean add mine[at]
+                mean_x = mean_x add rise_x[at]
+                mean_y = mean_y add rise_y[at]
+                i = i add 1
+            ]
+            j = j add 1
+        ]
+        mean = mean div n
+        mean_x = mean_x div n
+        mean_y = mean_y div n
+        float xx = 0.0
+        float yy = 0.0
+        float xy = 0.0
+        int i = 0
+        while [i lt n] [
+            mine[i] = mine[i] sub mean
+            rise_x[i] = rise_x[i] sub mean_x
+            rise_y[i] = rise_y[i] sub mean_y
+            xx = xx add [rise_x[i] mul rise_x[i]]
+            yy = yy add [rise_y[i] mul rise_y[i]]
+            xy = xy add [rise_x[i] mul rise_y[i]]
+            i = i add 1
+        ]
+        float det = [xx mul yy] sub [xy mul xy]
+        # On the small pictures a place can be too smooth; the next one helps.
+        if [det gt 0.0000001] [
+            int round = 0
+            while [round lt 14] [
+                float ex = 0.0
+                float ey = 0.0
+                j = 0
+                while [j lt side] [
+                    i = 0
+                    while [i lt side] [
+                        int at = j mul side add i
+                        float off = mine[at] sub [pick b, w, h, [cx add dx add i sub half], [cy add dy add j sub half]]
+                        ex = ex add [off mul rise_x[at]]
+                        ey = ey add [off mul rise_y[at]]
+                        i = i add 1
+                    ]
+                    j = j add 1
+                ]
+                float mx = [[yy mul ex] sub [xy mul ey]] div det
+                float my = [[xx mul ey] sub [xy mul ex]] div det
+                # Never further than it can know anything about.
+                float far = size mx add size my
+                if [far gt 8.0] [
+                    mx = mx mul 8.0 div far
+                    my = my mul 8.0 div far
+                ]
+                dx = dx add mx
+                dy = dy add my
+                round = round add 1
+                if [far lt 0.008] [ break ]
+            ]
+        ] else [ if [k eq 0] [ = false ] ]
+        if [k gt 0] [
+            dx = dx mul 2.0
+            dy = dy mul 2.0
+        ]
+        k = k sub 1
+    ]
+    if [dx ne dx or dy ne dy] [ = false ]
+    went_x = dx
+    went_y = dy
+    float ax = x add dx
+    float ay = y add dy
+    = ax ge 4.0 and ay ge 4.0 and ax lt wide[0] sub 4.0 and ay lt tall[0] sub 4.0
+]
+
+# The movement: a place p, seen from the middle of the picture, goes to
+# (turn_a p.x - turn_b p.y + move_x, turn_b p.x + turn_a p.y + move_y).
+float turn_a = 1.0
+float turn_b = 0.0
+float move_x = 0.0
+float move_y = 0.0
+int agree = 0
+
+fn vote [float within] int [
+    float mx = wide[0] div 2.0
+    float my = tall[0] div 2.0
+    agree = 0
+    int i = 0
+    while [i lt count] [
+        float x = points[i].x sub mx
+        float y = points[i].y sub my
+        float ex = [turn_a mul x] sub [turn_b mul y] add move_x add mx sub points[i].to_x
+        float ey = [turn_b mul x] add [turn_a mul y] add move_y add my sub points[i].to_y
+        points[i].good = [ex mul ex] add [ey mul ey] lt within mul within
+        if [points[i].good] [ agree = agree add 1 ]
+        i = i add 1
+    ]
+    = agree
+]
+
+# The best movement for all good points.
+fn settle [] bool [
+    if [agree lt 3] [ = false ]
+    float mx = wide[0] div 2.0
+    float my = tall[0] div 2.0
+    float px = 0.0
+    float py = 0.0
+    float qx = 0.0
+    float qy = 0.0
+    int i = 0
+    while [i lt count] [
+        if [points[i].good] [
+            px = px add points[i].x
+            py = py add points[i].y
+            qx = qx add points[i].to_x
+            qy = qy add points[i].to_y
+        ]
+        i = i add 1
+    ]
+    px = px div agree
+    py = py div agree
+    qx = qx div agree
+    qy = qy div agree
+    float a = 0.0
+    float b = 0.0
+    float all = 0.0
+    i = 0
+    while [i lt count] [
+        if [points[i].good] [
+            float ux = points[i].x sub px
+            float uy = points[i].y sub py
+            float vx = points[i].to_x sub qx
+            float vy = points[i].to_y sub qy
+            a = a add [ux mul vx] add [uy mul vy]
+            b = b add [ux mul vy] sub [uy mul vx]
+            all = all add [ux mul ux] add [uy mul uy]
+        ]
+        i = i add 1
+    ]
+    if [all lt 100.0] [ = false ]
+    turn_a = a div all
+    turn_b = b div all
+    px = px sub mx
+    py = py sub my
+    move_x = qx sub mx sub [[turn_a mul px] sub [turn_b mul py]]
+    move_y = qy sub my sub [[turn_b mul px] add [turn_a mul py]]
+    = true
+]
+
+int dice = 1
+fn throw [int n] int [
+    dice = [dice mul 1103515245 add 12345] band 2147483647
+    = [dice shr 8] mod n
+]
+
+# What most points agree on. False when they do not.
+fn elect [] bool [
+    if [count lt 4] [ = false ]
+    float mx = wide[0] div 2.0
+    float my = tall[0] div 2.0
+    dice = 1
+    int best = 0
+    float a = 1.0
+    float b = 0.0
+    float x = 0.0
+    float y = 0.0
+    int round = 0
+    while [round lt 200] [
+        round = round add 1
+        int i = throw count
+        int j = throw count
+        float ux = points[j].x sub points[i].x
+        float uy = points[j].y sub points[i].y
+        float all = [ux mul ux] add [uy mul uy]
+        if [all lt 900.0] [ continue ]
+        float vx = points[j].to_x sub points[i].to_x
+        float vy = points[j].to_y sub points[i].to_y
+        turn_a = [[ux mul vx] add [uy mul vy]] div all
+        turn_b = [[ux mul vy] sub [uy mul vx]] div all
+        # Nobody turns or zooms this far from one frame to the next.
+        if [size turn_b gt 0.35 or turn_a lt 0.7 or turn_a gt 1.4] [ continue ]
+        float px = points[i].x sub mx
+        float py = points[i].y sub my
+        move_x = points[i].to_x sub mx sub [[turn_a mul px] sub [turn_b mul py]]
+        move_y = points[i].to_y sub my sub [[turn_b mul px] add [turn_a mul py]]
+        vote 1.5
+        if [agree gt best] [
+            best = agree
+            a = turn_a
+            b = turn_b
+            x = move_x
+            y = move_y
+        ]
+    ]
+    if [best lt 4 or best mul 4 lt count] [ = false ]
+    turn_a = a
+    turn_b = b
+    move_x = x
+    move_y = y
+    vote 1.5
+    round = 0
+    while [round lt 4] [
+        if [not [settle []]] [ = false ]
+        float within = 1.0
+        if [round ge 2] [ within = 0.6 ]
+        vote within
+        round = round add 1
+    ]
+    if [agree lt 4] [ = false ]
+    = settle []
+]
+
+# From the picture before to the newest one.
+fn step_between [ptr float to] int [
+    to[0] = 0.0
+    to[1] = 0.0
+    to[2] = 0.0
+    to[3] = 0.0
+    to[4] = 0.0
+    if [corners [] lt 4] [ = 0 ]
+    int old = 1 sub newest
+    int kept = 0
+    int i = 0
+    while [i lt count] [
+        went_x = 0.0
+        went_y = 0.0
+        if [follow old, points[i].x, points[i].y] [
+            float dx = went_x
+            float dy = went_y
+            float x = points[i].x add dx
+            float y = points[i].y add dy
+            # And back again: whoever does not come home was mistaken.
+            went_x = 0.0 sub dx
+            went_y = 0.0 sub dy
+            if [follow newest, x, y] [
+                if [size [went_x add dx] add size [went_y add dy] lt 0.7] [
+                    points[kept] = Point [points[i].x, points[i].y, x, y, points[i].hold, false]
+                    kept = kept add 1
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    count = kept
+    if [not [elect []]] [ = 0 ]
+    to[1] = move_x mul unit
+    to[2] = move_y mul unit
+    to[3] = atan2 turn_b, turn_a
+    to[4] = [log [[turn_a mul turn_a] add [turn_b mul turn_b]]] div 2.0
+    to[0] = 1.0
+    = 1
+]
+
+# Steps `from` up to `to` in a copy of this process.
+fn work [int l, int hand, int from, int to] int [
+    media.patient = true
+    media.halt = null
+    media.brief = true
+    int w = [m.layer_w l] as int
+    int h = [m.layer_h l] as int
+    prepare w, h
+    bool before = see l, [first add from], 0, 0, w, h
+    int k = from
+    while [k lt to] [
+        bool now = see l, [first add k add 1], 0, 0, w, h
+        if [before and now] [ step_between [[sh.at note, [64 add [k mul 10]]] as ptr float] ]
+        before = now
+        k = k add 1
+        sh.store [sh.at note, hand], [k sub from]
+        media.tidy []
+    ]
+    = 0
+]
+
+# For the editor.
+
+# Is this a layer that can be calmed?
+pub fn fits [int l] bool [
+    int kind = m.layers[l].kind
+    if [kind ne m.l_video and kind ne m.l_comp] [ = no 'Select a video or a composition first.' ]
+    if [m.layers[l].three] [ = no 'Only flat layers can be held still. Switch 3D off first.' ]
+    = true
+]
+
+pub fn start [int l] bool [
+    if [running] [ = no 'It is still at work.' ]
+    if [not [fits l]] [ = false ]
+    first = m.high 0, m.layers[l].first
+    int last = [m.low m.comps[m.layers[l].comp].frames, m.layers[l].last] sub 1
+    if [last sub first lt 2] [ = no 'The layer is too short.' ]
+    total = last sub first
+    int words = 64 add [total mul 10]
+    if [note and words gt note_words] [
+        sh.unmap note, [note_words mul 4]
+        note = null
+    ]
+    if [not note] [
+        note_words = m.high words, 16384
+        note = sh.memory note_words
+        if [not note] [ = no 'There is not enough memory.' ]
+        steps = [sh.at note, 64] as ptr float
+    ]
+    int i = 0
+    while [i lt words] [
+        note[i] = 0
+        i = i add 1
+    ]
+    layer = l
+    done = 0
+    problem = ''
+    hands = m.low 3, [total div 12 add 1]
+    i = 0
+    while [i lt hands] [
+        int from = total mul i div hands
+        int to = total mul [i add 1] div hands
+        over[i] = 0
+        child[i] = sh.split []
+        if [child[i] eq 0] [
+            sh.ignore_broken_pipes []
+            work l, i, from, to
+            sh.store [sh.at note, [16 add i]], 1
+            sh.leave 0
+        ]
+        if [child[i] lt 0] [
+            hands = i
+            running = true
+            abandon []
+            = no 'There is not enough memory.'
+        ]
+        i = i add 1
+    ]
+    running = true
+    = true
+]
+
+# Every tick. 0 while it is at work, 1 when there is progress, 2 when it has
+# just ended; then `problem` is empty or says why nothing came of it.
+pub fn pump [] int [
+    if [not running] [ = 0 ]
+    int now = 0
+    int left = 0
+    int i = 0
+    while [i lt hands] [
+        if [over[i] eq 0] [
+            if [sh.ended child[i]] [ over[i] = 1 ]
+            else [ left = left add 1 ]
+        ]
+        now = now add sh.load [sh.at note, i]
+        i = i add 1
+    ]
+    bool news = now gt done
+    done = now
+    if [left gt 0] [
+        if [news] [ = 1 ]
+        = 0
+    ]
+    running = false
+    i = 0
+    while [i lt hands] [
+        if [note[16 add i] ne 1] [ problem = 'It stopped unexpectedly.' ]
+        i = i add 1
+    ]
+    if [[str.len problem] gt 0] [ = 2 ]
+    int known = 0
+    i = 0
+    while [i lt total] [
+        if [steps[i mul 5] gt 0.5] [ known = known add 1 ]
+        i = i add 1
+    ]
+    if [known mul 2 lt total] [ problem = 'Too little stands out in this picture to see how the camera moved.' ]
+    = 2
+]
+
+pub fn abandon [] int [
+    if [not running] [ = 0 ]
+    int i = 0
+    while [i lt hands] [
+        if [over[i] eq 0] [ sh.stop child[i] ]
+        over[i] = 1
+        i = i add 1
+    ]
+    running = false
+    = 0
+]
+
+# Waits until it is done; for the command line and for tests.
+pub fn finish [] int [
+    while [running] [
+        if [pump [] eq 0] [ sh.rest 3000 ]
+    ]
+    = 0
+]

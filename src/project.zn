@@ -1,0 +1,992 @@
+# The project panel: compositions and imported files. A picture and the facts
+# of the selected one on top, the list below, and what can be done with it at
+# the bottom.
+use 'rve' as rve
+use './kit.zn' as kit
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './model.zn' as m
+use './session.zn' as s
+use './shared.zn' as shared
+use './library.zn' as library
+use './arrange.zn' as arrange
+use './engine.zn' as engine
+extern fn getpid [] int
+
+int me = 1100
+# What `kit.open_file` offers for importing.
+pub str types = 'Everything that can be imported:png,jpg,jpeg,webp,gif,bmp,tif,tiff,tga,svg,mp4,mov,mkv,webm,avi,m4v,mpg,mpeg,mxf,wav,mp3,m4a,aac,ogg,opus,flac,aep,json,lottie;After Effects projects:aep;Lottie animations:json,lottie;Pictures:png,jpg,jpeg,webp,bmp,tif,tiff,tga,svg;Videos:mp4,mov,mkv,webm,avi,m4v,mpg,mpeg,mxf,gif;Sound:wav,mp3,m4a,aac,ogg,opus,flac'
+# The dialog for making (-1) or changing a composition is in dialogs.zn, which
+# comes after this file: it looks here every frame. -2 when nobody asked.
+pub int wants_settings = 0
+int nothing = 0
+
+# An item is twice its slot, plus one for a file.
+ptr int items = null
+int item_count = 0
+int item_room = 0
+ptr bool marks = null
+int mark_room = 0
+int listed_work = 0
+int current = 0
+int naming = 0
+str query = ''
+int listed_at = 0
+bool active = false
+# Which row menu is about.
+int about = 0
+bool ready = false
+
+fn start [] int [
+    ready = true
+    nothing = 0 sub 1
+    current = nothing
+    naming = nothing
+    about = nothing
+    listed_at = nothing
+    wants_settings = 0 sub 2
+    query = m.own ''
+    thumb_of = nothing
+    = 0
+]
+
+fn is_file [int item] bool [ = [item mod 2] eq 1 ]
+fn slot [int item] int [ = item div 2 ]
+
+fn there [int item] bool [
+    if [item lt 0] [ = false ]
+    int i = slot item
+    if [is_file item] [
+        if [i ge m.asset_count] [ = false ]
+        = m.assets[i].used
+    ]
+    if [i ge m.comp_count] [ = false ]
+    = m.comps[i].used
+]
+
+fn name_of [int item] str [
+    if [is_file item] [ = m.assets[slot item].name ]
+    = m.comps[slot item].name
+]
+
+fn icon_of [int item] str [
+    if [not is_file item] [ = 'comp' ]
+    int kind = m.assets[slot item].kind
+    if [kind eq m.a_video] [ = 'video' ]
+    if [kind eq m.a_audio] [ = 'sound' ]
+    = 'image'
+]
+
+# Is a in front of b? Compositions first, then by name.
+fn before [int a, int b] bool [
+    if [is_file a ne is_file b] [ = is_file b ]
+    str x = name_of a
+    str y = name_of b
+    int n = m.low [str.len x], [str.len y]
+    int i = 0
+    while [i lt n] [
+        int p = library.lower [str.at x, i]
+        int q = library.lower [str.at y, i]
+        if [p ne q] [ = p lt q ]
+        i = i add 1
+    ]
+    if [str.len x ne str.len y] [ = str.len x lt str.len y ]
+    = a lt b
+]
+
+fn put_item [int item] int [
+    if [not library.matches [name_of item], query] [ = 0 ]
+    if [item_count eq item_room] [
+        item_room = item_room mul 2 add 64
+        if [items] [ items = sys.realloc items, item_room ] else [ items = sys.alloc item_room ]
+    ]
+    int k = item_count
+    while [k gt 0] [
+        if [before items[k sub 1], item] [ break ]
+        items[k] = items[k sub 1]
+        k = k sub 1
+    ]
+    items[k] = item
+    item_count = item_count add 1
+    = 0
+]
+
+fn gather [] int [
+    if [listed_at eq m.revision] [ = 0 ]
+    listed_at = m.revision
+    item_count = 0
+    int i = 0
+    while [i lt m.comp_count] [
+        if [m.comps[i].used] [ put_item [i mul 2] ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt m.asset_count] [
+        if [m.assets[i].used] [ put_item [i mul 2 add 1] ]
+        i = i add 1
+    ]
+    int need = 2 mul [m.high m.comp_count, m.asset_count] add 2
+    if [need gt mark_room] [
+        ptr bool more = sys.alloc [need mul 2]
+        i = 0
+        while [i lt [need mul 2]] [
+            more[i] = false
+            if [i lt mark_room] [ more[i] = marks[i] ]
+            i = i add 1
+        ]
+        if [marks] [ sys.free marks ]
+        marks = more
+        mark_room = need mul 2
+    ]
+    i = 0
+    while [i lt mark_room] [
+        if [marks[i] and [listed_work ne s.work or not there i]] [ marks[i] = false ]
+        i = i add 1
+    ]
+    if [listed_work ne s.work or not there current] [ current = nothing ]
+    listed_work = s.work
+    if [not there naming] [ naming = nothing ]
+    = 0
+]
+
+fn row_of [int item] int [
+    int i = 0
+    while [i lt item_count] [
+        if [items[i] eq item] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn mark_only [int item] int [
+    int i = 0
+    while [i lt mark_room] [
+        marks[i] = i eq item
+        i = i add 1
+    ]
+    current = item
+    = 0
+]
+
+fn mark_count [] int [
+    int n = 0
+    int i = 0
+    while [i lt mark_room] [
+        if [marks[i]] [ n = n add 1 ]
+        i = i add 1
+    ]
+    = n
+]
+
+# mode as in session.pick_layer: 0 only this, 1 this too or not, 2 up to here.
+fn pick [int item, int mode] int [
+    if [mode eq 1] [
+        marks[item] = not marks[item]
+        current = item
+        = 0
+    ]
+    if [mode eq 2 and current ge 0] [
+        int a = row_of current
+        int b = row_of item
+        if [a ge 0 and b ge 0] [
+            int i = m.low a, b
+            while [i le [m.high a, b]] [
+                marks[items[i]] = true
+                i = i add 1
+            ]
+            = 0
+        ]
+    ]
+    = mark_only item
+]
+
+# Shows a composition or file in the list, selected.
+pub fn show [int kind, int slot_number] int [
+    if [not ready] [ start [] ]
+    int item = slot_number mul 2
+    if [kind eq s.drag_asset] [ item = item add 1 ]
+    listed_at = nothing
+    gather []
+    mark_only item
+    int row = row_of item
+    if [row ge 0] [ kit.scroll_show [kit.id me, 1], [row mul row_tall], row_tall ]
+    = 0
+]
+
+# How many layers show this.
+fn uses [int item] int [
+    int n = 0
+    int i = 0
+    int of = slot item
+    while [i lt m.layer_count] [
+        if [m.layers[i].used and m.layers[i].asset eq of] [
+            int kind = m.layers[i].kind
+            bool file = kind eq m.l_image or kind eq m.l_video or kind eq m.l_audio
+            if [is_file item and file] [ n = n add 1 ]
+            if [not is_file item and kind eq m.l_comp] [ n = n add 1 ]
+        ]
+        i = i add 1
+    ]
+    = n
+]
+
+# Importing.
+
+fn extension [str file, str end] bool [
+    int n = str.len file
+    int e = str.len end
+    if [n lt e] [ = false ]
+    int i = 0
+    while [i lt e] [
+        if [library.lower [str.at file, [n sub e add i]] ne [str.at end, i]] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# Files with a new line between them, as one step to undo. Returns the last
+# one that worked, or -1. `into` puts them into the open composition too.
+fn take_files [str files, bool into] int [
+    int last = 0 sub 1
+    int made = 0 sub 1
+    int start_at = 0
+    int i = 0
+    int n = str.len files
+    int count = 0
+    int before_all = s.steps_done []
+    while [i le n] [
+        bool end = i eq n
+        if [not end] [ end = str.at files, i eq 10 ]
+        if [end] [
+            if [i gt start_at] [
+                str file = str.slice files, start_at, i
+                int a = 0 sub 1
+                if [s.is_animation file] [
+                    made = s.import_animation file
+                    if [made ge 0] [
+                        count = count add 1
+                        # The first one opens, later ones wait in the list.
+                        if [not s.has_comp []] [ s.open_comp made ]
+                        else [ if [into] [ s.add_comp made ] ]
+                    ]
+                ] else [ a = s.import_file file ]
+                sys.free file
+                if [a ge 0] [
+                    last = a
+                    count = count add 1
+                    if [into] [
+                        if [not s.has_comp []] [ comp_from a ] else [ s.add_asset a ]
+                    ]
+                ]
+            ]
+            start_at = i add 1
+        ]
+        i = i add 1
+    ]
+    if [last ge 0] [ show s.drag_asset, last ]
+    else [ if [made ge 0] [ show s.drag_comp, made ] ]
+    if [last ge 0 or made ge 0] [
+        if [count gt 1 or into] [ s.join_steps before_all, 'Import' ]
+    ]
+    = last
+]
+
+pub fn import_many [str files] int [ = take_files files, false ]
+
+pub fn ask_for_files [] int [ = kit.open_file [kit.id me, 2], 'Import', types, true ]
+
+# A composition that fits a file, with the file in it.
+fn comp_from [int a] int [
+    int w = m.assets[a].w
+    int h = m.assets[a].h
+    float fps = m.assets[a].fps
+    int frames = m.assets[a].frames
+    if [w lt 4 or h lt 4] [
+        w = 1920
+        h = 1080
+    ]
+    if [fps lt 1.0 or fps gt 240.0] [ fps = 30.0 ]
+    if [m.assets[a].kind eq m.a_image] [ frames = 0 ]
+    if [m.assets[a].kind eq m.a_audio] [
+        # The frames of a sound are counted at its own rate.
+        if [m.assets[a].fps gt 0.0] [ frames = [m.assets[a].frames mul 30.0 div m.assets[a].fps] as int ]
+        fps = 30.0
+    ]
+    if [frames lt 1] [ frames = [fps mul 10.0] as int ]
+    str name = library.without_end m.assets[a].name
+    int c = m.new_comp name, w, h, fps, frames
+    sys.free name
+    s.open_comp c
+    s.add_asset a
+    = c
+]
+
+# Every action works on what is marked.
+
+fn use_marked [] int [
+    if [not s.has_comp []] [
+        if [there current and is_file current] [ = comp_from [slot current] ]
+        s.say 'Make a composition first.', true
+        = 0
+    ]
+    int i = item_count sub 1
+    while [i ge 0] [
+        int item = items[i]
+        if [marks[item]] [
+            if [is_file item] [ s.add_asset [slot item] ] else [ s.add_comp [slot item] ]
+        ]
+        i = i sub 1
+    ]
+    = 0
+]
+
+fn ask_delete [] int [
+    int n = mark_count []
+    if [n eq 0] [ = 0 ]
+    int used = 0
+    int i = 0
+    while [i lt mark_room] [
+        if [marks[i]] [ used = used add uses i ]
+        i = i add 1
+    ]
+    if [used eq 0] [ = delete_marked [] ]
+    str layers = ' layers show it. They will be deleted too.'
+    if [used eq 1] [ layers = ' layer shows it. It will be deleted too.' ]
+    str title = 'Delete these?'
+    if [n eq 1] [ title = kit.join3 'Delete “', [name_of current_marked []], '”?' ]
+    str text = kit.join [kit.temp [int.str used]], layers
+    = kit.ask [kit.id me, 3], title, text, 'Delete', '', true
+]
+
+fn current_marked [] int [
+    int i = 0
+    while [i lt mark_room] [
+        if [marks[i]] [ = i ]
+        i = i add 1
+    ]
+    = nothing
+]
+
+fn delete_marked [] int [
+    int n = 0
+    int i = 0
+    int before_all = s.steps_done []
+    while [i lt mark_room] [
+        if [marks[i]] [
+            if [there i] [
+                if [is_file i] [ s.remove_asset [slot i] ] else [ s.remove_comp [slot i] ]
+                n = n add 1
+            ]
+            marks[i] = false
+        ]
+        i = i add 1
+    ]
+    if [n gt 1] [ s.join_steps before_all, 'Delete from project' ]
+    current = nothing
+    listed_at = nothing
+    = n
+]
+
+fn rename [int item, str name] int [
+    str plain = str.trim name
+    if [[str.len plain] eq 0 or str.eq plain, [name_of item]] [
+        sys.free plain
+        = 0
+    ]
+    int i = slot item
+    if [is_file item] [
+        sys.free m.assets[i].name
+        m.assets[i].name = plain
+    ] else [
+        # Layers that still have the old name follow.
+        int l = 0
+        while [l lt m.layer_count] [
+            if [m.layers[l].used and m.layers[l].kind eq m.l_comp and m.layers[l].asset eq i] [
+                if [str.eq m.layers[l].name, m.comps[i].name] [
+                    sys.free m.layers[l].name
+                    m.layers[l].name = m.own plain
+                ]
+            ]
+            l = l add 1
+        ]
+        sys.free m.comps[i].name
+        m.comps[i].name = plain
+    ]
+    listed_at = nothing
+    = s.done 'Rename', 0
+]
+
+# Another file in place of this one; the layers stay as they are.
+fn replace [int item, str file] int [
+    int a = slot item
+    str old = m.own m.assets[a].path
+    if [s.is_animation file] [
+        sys.free old
+        = kit.problem 'An animation becomes a composition. Import it, then put it in place of the layer.'
+    ]
+    int found = s.import_file file
+    if [found lt 0] [
+        sys.free old
+        = 0
+    ]
+    if [found ne a] [
+        str path = m.own m.assets[found].path
+        str name = m.own m.assets[found].name
+        sys.free m.assets[a].path
+        sys.free m.assets[a].name
+        m.assets[a].path = path
+        m.assets[a].name = name
+        m.assets[a].kind = m.assets[found].kind
+        m.assets[a].w = m.assets[found].w
+        m.assets[a].h = m.assets[found].h
+        m.assets[a].fps = m.assets[found].fps
+        m.assets[a].frames = m.assets[found].frames
+        m.assets[a].sound = m.assets[found].sound
+        if [uses [found mul 2 add 1] eq 0] [ m.free_asset found ]
+    ]
+    m.assets[a].missing = false
+    find_others old, file
+    sys.free old
+    thumb_of = nothing
+    listed_at = nothing
+    = s.done 'Replace file', 0
+]
+
+# When one lost file is found, the others often lie next to it.
+fn find_others [str old, str file] int [
+    str dir = path.dirname file
+    int n = 0
+    int i = 0
+    while [i lt m.asset_count] [
+        if [m.assets[i].used] [
+            if [m.assets[i].missing] [
+                str base = path.basename m.assets[i].path
+                str near = path.join dir, base
+                sys.free base
+                if [fs.exists near] [
+                    sys.free m.assets[i].path
+                    m.assets[i].path = near
+                    m.assets[i].missing = false
+                    n = n add 1
+                ] else [ sys.free near ]
+            ]
+        ]
+        i = i add 1
+    ]
+    sys.free dir
+    if [n gt 0] [ s.say 'Other missing files were found there too.', false ]
+    = n
+]
+
+pub fn show_in_folder [str file] int [
+    str dir = path.dirname file
+    shared.begin 'xdg-open'
+    shared.arg dir
+    shared.launch [0 sub 1], [0 sub 1], [0 sub 1], [0 sub 1], null
+    sys.free dir
+    = 0
+]
+
+# What a dragged thing becomes once it is let go: see the end of session.zn.
+pub fn drop [] int [
+    int from = nothing
+    if [s.drag_kind eq s.drag_comp] [ from = s.drag_item mul 2 ]
+    if [s.drag_kind eq s.drag_asset] [ from = s.drag_item mul 2 add 1 ]
+    if [from lt 0 or not there from] [ = 0 ]
+    if [not s.has_comp []] [
+        if [is_file from] [ comp_from [slot from] ] else [ s.open_comp [slot from] ]
+        = 1
+    ]
+    int made = 0
+    int before_all = s.steps_done []
+    int i = item_count sub 1
+    bool many = marks[from]
+    while [i ge 0] [
+        int item = items[i]
+        i = i sub 1
+        if [item ne from and not [many and marks[item]]] [ continue ]
+        int l = 0 sub 1
+        int head = s.playhead
+        if [s.drop_frame ge 0] [ s.playhead = s.drop_frame ]
+        if [is_file item] [ l = s.add_asset [slot item] ] else [ l = s.add_comp [slot item] ]
+        s.playhead = head
+        if [l lt 0] [ continue ]
+        made = made add 1
+        if [s.drop_index ge 0] [ m.move_layer l, s.drop_index ]
+        if [s.drop_placed and m.layers[l].kind ne m.l_audio] [
+            int p = m.prop l, [0 sub 1], 'position'
+            m.set p, 0.0, s.drop_x, s.drop_y, 0.0, 0.0
+            m.props[m.prop l, [0 sub 1], 'position_x'].v[0] = s.drop_x
+            m.props[m.prop l, [0 sub 1], 'position_y'].v[0] = s.drop_y
+        ]
+        s.done 'Add to composition', 0
+    ]
+    s.join_steps before_all, 'Add to composition'
+    = made
+]
+
+pub fn drag_name [] str [
+    if [s.drag_kind eq s.drag_comp] [ = m.comps[s.drag_item].name ]
+    = m.assets[s.drag_item].name
+]
+pub fn drag_icon [] str [
+    int item = s.drag_item mul 2
+    if [s.drag_kind eq s.drag_asset] [ item = item add 1 ]
+    = icon_of item
+]
+pub fn drag_count [] int [
+    int item = s.drag_item mul 2
+    if [s.drag_kind eq s.drag_asset] [ item = item add 1 ]
+    if [item lt mark_room] [ if [marks[item]] [ = mark_count [] ] ]
+    = 1
+]
+
+# The small picture. ffmpeg makes it next to us, so a large film or a slow disk
+# never stops the window.
+int thumb_of = 0
+int thumb_work = 0
+int thumb_revision = 0
+int thumb_pid = 0
+int thumb_image = 0
+bool thumb_there = false
+int thumb_w = 0
+int thumb_h = 0
+int thumb_px = 288
+int thumb_time = 0
+str thumb_file = ''
+
+fn thumb_size [int w, int h] int [
+    if [w lt 1 or h lt 1] [
+        w = 16
+        h = 9
+    ]
+    thumb_w = thumb_px
+    thumb_h = [thumb_px mul [h mul 1.0] div w add 0.5] as int
+    int most = thumb_px mul 9 div 16
+    if [thumb_h gt most] [
+        thumb_h = most
+        thumb_w = [most mul [w mul 1.0] div h add 0.5] as int
+    ]
+    if [thumb_w lt 2] [ thumb_w = 2 ]
+    if [thumb_h lt 2] [ thumb_h = 2 ]
+    = 0
+]
+
+fn thumb_stop [] int [
+    if [thumb_pid gt 0] [ shared.stop thumb_pid ]
+    thumb_pid = 0
+    = 0
+]
+
+fn thumb_start [int a] int [
+    thumb_stop []
+    thumb_there = false
+    if [m.assets[a].missing] [ = 0 ]
+    bool sound = m.assets[a].kind eq m.a_audio
+    if [sound] [ thumb_size 16, 9 ] else [ thumb_size m.assets[a].w, m.assets[a].h ]
+    if [[str.len thumb_file] eq 0] [ thumb_file = str.concat '/tmp/galva-thumb-', [int.str [getpid []]] ]
+    str w = int.str thumb_w
+    str size = kit.join3 w, 'x', [kit.temp [int.str thumb_h]]
+    sys.free w
+    shared.begin 'ffmpeg'
+    shared.arg2 '-v', 'error'
+    shared.arg '-nostdin'
+    if [m.assets[a].kind eq m.a_video and m.assets[a].frames gt 60] [ shared.arg2 '-ss', '1' ]
+    shared.arg2 '-i', m.assets[a].path
+    if [sound] [
+        shared.arg2 '-filter_complex', [kit.join3 'aformat=channel_layouts=mono,showwavespic=s=', size, ':colors=0x2E66FF']
+    ] else [ shared.arg2 '-s', size ]
+    shared.arg2 '-frames:v', '1'
+    shared.arg2 '-f', 'rawvideo'
+    shared.arg2 '-pix_fmt', 'bgra'
+    shared.arg '-y'
+    shared.arg thumb_file
+    thumb_pid = shared.launch [0 sub 1], [0 sub 1], [0 sub 1], [0 sub 1], null
+    = 0
+]
+
+fn thumb_show [ptr int pixels, int w, int h] int [
+    if [thumb_image le 0] [ thumb_image = rve.image_new 0, 0 ]
+    thumb_there = rve.image_put thumb_image, pixels, w, h
+    = 0
+]
+
+fn thumb_poll [int item] int [
+    if [item ne thumb_of or thumb_work ne s.work or [thumb_image gt 0 and rve.image_lost thumb_image]] [
+        thumb_of = item
+        thumb_work = s.work
+        engine.belongs thumb_work
+        thumb_revision = nothing
+        thumb_there = false
+        thumb_stop []
+        if [is_file item] [ thumb_start [slot item] ]
+    ]
+    if [thumb_pid gt 0] [
+        if [not shared.ended thumb_pid] [
+            kit.later 60
+            = 0
+        ]
+        thumb_pid = 0
+        if [shared.result_code ne 0] [ = 0 ]
+        int fd = shared.open_read thumb_file
+        if [fd lt 0] [ = 0 ]
+        ptr int pixels = sys.alloc [thumb_w mul thumb_h]
+        int need = thumb_w mul thumb_h mul 4
+        if [shared.read_all fd, pixels, need, 100 eq need] [ thumb_show pixels, thumb_w, thumb_h ]
+        sys.free pixels
+        shared.shut fd
+        fs.remove thumb_file
+    ]
+    if [is_file item] [ = 0 ]
+    # A composition shows whichever of its frames is ready, now and then.
+    if [thumb_revision eq m.revision] [ = 0 ]
+    int since = s.ticks [] sub thumb_time
+    if [thumb_there and since ge 0 and since lt 1000] [ = 0 ]
+    int c = slot item
+    ptr int pixels = engine.nearest c, [m.comps[c].frames div 2], 2
+    if [not pixels] [ = 0 ]
+    if [engine.frame_w lt 1 or engine.frame_h lt 1] [ = 0 ]
+    thumb_size m.comps[c].w, m.comps[c].h
+    ptr int small = sys.alloc [thumb_w mul thumb_h]
+    int y = 0
+    while [y lt thumb_h] [
+        int sy = y mul engine.frame_h div thumb_h
+        int x = 0
+        while [x lt thumb_w] [
+            small[y mul thumb_w add x] = pixels[sy mul engine.frame_w add [x mul engine.frame_w div thumb_w]]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    thumb_show small, thumb_w, thumb_h
+    sys.free small
+    thumb_time = s.ticks []
+    thumb_revision = m.revision
+    = 0
+]
+
+pub fn stop [] int [
+    thumb_stop []
+    if [[str.len thumb_file] gt 0] [ if [fs.exists thumb_file] [ fs.remove thumb_file ] ]
+    = 0
+]
+
+# Painting.
+
+float row_tall = 28.0
+
+fn size_text [int w, int h] str [
+    = kit.join3 [kit.temp [int.str w]], ' × ', [kit.temp [int.str h]]
+]
+
+fn fps_text [float fps] str [ = kit.join [kit.number_text fps, 2], ' fps' ]
+
+fn facts [int item, int line] str [
+    int i = slot item
+    if [line eq 2] [
+        int n = uses item
+        if [is_file item] [ if [m.assets[i].missing] [ = 'File is missing' ] ]
+        if [n eq 0] [ = 'Not used yet' ]
+        if [n eq 1] [ = 'Used once' ]
+        = kit.join3 'Used ', [kit.temp [int.str n]], ' times'
+    ]
+    if [is_file item] [
+        int kind = m.assets[i].kind
+        if [kind eq m.a_audio] [
+            if [line eq 0] [ = 'Sound' ]
+            if [m.assets[i].fps le 0.0] [ = '' ]
+            = kit.seconds_text [m.assets[i].frames div m.assets[i].fps]
+        ]
+        if [line eq 0] [ = size_text m.assets[i].w, m.assets[i].h ]
+        if [kind eq m.a_image] [ = 'Picture' ]
+        if [m.assets[i].fps le 0.0] [ = 'Video' ]
+        = kit.join3 [fps_text m.assets[i].fps], ', ', [kit.seconds_text [m.assets[i].frames div m.assets[i].fps]]
+    ]
+    if [line eq 0] [ = size_text m.comps[i].w, m.comps[i].h ]
+    = kit.join3 [fps_text m.comps[i].fps], ', ', [kit.seconds_text [m.comps[i].frames div m.comps[i].fps]]
+]
+
+fn preview [float x, float y, float w, int item] int [
+    thumb_poll item
+    float bw = 112.0
+    float bh = 63.0
+    kit.box x, y, bw, bh, 8.0, theme.s2
+    if [thumb_there] [
+        float tw = bw
+        float th = bw mul thumb_h div thumb_w
+        if [th gt bh] [
+            th = bh
+            tw = bh mul thumb_w div thumb_h
+        ]
+        rve.paint_image thumb_image, [x add [bw sub tw] div 2.0], [y add [bh sub th] div 2.0], tw, th, 255, true
+    ] else [
+        kit.icon [icons.named [icon_of item]], [x add 46.0], [y add 21.0], 20.0, theme.mu
+    ]
+    if [kit.double_click x, y, bw, bh] [ open_item item ]
+    float tx = x add bw add 10.0
+    float tw = w sub bw sub 10.0
+    kit.words tx, [y sub 2.0], tw, 20.0, [name_of item], theme.text, 600, theme.tx, 0
+    int color = theme.mu
+    kit.words tx, [y add 17.0], tw, 16.0, [facts item, 0], theme.small, 400, color, 0
+    kit.words tx, [y add 33.0], tw, 16.0, [facts item, 1], theme.small, 400, color, 0
+    bool lost = false
+    if [is_file item] [ lost = m.assets[slot item].missing ]
+    if [lost] [
+        if [kit.plain_button [kit.id me, 5], [tx sub 8.0], [y add 44.0], 0.0, 'Find file…'] [ find_file item ]
+    ] else [ kit.words tx, [y add 49.0], tw, 16.0, [facts item, 2], theme.small, 400, color, 0 ]
+    = 0
+]
+
+fn find_file [int item] int [
+    about = item
+    = kit.open_file [kit.id me, 6], 'Find file', types, false
+]
+
+fn open_item [int item] int [
+    if [is_file item] [
+        mark_only item
+        = use_marked []
+    ]
+    = s.open_comp [slot item]
+]
+
+fn row_menu [int item] int [
+    about = item
+    int n = mark_count []
+    kit.menu_start []
+    if [not is_file item and n eq 1] [ kit.menu_item 1, [icons.named 'comp'], 'Open', '' ]
+    kit.menu_item 2, [icons.named 'plus'], 'Add to composition', ''
+    if [not s.has_comp []] [ kit.menu_off [] ]
+    if [is_file item and n eq 1] [ kit.menu_item 3, [icons.named 'comp'], 'New composition from this', '' ]
+    kit.menu_gap []
+    if [n eq 1] [
+        kit.menu_item 4, [icons.named 'pen'], 'Rename', 'Enter'
+        if [is_file item] [
+            kit.menu_item 5, [icons.named 'refresh'], 'Replace file…', ''
+            kit.menu_item 6, [icons.named 'folder'], 'Show in folder', ''
+        ] else [
+            kit.menu_item 7, [icons.named 'settings'], 'Composition settings…', 'Ctrl+K'
+            kit.menu_item 8, [icons.named 'duplicate'], 'Duplicate', ''
+        ]
+        kit.menu_gap []
+    ]
+    kit.menu_item 9, [icons.named 'trash'], 'Delete', 'Delete'
+    = kit.menu_open [kit.id me, 7], kit.mx, kit.my
+]
+
+fn empty_menu [] int [
+    kit.menu_start []
+    kit.menu_item 20, [icons.named 'comp'], 'New composition…', 'Ctrl+N'
+    kit.menu_item 21, [icons.named 'import'], 'Import…', 'Ctrl+I'
+    = kit.menu_open [kit.id me, 7], kit.mx, kit.my
+]
+
+fn answers [] int [
+    str file = kit.picked_file [kit.id me, 2]
+    if [file] [ import_many file ]
+    file = kit.picked_file [kit.id me, 6]
+    if [file and there about] [ replace about, file ]
+    if [kit.answer [kit.id me, 3] eq 1] [ delete_marked [] ]
+    int what = kit.menu_picked [kit.id me, 7]
+    if [what eq 0] [ = 0 ]
+    if [what eq 20] [
+        wants_settings = 0 sub 1
+        = 0
+    ]
+    if [what eq 21] [ = ask_for_files [] ]
+    if [what eq 2] [ = use_marked [] ]
+    if [what eq 9] [ = ask_delete [] ]
+    if [not there about] [ = 0 ]
+    if [what eq 1] [ = s.open_comp [slot about] ]
+    if [what eq 3] [ = comp_from [slot about] ]
+    if [what eq 4] [ = start_naming about ]
+    if [what eq 5] [ = find_file about ]
+    if [what eq 6] [ = show_in_folder m.assets[slot about].path ]
+    if [what eq 7] [ wants_settings = slot about ]
+    if [what eq 8] [ show s.drag_comp, [arrange.copy_comp [slot about]] ]
+    = 0
+]
+
+fn start_naming [int item] int [
+    naming = item
+    kit.focus_on [kit.id [me add 2], item]
+    = 0
+]
+
+fn draw_row [int item, float x, float y, float w] int [
+    int id = kit.id [me add 1], item
+    if [naming eq item] [
+        kit.icon [icons.named [icon_of item]], [x add 8.0], [y add 6.0], 16.0, theme.tx
+        kit.field [kit.id [me add 2], item], [x add 30.0], y, [w sub 30.0], [name_of item], 'Name'
+        if [kit.settled] [
+            rename item, kit.text
+            naming = nothing
+        ] else [ if [not kit.focused [kit.id [me add 2], item]] [ naming = nothing ] ]
+        = 0
+    ]
+    bool open = false
+    if [not is_file item] [ open = slot item eq s.comp ]
+    bool pressed = kit.row id, x, y, w, row_tall, null, '', 0.0, marks[item]
+    int color = theme.tx
+    bool lost = false
+    if [is_file item] [ lost = m.assets[slot item].missing ]
+    if [lost] [ color = theme.mu ]
+    str side = ''
+    if [is_file item] [
+        int i = slot item
+        if [m.assets[i].kind eq m.a_image] [ side = kit.join3 [kit.temp [int.str m.assets[i].w]], '×', [kit.temp [int.str m.assets[i].h]] ]
+        else [ if [m.assets[i].fps gt 0.0] [ side = kit.seconds_text [m.assets[i].frames div m.assets[i].fps] ] ]
+    ] else [ side = kit.seconds_text [m.comps[slot item].frames div m.comps[slot item].fps] ]
+    int side_color = theme.mu
+    if [lost] [
+        side = 'Missing'
+        side_color = theme.warn
+    ]
+    float right = kit.width side, theme.small, 400
+    kit.icon [icons.named [icon_of item]], [x add 8.0], [y add 6.0], 16.0, color
+    int weight = 400
+    if [open] [ weight = 600 ]
+    kit.words [x add 32.0], y, [w sub 32.0 sub right sub 18.0], row_tall, [name_of item], theme.text, weight, color, 0
+    kit.words [x add w sub right sub 8.0], y, [right add 1.0], row_tall, side, theme.small, 400, side_color, 0
+    if [pressed] [
+        int mode = 0
+        if [kit.ctrl] [ mode = 1 ]
+        if [kit.shift] [ mode = 2 ]
+        # A press on one of several keeps them all, for dragging them.
+        if [mode ne 0 or not marks[item]] [ pick item, mode ]
+        else [ current = item ]
+    ]
+    if [kit.let_go id and not kit.moved and not kit.ctrl and not kit.shift] [ mark_only item ]
+    if [kit.held id and kit.moved and s.drag_kind eq 0] [
+        s.drag_kind = s.drag_comp
+        if [is_file item] [ s.drag_kind = s.drag_asset ]
+        s.drag_item = slot item
+    ]
+    if [kit.double_click x, y, w, row_tall] [ open_item item ]
+    if [kit.right_click x, y, w, row_tall] [
+        if [not marks[item]] [ mark_only item ]
+        row_menu item
+    ]
+    = 0
+]
+
+fn step [int way] int [
+    if [item_count eq 0] [ = 0 ]
+    int row = 0
+    if [current ge 0] [ row = row_of current add way ]
+    if [row lt 0] [ row = 0 ]
+    if [row ge item_count] [ row = item_count sub 1 ]
+    mark_only items[row]
+    = kit.scroll_show [kit.id me, 1], [row mul row_tall], row_tall
+]
+
+fn keys [] int [
+    if [not active or kit.typing or kit.key eq 0 or not [kit.keys_free []]] [ = 0 ]
+    if [kit.chord 'Up'] [ = step [0 sub 1] ]
+    if [kit.chord 'Down'] [ = step 1 ]
+    if [mark_count [] eq 0] [ = 0 ]
+    if [kit.chord 'Delete'] [ = ask_delete [] ]
+    if [kit.chord 'Backspace'] [ = ask_delete [] ]
+    if [there current and marks[current]] [
+        if [kit.chord 'Enter' or kit.chord 'F2'] [ = start_naming current ]
+        if [not is_file current] [ if [kit.chord 'Ctrl+D'] [ = show s.drag_comp, [arrange.copy_comp [slot current]] ] ]
+    ]
+    if [kit.chord 'Ctrl+A'] [
+        int i = 0
+        while [i lt item_count] [
+            marks[items[i]] = true
+            i = i add 1
+        ]
+    ]
+    = 0
+]
+
+# A file from another program, let go anywhere in the window. Outside this
+# panel it also goes into the open composition.
+fn from_outside [bool here] int [
+    if [not kit.dropped] [ = 0 ]
+    if [extension kit.dropped, '.galva'] [
+        if [s.changed []] [ = kit.problem 'Save this project first, then open the other one.' ]
+        = s.open_file kit.dropped
+    ]
+    = take_files kit.dropped, [not here]
+]
+
+pub fn draw [float x, float y, float w, float h] int [
+    if [not ready] [ start [] ]
+    gather []
+    answers []
+    bool inside = kit.mx ge x and kit.my ge y and kit.mx lt [x add w] and kit.my lt [y add h]
+    from_outside inside
+    gather []
+    if [kit.pressed ne 0] [ active = kit.over x, y, w, h ]
+    kit.panel x, y, w, h
+    float px = x add theme.pad
+    float pw = w sub theme.pad mul 2.0
+    if [item_count eq 0 and [str.len query] eq 0] [
+        if [kit.empty_with [kit.id me, 8], x, y, w, [h sub 40.0], [icons.named 'folder'], 'Your project', 'Import pictures, videos and sound, or start with a composition.', 'Import…'] [ ask_for_files [] ]
+        bottom_bar px, [y add h sub 36.0], pw
+        = keys []
+    ]
+    float at = y add theme.pad
+    int shown = current
+    if [not there shown] [
+        shown = nothing
+        if [s.has_comp []] [ shown = s.comp mul 2 ]
+    ]
+    # Short panels keep the list and leave out the picture.
+    if [h ge 230.0] [
+        if [shown ge 0] [ preview px, at, pw, shown ]
+        at = at add 73.0
+    ]
+    if [kit.search [kit.id me, 4], px, at, pw, query, 'Search project'] [
+        sys.free query
+        query = m.own kit.text
+        listed_at = nothing
+        gather []
+    ]
+    at = at add 34.0
+    float room = y add h sub 40.0 sub at
+    float all = item_count mul row_tall
+    float down = kit.scroll [kit.id me, 1], [x add 4.0], at, [w sub 8.0], room, all
+    int i = [down div row_tall] as int
+    while [i lt item_count] [
+        float ry = at add [i mul row_tall] sub down
+        if [ry gt [at add room]] [ break ]
+        draw_row items[i], [x add 6.0], ry, [w sub 12.0]
+        i = i add 1
+    ]
+    if [item_count eq 0] [ kit.words px, [at add 8.0], pw, 20.0, 'Nothing has that name.', theme.text, 400, theme.mu, 0 ]
+    float used = all sub down
+    if [used lt room] [
+        if [kit.right_click x, [at add used], w, [room sub used]] [
+            mark_only nothing
+            empty_menu []
+        ]
+        if [kit.pressed eq 1 and kit.over x, [at add used], w, [room sub used]] [ mark_only nothing ]
+    ]
+    kit.scroll_end []
+    bottom_bar px, [y add h sub 36.0], pw
+    = keys []
+]
+
+fn bottom_bar [float x, float y, float w] int [
+    float at = x sub 6.0
+    if [kit.icon_button [kit.id me, 10], at, y, 28.0, [icons.named 'import'], 'Import files', 'Ctrl+I'] [ ask_for_files [] ]
+    at = at add 30.0
+    if [kit.icon_button [kit.id me, 11], at, y, 28.0, [icons.named 'comp'], 'New composition', 'Ctrl+N'] [ wants_settings = 0 sub 1 ]
+    int n = mark_count []
+    int c = nothing
+    if [n eq 1] [ if [there current and not is_file current] [ c = slot current ] ]
+    at = at add 30.0
+    kit.off = c lt 0
+    if [kit.icon_button [kit.id me, 12], at, y, 28.0, [icons.named 'settings'], 'Composition settings', ''] [ wants_settings = c ]
+    kit.off = n eq 0
+    if [kit.icon_button [kit.id me, 13], [x add w sub 22.0], y, 28.0, [icons.named 'trash'], 'Delete from project', 'Delete'] [ ask_delete [] ]
+    kit.off = false
+    if [n gt 1] [
+        str text = kit.join [kit.temp [int.str n]], ' selected'
+        kit.words [at add 36.0], y, [w sub 130.0], 28.0, text, theme.small, 400, theme.mu, 0
+    ]
+    = 0
+]

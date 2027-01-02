@@ -1,0 +1,568 @@
+# Buttons, switches, sliders, rows, scrolling. See kit.zn.
+use 'rve' as rve
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './kit_core.zn' as core
+
+# --- Scrolling
+
+int scroll_most = 16
+int scroll_depth = 0
+ptr int scroll_ids = null
+ptr float scroll_box = null
+
+fn scroll_limit [int id] float [ = core.high 0.0, [[core.memory id, 1] sub [core.memory id, 2]] ]
+
+pub fn scroll_at [int id] float [ = core.memory id, 0 ]
+pub fn scroll_to [int id, float at] int [
+    core.remember id, 0, [core.clamp at, 0.0, [scroll_limit id]]
+    core.again []
+    = 0
+]
+pub fn scroll_show [int id, float at, float size] int [
+    float now = core.memory id, 0
+    float seen = core.memory id, 2
+    if [at add size gt now add seen] [ now = at add size sub seen ]
+    if [at lt now] [ now = at ]
+    if [now ne core.memory id, 0] [ scroll_to id, now ]
+    = 0
+]
+
+# The bar is thin and lies over what it scrolls; it grows under the mouse.
+pub fn bar [int id, float x, float y, float length, bool upright, float at, float seen, float all] float [
+    float most = all sub seen
+    if [most le 0.5 or length lt 24.0] [ = 0.0 ]
+    float thumb = core.high 28.0, [length mul seen div all]
+    if [thumb gt length sub 8.0] [ thumb = length mul 0.5 ]
+    float room = length sub thumb
+    float wide = 12.0
+    int me = core.id id, 81
+    float along = 0.0
+    if [upright] [
+        core.touch me, x, y, wide, length
+        along = core.my sub y
+    ] else [
+        core.touch me, x, y, length, wide
+        along = core.mx sub x
+    ]
+    bool mine = core.held me
+    if [mine and core.pressed eq 1] [
+        # A press beside the thumb brings its middle there.
+        float from = room mul at div most
+        if [along lt from or along gt from add thumb] [
+            at = core.clamp [[along sub thumb div 2.0] mul most div room], 0.0, most
+        ]
+        core.remember me, 0, [along sub [room mul at div most]]
+    ]
+    if [mine] [ at = core.clamp [[along sub [core.memory me, 0]] mul most div room], 0.0, most ]
+    bool near = mine
+    if [upright] [ near = near or core.over x, y, wide, length ]
+    else [ near = near or core.over x, y, length, wide ]
+    float grown = 0.0
+    if [near] [ grown = 1.0 ]
+    grown = core.ease me, grown, 140.0
+    float thick = 4.0 add grown mul 3.0
+    int alpha = core.part_of [0.34 add 0.3 mul grown]
+    float from = room mul at div most
+    float side = wide sub thick sub 2.0
+    if [upright] [ rve.paint_round [x add side], [y add from add 2.0], thick, [thumb sub 4.0], [thick div 2.0], theme.mu, alpha ]
+    else [ rve.paint_round [x add from add 2.0], [y add side], [thumb sub 4.0], thick, [thick div 2.0], theme.mu, alpha ]
+    = at
+]
+
+pub fn scroll [int id, float x, float y, float w, float h, float all] float [
+    if [not scroll_ids] [
+        scroll_ids = sys.alloc scroll_most
+        scroll_box = sys.alloc [scroll_most mul 4]
+    ]
+    core.remember id, 1, all
+    core.remember id, 2, h
+    float at = core.clamp [core.memory id, 0], 0.0, [scroll_limit id]
+    core.remember id, 0, at
+    if [scroll_depth lt scroll_most] [
+        scroll_ids[scroll_depth] = id
+        scroll_box[scroll_depth mul 4] = x
+        scroll_box[scroll_depth mul 4 add 1] = y
+        scroll_box[scroll_depth mul 4 add 2] = w
+        scroll_box[scroll_depth mul 4 add 3] = h
+    ]
+    scroll_depth = scroll_depth add 1
+    core.clip x, y, w, h
+    = core.floor at
+]
+
+pub fn scroll_end [] int [
+    if [scroll_depth eq 0] [ = 0 ]
+    scroll_depth = scroll_depth sub 1
+    if [scroll_depth ge scroll_most] [
+        core.unclip []
+        = 0
+    ]
+    int id = scroll_ids[scroll_depth]
+    float x = scroll_box[scroll_depth mul 4]
+    float y = scroll_box[scroll_depth mul 4 add 1]
+    float w = scroll_box[scroll_depth mul 4 add 2]
+    float h = scroll_box[scroll_depth mul 4 add 3]
+    float at = core.memory id, 0
+    float most = scroll_limit id
+    bool here = core.on x, y, w, h
+    if [here and core.wheel_y ne 0.0 and most gt 0.0 and not core.ctrl] [
+        at = core.clamp [at sub core.wheel_y mul 56.0], 0.0, most
+        core.wheel_y = 0.0
+        core.again []
+    ]
+    float shown = 0.0
+    if [here] [ shown = 1.0 ]
+    if [core.active eq core.id [core.id id, 80], 81] [ shown = 1.0 ]
+    shown = core.ease [core.id id, 82], shown, 160.0
+    if [shown gt 0.02 and most gt 0.5] [
+        float fade = core.fade
+        core.fade = fade mul shown
+        at = bar [core.id id, 80], [x add w sub 12.0], [y add 2.0], [h sub 4.0], true, at, h, [core.memory id, 1]
+        core.fade = fade
+    ]
+    core.remember id, 0, at
+    core.unclip []
+    = 0
+]
+
+# --- Buttons
+
+fn hover_part [int id, float x, float y, float w, float h] float [
+    float goal = 0.0
+    if [core.on x, y, w, h and not core.off] [
+        if [core.active eq 0 or core.active eq id] [ goal = 1.0 ]
+    ]
+    if [core.active eq id and id ne 0] [ goal = 1.0 ]
+    = core.ease id, goal, 160.0
+]
+
+# Kind 0 soft, 1 main, 2 only words, 3 danger.
+fn any_button [int id, float x, float y, float w, str icon, str label, int kind] bool [
+    float h = core.tall
+    float size = theme.text
+    if [h ge 40.0] [ size = 14.0 ]
+    int weight = 500
+    if [kind eq 1 or kind eq 3] [ weight = 600 ]
+    float words = core.width_of label, size, weight
+    float picture = 0.0
+    if [icon] [ picture = 16.0 add 6.0 ]
+    float side = core.floor [h mul 0.42]
+    if [kind eq 2] [ side = 8.0 ]
+    if [w le 0.0] [ w = core.floor [words add picture add side mul 2.0 add 0.99] ]
+    if [core.hidden x, y, w, h] [
+        core.done_at x, y, w, h
+        = false
+    ]
+    bool hit = core.click id, x, y, w, h
+    bool has = core.focusable id
+    float part = hover_part id, x, y, w, h
+    bool sunk = core.active eq id
+    float round = theme.round h
+    int ink = theme.tx
+    int fill = core.mix theme.s2, theme.s3, part
+    if [kind eq 1] [
+        ink = theme.bg
+        fill = core.mix theme.tx, theme.bg, [part mul 0.12]
+    ]
+    if [kind eq 3] [
+        ink = theme.on_bad
+        fill = core.mix theme.bad_fill, theme.on_bad, [part mul 0.12]
+    ]
+    if [kind eq 2] [ ink = core.mix theme.mu, theme.tx, part ]
+    if [sunk and kind ne 2] [ fill = core.mix fill, ink, 0.1 ]
+    if [kind ne 2] [ core.box x, y, w, h, round, fill ]
+    float left = x add core.floor [[w sub words sub picture] div 2.0]
+    if [left lt x add 6.0] [ left = x add 6.0 ]
+    if [icon] [
+        core.icon icon, left, [y add [h sub 16.0] div 2.0], 16.0, ink
+        left = left add picture
+    ]
+    core.words_at left, y, [x add w sub left sub 4.0], h, label, size, weight, ink, 0
+    if [has and core.focus_by_key] [ core.ring x, y, w, h, round ]
+    core.done_at x, y, w, h
+    = hit
+]
+pub fn button [int id, float x, float y, float w, str label] bool [ = any_button id, x, y, w, null, label, 0 ]
+pub fn main_button [int id, float x, float y, float w, str label] bool [ = any_button id, x, y, w, null, label, 1 ]
+pub fn plain_button [int id, float x, float y, float w, str label] bool [ = any_button id, x, y, w, null, label, 2 ]
+pub fn danger_button [int id, float x, float y, float w, str label] bool [ = any_button id, x, y, w, null, label, 3 ]
+pub fn button_with [int id, float x, float y, float w, str icon, str label] bool [ = any_button id, x, y, w, icon, label, 0 ]
+
+fn icon_size [float size] float [
+    if [size ge 36.0] [ = 20.0 ]
+    if [size ge 30.0] [ = 18.0 ]
+    if [size ge 22.0] [ = 16.0 ]
+    = 14.0
+]
+
+# Mode 0 is a button, 1 a mode that is off, 2 one that is on.
+fn any_icon [int id, float x, float y, float size, str icon, int mode] bool [
+    if [core.hidden x, y, size, size] [
+        core.done_at x, y, size, size
+        = false
+    ]
+    bool hit = core.click id, x, y, size, size
+    bool has = core.focusable id
+    float part = hover_part id, x, y, size, size
+    float round = theme.round size
+    int ink = core.mix theme.mu, theme.tx, part
+    if [mode eq 2] [
+        core.box x, y, size, size, round, [core.mix theme.ac, theme.on_ac, [part mul 0.12]]
+        ink = theme.on_ac
+    ] else [
+        if [part gt 0.01] [ rve.paint_round x, y, size, size, round, theme.s3, [core.part_of part] ]
+    ]
+    float inner = icon_size size
+    float at = [size sub inner] div 2.0
+    core.icon icon, [x add at], [y add at], inner, ink
+    if [has and core.focus_by_key] [ core.ring x, y, size, size, round ]
+    core.done_at x, y, size, size
+    = hit
+]
+pub fn icon_button [int id, float x, float y, float size, str icon, str tip, str keys] bool [
+    bool hit = any_icon id, x, y, size, icon, 0
+    core.tip tip, keys
+    = hit
+]
+pub fn icon_toggle [int id, float x, float y, float size, str icon, bool on, str tip, str keys] bool [
+    int mode = 1
+    if [on] [ mode = 2 ]
+    bool hit = any_icon id, x, y, size, icon, mode
+    core.tip tip, keys
+    = hit
+]
+pub fn switch_icon [int id, float x, float y, float size, str icon, bool on, str tip] bool [
+    if [core.hidden x, y, size, size] [
+        core.done_at x, y, size, size
+        = false
+    ]
+    bool hit = core.click id, x, y, size, size
+    bool near = core.over x, y, size, size
+    float inner = core.low 16.0, [size sub 6.0]
+    float at = [size sub inner] div 2.0
+    int ink = theme.tx
+    if [not on] [
+        ink = theme.faint
+        if [near and not core.off] [ ink = theme.mu ]
+    ]
+    int strength = core.part_of 0.9
+    if [not on and not near] [ strength = core.part_of 0.6 ]
+    rve.paint_icon icon, [x add at], [y add at], inner, ink, strength
+    core.done_at x, y, size, size
+    core.tip tip, null
+    = hit
+]
+
+# --- Values that are picked
+
+pub fn check [int id, float x, float y, str label, bool on] bool [
+    float h = core.tall
+    float w = 16.0
+    if [label] [ w = 25.0 add core.width_of label, theme.text, 400 ]
+    if [core.click id, x, y, w, h] [
+        on = not on
+        core.changed = true
+        core.settled = true
+    ] else [
+        core.changed = false
+        core.settled = false
+    ]
+    bool has = core.focusable id
+    float part = hover_part id, x, y, w, h
+    float goal = 0.0
+    if [on] [ goal = 1.0 ]
+    float full = core.ease [core.id id, 71], goal, 120.0
+    float top = y add core.floor [[h sub 16.0] div 2.0]
+    core.box x, top, 16.0, 16.0, 5.0, [core.mix [core.mix theme.s3, theme.faint, [part mul 0.5]], theme.ac, full]
+    if [full gt 0.02] [
+        float size = 8.0 add 4.0 mul full
+        rve.paint_icon icons.check, [x add 8.0 sub size div 2.0], [top add 8.0 sub size div 2.0], size, theme.on_ac, [core.part_of full]
+    ]
+    if [has and core.focus_by_key] [ core.ring x, top, 16.0, 16.0, 5.0 ]
+    if [label] [ core.words_at [x add 24.0], y, [w sub 20.0], h, label, theme.text, 400, theme.tx, 0 ]
+    core.done_at x, y, w, h
+    = on
+]
+
+pub fn switch [int id, float x, float y, bool on] bool [
+    float h = core.tall
+    if [core.click id, x, y, 30.0, h] [
+        on = not on
+        core.changed = true
+        core.settled = true
+    ] else [
+        core.changed = false
+        core.settled = false
+    ]
+    bool has = core.focusable id
+    float part = hover_part id, x, y, 30.0, h
+    float goal = 0.0
+    if [on] [ goal = 1.0 ]
+    float full = core.ease [core.id id, 71], goal, 140.0
+    float top = y add core.floor [[h sub 18.0] div 2.0]
+    core.box x, top, 30.0, 18.0, 9.0, [core.mix [core.mix theme.s3, theme.faint, [part mul 0.5]], theme.ac, full]
+    float knob = x add 9.0 add 12.0 mul full
+    rve.paint_dot knob, [top add 9.6], 7.1, 0, [core.part_of 0.16]
+    rve.paint_dot knob, [top add 9.0], 6.5, [core.mix theme.knob, theme.on_ac, full], [core.strength []]
+    if [has and core.focus_by_key] [ core.ring x, top, 30.0, 18.0, 9.0 ]
+    core.done_at x, y, 30.0, h
+    = on
+]
+
+fn any_segments [int id, float x, float y, float w, int now, str list, str tips, bool pictures] int [
+    int n = core.entries list
+    float h = core.tall
+    core.changed = false
+    core.settled = false
+    if [n lt 1] [ = now ]
+    if [w le 0.0] [
+        w = 4.0
+        int k = 0
+        while [k lt n] [
+            if [pictures] [ w = w add h add 4.0 ]
+            else [ w = w add 20.0 add core.width_of [core.entry list, k], theme.text, 500 ]
+            k = k add 1
+        ]
+    ]
+    float each = [w sub 4.0] div n
+    float round = theme.round h
+    core.box x, y, w, h, round, theme.s2
+    if [now ge 0 and now lt n] [
+        float at = core.ease [core.id id, 70], now, 130.0
+        core.box [x add 2.0 add at mul each], [y add 2.0], each, [h sub 4.0], [round sub 2.0], theme.thumb
+    ]
+    int picked = now
+    int i = 0
+    while [i lt n] [
+        float left = x add 2.0 add each mul i
+        int me = core.id id, i
+        if [core.touch me, left, y, each, h and i ne now] [
+            picked = i
+            core.changed = true
+            core.settled = true
+        ]
+        int ink = theme.mu
+        if [i eq now] [ ink = theme.tx ]
+        else [ if [core.over left, y, each, h and not core.off] [ ink = theme.tx ] ]
+        str name = core.entry list, i
+        if [pictures] [
+            core.icon [icons.named name], [left add [each sub 16.0] div 2.0], [y add [h sub 16.0] div 2.0], 16.0, ink
+            if [tips] [ core.tip_on left, y, each, h, [core.entry tips, i], null ]
+        ] else [ core.words_at [left add 4.0], y, [each sub 8.0], h, name, theme.text, 500, ink, 1 ]
+        i = i add 1
+    ]
+    if [core.focusable id] [
+        if [core.key_here core.key_left and now gt 0] [ picked = now sub 1 ]
+        if [core.key_here core.key_right and now lt n sub 1] [ picked = now add 1 ]
+        if [picked ne now and core.key ne 0] [
+            core.use_key []
+            core.changed = true
+            core.settled = true
+        ]
+        if [core.focus_by_key] [ core.ring x, y, w, h, round ]
+    ]
+    core.done_at x, y, w, h
+    = picked
+]
+pub fn segments [int id, float x, float y, float w, int now, str list] int [ = any_segments id, x, y, w, now, list, null, false ]
+pub fn icon_segments [int id, float x, float y, float w, int now, str names, str tips] int [ = any_segments id, x, y, w, now, names, tips, true ]
+
+pub fn tabs [int id, float x, float y, float w, int now, str list] int [
+    int n = core.entries list
+    float h = core.tall
+    float round = theme.round h
+    int picked = now
+    core.changed = false
+    core.settled = false
+    float start = x
+    int i = 0
+    while [i lt n] [
+        str name = core.entry list, i
+        float wide = 20.0 add core.width_of name, theme.text, 600
+        if [w gt 0.0 and x add wide gt start add w] [ wide = start add w sub x ]
+        if [wide lt 12.0] [ break ]
+        int me = core.id id, i
+        if [core.touch me, x, y, wide, h and i ne now] [
+            picked = i
+            core.changed = true
+            core.settled = true
+        ]
+        float goal = 0.0
+        if [i eq now] [ goal = 1.0 ]
+        float part = core.ease [core.id me, 72], goal, 120.0
+        if [part gt 0.01] [ rve.paint_round x, y, wide, h, round, theme.s2, [core.part_of part] ]
+        int ink = theme.mu
+        if [i eq now] [ ink = theme.tx ]
+        else [ if [core.over x, y, wide, h] [ ink = theme.tx ] ]
+        core.words_at [x add 10.0], y, [wide sub 18.0], h, name, theme.text, 600, ink, 0
+        if [core.focusable me] [
+            if [core.key_here 13 or core.key_here 32] [
+                picked = i
+                core.changed = i ne now
+                core.settled = core.changed
+                core.use_key []
+            ]
+            if [core.focus_by_key] [ core.ring x, y, wide, h, round ]
+        ]
+        x = x add wide add 2.0
+        i = i add 1
+    ]
+    core.done_at start, y, [x sub start], h
+    = picked
+]
+
+pub fn slider [int id, float x, float y, float w, float value, float lo, float hi] float [
+    float h = core.tall
+    core.began = core.touch id, x, y, w, h
+    bool mine = core.held id
+    float was = value
+    core.settled = core.let_go id
+    float room = w sub 12.0
+    if [mine and hi gt lo and room gt 0.0] [
+        float part = core.clamp [[core.mx sub x sub 6.0] div room], 0.0, 1.0
+        value = lo add [hi sub lo] mul part
+    ]
+    if [core.focusable id and hi gt lo] [
+        float step = [hi sub lo] div 100.0
+        if [core.shift] [ step = step mul 10.0 ]
+        float by = 0.0
+        if [core.key_here core.key_left or core.key_here core.key_down] [ by = 0.0 sub step ]
+        if [core.key_here core.key_right or core.key_here core.key_up] [ by = step ]
+        if [by ne 0.0] [
+            value = core.clamp [value add by], lo, hi
+            core.use_key []
+            core.settled = true
+        ]
+        if [core.focus_by_key] [ core.ring x, [y add 2.0], w, [h sub 4.0], 7.0 ]
+    ]
+    float near = hover_part id, x, y, w, h
+    float share = 0.0
+    if [hi gt lo] [ share = core.clamp [[value sub lo] div [hi sub lo]], 0.0, 1.0 ]
+    float mid = y add h div 2.0
+    float at = x add 6.0 add room mul share
+    core.box x, [mid sub 2.0], w, 4.0, 2.0, theme.s3
+    # Values around zero fill from zero.
+    float from = x
+    if [lo lt 0.0 and hi gt 0.0] [ from = x add 6.0 add room mul [0.0 sub lo] div [hi sub lo] ]
+    if [at ge from] [ core.box from, [mid sub 2.0], [at sub from], 4.0, 2.0, theme.ac ]
+    else [ core.box at, [mid sub 2.0], [from sub at], 4.0, 2.0, theme.ac ]
+    rve.paint_dot at, [mid add 1.0], [7.0 add near], 0, [core.part_of 0.22]
+    rve.paint_dot at, mid, [6.0 add near], theme.knob, [core.strength []]
+    core.changed = value ne was
+    core.done_at x, y, w, h
+    = value
+]
+
+pub fn progress [float x, float y, float w, float part] int [
+    core.box x, y, w, 4.0, 2.0, theme.s3
+    float full = w mul core.clamp part, 0.0, 1.0
+    if [full gt 1.0] [ core.box x, y, [core.high 4.0, full], 4.0, 2.0, theme.ac ]
+    = 0
+]
+
+# --- Lists
+
+pub fn section [int id, float x, float y, float w, str label, bool open] bool [
+    float h = core.tall
+    core.changed = false
+    if [core.click id, x, y, w, h] [
+        open = not open
+        core.changed = true
+    ]
+    core.settled = core.changed
+    if [core.hidden x, y, w, h] [ = open ]
+    float goal = 0.0
+    if [open] [ goal = 1.0 ]
+    float turn = core.ease [core.id id, 73], goal, 120.0
+    int ink = core.mix theme.mu, theme.tx, [hover_part id, x, y, w, h]
+    rve.paint_icon_turned icons.right, [x sub 1.0], [y add [h sub 12.0] div 2.0], 12.0, ink, [core.strength []], [90.0 mul turn]
+    core.words_at [x add 16.0], y, [w sub 16.0], h, label, theme.text, 600, theme.tx, 0
+    if [core.focusable id and core.focus_by_key] [ core.ring x, [y add 2.0], w, [h sub 4.0], 6.0 ]
+    core.done_at x, y, w, h
+    = open
+]
+
+pub fn row [int id, float x, float y, float w, float h, str icon, str label, float indent, bool picked] bool [
+    if [core.hidden x, y, w, h] [
+        core.done_at x, y, w, h
+        = false
+    ]
+    bool hit = core.touch id, x, y, w, h
+    float round = theme.round h
+    if [picked] [ core.box x, y, w, h, round, theme.picked ]
+    else [ if [core.over x, y, w, h and not core.off] [ core.box x, y, w, h, round, theme.s2 ] ]
+    float left = x add 8.0 add indent
+    int quiet = theme.mu
+    if [picked] [ quiet = theme.tx ]
+    if [icon] [
+        core.icon icon, left, [y add [h sub 16.0] div 2.0], 16.0, quiet
+        left = left add 24.0
+    ]
+    core.words_at left, y, [x add w sub 8.0 sub left], h, label, theme.text, 400, theme.tx, 0
+    core.done_at x, y, w, h
+    = hit
+]
+
+pub fn reorder [int id, float x, float y, float w, float row, int index, int count] int [
+    int none = 0 sub 1
+    if [not core.held id or not core.moved or row le 0.0] [ = none ]
+    # y is the top of this row, so the list starts this much higher.
+    float top = y sub row mul index
+    int at = [core.floor [[core.my sub top] div row add 0.5]] as int
+    if [core.my lt top] [ at = 0 ]
+    if [at gt count] [ at = count ]
+    if [at lt 0] [ at = 0 ]
+    core.cursor rve.cursor_grab
+    int to = at
+    if [at gt index] [ to = at sub 1 ]
+    if [core.let_go id] [
+        if [to eq index] [ = none ]
+        = to
+    ]
+    if [to ne index] [ rve.paint_round x, [top add row mul at sub 1.5], w, 3.0, 1.5, theme.ac, 255 ]
+    = none
+]
+
+fn paint_empty [float x, float y, float w, float h, str icon, str title, str why, bool more] float [
+    float wide = core.low [w sub 32.0], 280.0
+    float text = core.paragraph_height wide, why, theme.text
+    float all = 28.0 add 14.0 add 20.0 add 4.0 add text
+    if [more] [ all = all add 14.0 add core.tall ]
+    float top = y add core.floor [[h sub all] div 2.2]
+    if [top lt y add 8.0] [ top = y add 8.0 ]
+    float mid = x add w div 2.0
+    core.icon icon, [mid sub 14.0], top, 28.0, theme.mu
+    top = top add 42.0
+    core.words_at x, top, w, 20.0, title, 14.0, 600, theme.tx, 1
+    top = top add 24.0
+    # Every line in the middle.
+    float line = core.floor [theme.text mul 1.5]
+    int from = 0
+    int n = 0
+    if [why] [ n = str.len why ]
+    while [from lt n] [
+        int to = from
+        int best = from
+        while [true] [
+            while [to lt n and [str.at why, to] ne 32] [ to = to add 1 ]
+            if [[core.width_of [core.part why, from, to], theme.text, 400] gt wide and best gt from] [ break ]
+            best = to
+            if [to ge n] [ break ]
+            to = to add 1
+        ]
+        core.words_at x, top, w, line, [core.part why, from, best], theme.text, 400, theme.mu, 1
+        top = top add line
+        from = best add 1
+    ]
+    = top add 14.0
+]
+pub fn empty [float x, float y, float w, float h, str icon, str title, str why] int [
+    paint_empty x, y, w, h, icon, title, why, false
+    = 0
+]
+pub fn empty_with [int id, float x, float y, float w, float h, str icon, str title, str why, str button_label] bool [
+    float top = paint_empty x, y, w, h, icon, title, why, true
+    float wide = 28.0 add core.width_of button_label, theme.text, 500
+    = button id, [x add core.floor [[w sub wide] div 2.0]], top, wide, button_label
+]

@@ -1,0 +1,740 @@
+# The geometry behind the handles of the viewer: what a layer covers, what is
+# under a point, and how its position, scale and rotation have to change so
+# that something on the screen ends up at an exact place. Points and distances
+# are in pixels of the composition as it is seen, `world` ones in its space
+# with depth. Everything is for the frame at the playhead.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './value.zn' as value
+use './expr_run.zn' as run
+use './space.zn' as space
+use './vector.zn' as vector
+use './type.zn' as type
+use './session.zn' as s
+use './viewer_eye.zn' as eye
+extern fn sqrt [float x] float
+extern fn atan2 [float y, float x] float
+
+# Results with up to three numbers.
+pub float got_x = 0.0
+pub float got_y = 0.0
+pub float got_z = 0.0
+
+fn own [int l, str key] int [ = m.prop l, [0 sub 1], key ]
+
+# A property of the layer itself, now and with its expression.
+pub fn read [int l, str key] int [
+    value.at [own l, key], [s.now l]
+    got_x = value.r0
+    got_y = value.r1
+    got_z = value.r2
+    = 0
+]
+
+# Can a hand change this property, or does an expression decide?
+pub fn by_hand [int l, str key] bool [
+    int p = own l, key
+    if [p lt 0] [ = false ]
+    = not m.props[p].expr_on
+]
+pub fn position_by_hand [int l] bool [
+    if [not m.layers[l].separate] [ = by_hand l, 'position' ]
+    = [by_hand l, 'position_x'] and [by_hand l, 'position_y'] and [by_hand l, 'position_z']
+]
+pub fn animated [int l, str key] bool [
+    int p = own l, key
+    if [p lt 0] [ = false ]
+    = m.props[p].count gt 0
+]
+pub fn position_animated [int l] bool [
+    if [not m.layers[l].separate] [ = animated l, 'position' ]
+    = [animated l, 'position_x'] or [animated l, 'position_y'] or [animated l, 'position_z']
+]
+
+# Sets a property, but leaves no keyframe behind when nothing changes.
+pub fn write [int l, str key, float a, float b, float c] int [
+    int p = own l, key
+    if [p lt 0] [ = 0 ]
+    float t = s.now l
+    m.sample p, t
+    int dims = m.dims_of p
+    bool same = m.r0 eq a
+    if [dims gt 1 and m.r1 ne b] [ same = false ]
+    if [dims gt 2 and m.r2 ne c] [ same = false ]
+    if [same] [ = 0 ]
+    m.set p, t, a, b, c, 0.0
+    = 1
+]
+pub fn write_position [int l, float x, float y, float z] int [
+    if [not m.layers[l].separate] [ = write l, 'position', x, y, z ]
+    write l, 'position_x', x, 0.0, 0.0
+    write l, 'position_y', y, 0.0, 0.0
+    = write l, 'position_z', z, 0.0, 0.0
+]
+
+# Moves the whole way of a layer: all keyframes of its position, or the one
+# value it has.
+pub fn shift_position [int l, float x, float y, float z] int [
+    if [m.layers[l].separate] [
+        shift_all [own l, 'position_x'], x, 0.0, 0.0
+        shift_all [own l, 'position_y'], y, 0.0, 0.0
+        = shift_all [own l, 'position_z'], z, 0.0, 0.0
+    ]
+    = shift_all [own l, 'position'], x, y, z
+]
+fn shift_all [int p, float x, float y, float z] int [
+    m.props[p].v[0] = m.props[p].v[0] add x
+    m.props[p].v[1] = m.props[p].v[1] add y
+    m.props[p].v[2] = m.props[p].v[2] add z
+    int i = 0
+    while [i lt m.props[p].count] [
+        m.props[p].keys[i].v[0] = m.props[p].keys[i].v[0] add x
+        m.props[p].keys[i].v[1] = m.props[p].keys[i].v[1] add y
+        m.props[p].keys[i].v[2] = m.props[p].keys[i].v[2] add z
+        i = i add 1
+    ]
+    = 0
+]
+
+# From the space of the composition to the one a layer's position is in, for
+# distances. Fills `back_m`, false when the parent is flat.
+pub arr float 9 back_m = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+pub fn find_back [int l] bool [
+    int i = 0
+    while [i lt 9] [
+        back_m[i] = 0.0
+        if [i mod 4 eq 0] [ back_m[i] = 1.0 ]
+        i = i add 1
+    ]
+    int up = m.layers[l].parent
+    if [up lt 0] [ = true ]
+    if [m.layers[up].kind eq m.l_audio] [ = true ]
+    float t = s.playhead
+    run.place up, t
+    if [not m.layers[l].three] [
+        # A flat layer only has the part of it that lies in the picture.
+        float a = run.world_m[0]
+        float b = run.world_m[1]
+        float c = run.world_m[4]
+        float d = run.world_m[5]
+        float det = [a mul d] sub [b mul c]
+        if [eye.magnitude det lt 0.000000001] [ = false ]
+        back_m[0] = d div det
+        back_m[1] = 0.0 sub [b div det]
+        back_m[3] = 0.0 sub [c div det]
+        back_m[4] = a div det
+        = true
+    ]
+    if [not run.turn_back []] [ = false ]
+    int row = 0
+    while [row lt 3] [
+        int k = 0
+        while [k lt 3] [
+            back_m[row mul 3 add k] = run.world_m[row mul 4 add k]
+            k = k add 1
+        ]
+        row = row add 1
+    ]
+    = true
+]
+pub fn go_back [float x, float y, float z] int [
+    got_x = [back_m[0] mul x] add [back_m[1] mul y] add [back_m[2] mul z]
+    got_y = [back_m[3] mul x] add [back_m[4] mul y] add [back_m[5] mul z]
+    got_z = [back_m[6] mul x] add [back_m[7] mul y] add [back_m[8] mul z]
+    = 0
+]
+
+# A direction in the space around a layer, as if it had no orientation.
+pub fn unface [int l] int [
+    int i = 0
+    while [i lt 12] [
+        run.world_m[i] = 0.0
+        i = i add 1
+    ]
+    run.world_m[0] = got_x
+    run.world_m[4] = got_y
+    run.world_m[8] = got_z
+    run.face l, [m.to_layer l, s.playhead], -1.0
+    got_x = run.world_m[0]
+    got_y = run.world_m[4]
+    got_z = run.world_m[8]
+    = 0
+]
+
+# Where a point of the layer is in the space of the composition.
+pub fn world_of [int l, float x, float y, float z] int [
+    float t = s.playhead
+    run.place l, t
+    got_x = [run.world_m[0] mul x] add [run.world_m[1] mul y] add [run.world_m[2] mul z] add run.world_m[3]
+    got_y = [run.world_m[4] mul x] add [run.world_m[5] mul y] add [run.world_m[6] mul z] add run.world_m[7]
+    got_z = [run.world_m[8] mul x] add [run.world_m[9] mul y] add [run.world_m[10] mul z] add run.world_m[11]
+    = 0
+]
+pub fn anchor_world [int l] int [
+    read l, 'anchor'
+    if [[m.looks_on m.layers[l].kind]] [ = world_of l, 0.0, 0.0, 0.0 ]
+    if [not m.layers[l].three] [ got_z = 0.0 ]
+    = world_of l, got_x, got_y, got_z
+]
+
+# The camera of this frame. `look_through` keeps it for the calls after it.
+arr float 12 cam = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+arr float 12 cam_back = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+pub float cam_zoom = 1.0
+float cam_x = 0.0
+float cam_y = 0.0
+pub fn look_through [] int [
+    float t = s.playhead
+    cam_zoom = run.view s.comp, t
+    cam = run.world_m
+    run.turn_back []
+    cam_back = run.world_m
+    cam_x = m.comps[s.comp].w div 2.0
+    cam_y = m.comps[s.comp].h div 2.0
+    = 0
+]
+
+# A point in the space of the composition as it is seen: got_x and got_y are
+# in the picture, got_z how far in front of the camera. False behind it.
+pub fn seen [float x, float y, float z, bool three] bool [
+    if [not three] [
+        got_x = x
+        got_y = y
+        got_z = cam_zoom
+        = true
+    ]
+    float ex = [cam[0] mul x] add [cam[1] mul y] add [cam[2] mul z] add cam[3]
+    float ey = [cam[4] mul x] add [cam[5] mul y] add [cam[6] mul z] add cam[7]
+    float ez = [cam[8] mul x] add [cam[9] mul y] add [cam[10] mul z] add cam[11]
+    got_z = ez
+    if [ez lt [cam_zoom mul 0.001]] [ = false ]
+    got_x = cam_x add [ex mul cam_zoom div ez]
+    got_y = cam_y add [ey mul cam_zoom div ez]
+    = true
+]
+
+# How far a point at this world place has to move in the space of the
+# composition to move by dx, dy in the picture and stay as far away as it is.
+pub fn unseen [float x, float y, float z, bool three, float dx, float dy] int [
+    if [not three] [
+        got_x = dx
+        got_y = dy
+        got_z = 0.0
+        = 0
+    ]
+    float ez = [cam[8] mul x] add [cam[9] mul y] add [cam[10] mul z] add cam[11]
+    ez = eye.most ez, [cam_zoom mul 0.001]
+    float ex = dx mul ez div cam_zoom
+    float ey = dy mul ez div cam_zoom
+    got_x = [cam_back[0] mul ex] add [cam_back[1] mul ey]
+    got_y = [cam_back[4] mul ex] add [cam_back[5] mul ey]
+    got_z = [cam_back[8] mul ex] add [cam_back[9] mul ey]
+    = 0
+]
+
+# An axis of the layer (0 x, 1 y, 2 z) in the composition's space, one long.
+pub fn axis_of [int l, int which] bool [
+    float t = s.playhead
+    run.place l, t
+    float x = run.world_m[which]
+    float y = run.world_m[which add 4]
+    float z = run.world_m[which add 8]
+    float long = sqrt [[x mul x] add [y mul y] add [z mul z]]
+    if [long lt 0.000000001] [ = false ]
+    got_x = x div long
+    got_y = y div long
+    got_z = z div long
+    = true
+]
+
+# How far to go from a world place along a direction so that it moves by
+# `travel` along the way this goes in the picture. `axis_seen` finds that way
+# first: got_x, got_y, and how long one step is there in got_z.
+float eye_px = 0.0
+float eye_py = 0.0
+float eye_pz = 0.0
+float eye_dx = 0.0
+float eye_dy = 0.0
+float eye_dz = 0.0
+float way_x = 0.0
+float way_y = 0.0
+bool way_flat = false
+pub fn axis_seen [float x, float y, float z, float dx, float dy, float dz] int [
+    eye_px = [cam[0] mul x] add [cam[1] mul y] add [cam[2] mul z] add cam[3]
+    eye_py = [cam[4] mul x] add [cam[5] mul y] add [cam[6] mul z] add cam[7]
+    eye_pz = eye.most [[cam[8] mul x] add [cam[9] mul y] add [cam[10] mul z] add cam[11]], [cam_zoom mul 0.001]
+    eye_dx = [cam[0] mul dx] add [cam[1] mul dy] add [cam[2] mul dz]
+    eye_dy = [cam[4] mul dx] add [cam[5] mul dy] add [cam[6] mul dz]
+    eye_dz = [cam[8] mul dx] add [cam[9] mul dy] add [cam[10] mul dz]
+    float px = cam_zoom mul [[eye_dx mul eye_pz] sub [eye_px mul eye_dz]] div [eye_pz mul eye_pz]
+    float py = cam_zoom mul [[eye_dy mul eye_pz] sub [eye_py mul eye_dz]] div [eye_pz mul eye_pz]
+    float long = sqrt [[px mul px] add [py mul py]]
+    way_flat = long lt [0.12 mul cam_zoom div eye_pz]
+    if [way_flat] [
+        # It points at the camera or away from it: up right is away.
+        way_x = 0.70710678
+        way_y = 0.0 sub 0.70710678
+        if [eye_dz lt 0.0] [
+            way_x = 0.0 sub way_x
+            way_y = 0.0 sub way_y
+        ]
+        long = 0.0
+    ] else [
+        way_x = px div long
+        way_y = py div long
+    ]
+    got_x = way_x
+    got_y = way_y
+    got_z = long
+    = 0
+]
+pub fn axis_travel [float dx, float dy] float [
+    float travel = [way_x mul dx] add [way_y mul dy]
+    if [way_flat] [ = travel mul eye_pz div cam_zoom ]
+    float at = cam_zoom mul [[way_x mul eye_px] add [way_y mul eye_py]]
+    float per = cam_zoom mul [[way_x mul eye_dx] add [way_y mul eye_dy]]
+    float want = [at div eye_pz] add travel
+    float under = per sub [want mul eye_dz]
+    # Beyond the vanishing point there is nothing.
+    if [under lt [0.02 mul per] or under le 0.0] [ under = eye.most [0.02 mul per], 0.000001 ]
+    = [[want mul eye_pz] sub at] div under
+]
+
+# Holding a point of the layer where it is while something else changes.
+float held_x = 0.0
+float held_y = 0.0
+float held_z = 0.0
+pub fn hold_point [int l, float x, float y] int [
+    world_of l, x, y, 0.0
+    held_x = got_x
+    held_y = got_y
+    held_z = got_z
+    = 0
+]
+# What has to be added to the position so that the point is back in its place.
+pub fn put_back [int l, float x, float y] bool [
+    world_of l, x, y, 0.0
+    float dx = held_x sub got_x
+    float dy = held_y sub got_y
+    float dz = held_z sub got_z
+    if [not find_back l] [ = false ]
+    go_back dx, dy, dz
+    if [not m.layers[l].three] [ got_z = 0.0 ]
+    = true
+]
+
+# What a layer shows in its own pixels, kept as long as nothing changes.
+struct Kept [
+    int revision
+    int frame
+    bool some
+    float x0
+    float y0
+    float x1
+    float y1
+]
+ptr Kept boxes = null
+int box_room = 0
+pub float box_x0 = 0.0
+pub float box_y0 = 0.0
+pub float box_x1 = 0.0
+pub float box_y1 = 0.0
+
+pub fn box_of [int l] bool [
+    if [l ge box_room] [
+        int room = m.layer_count mul 2 add 64
+        if [boxes] [ boxes = sys.realloc boxes, room ]
+        else [ boxes = sys.alloc room ]
+        while [box_room lt room] [
+            boxes[box_room].revision = 0 sub 1
+            box_room = box_room add 1
+        ]
+    ]
+    if [boxes[l].revision ne m.revision or boxes[l].frame ne s.playhead] [
+        boxes[l].some = measure l
+        boxes[l].revision = m.revision
+        boxes[l].frame = s.playhead
+        boxes[l].x0 = box_x0
+        boxes[l].y0 = box_y0
+        boxes[l].x1 = box_x1
+        boxes[l].y1 = box_y1
+    ]
+    box_x0 = boxes[l].x0
+    box_y0 = boxes[l].y0
+    box_x1 = boxes[l].x1
+    box_y1 = boxes[l].y1
+    = boxes[l].some
+]
+
+fn measure [int l] bool [
+    int kind = m.layers[l].kind
+    if [kind eq m.l_audio or [m.looks_on kind]] [ = false ]
+    if [kind eq m.l_null] [
+        box_x0 = 0.0 sub 50.0
+        box_y0 = 0.0 sub 50.0
+        box_x1 = 50.0
+        box_y1 = 50.0
+        = true
+    ]
+    if [kind eq m.l_shape] [
+        if [not vector.box l, [s.now l]] [ = false ]
+        box_x0 = vector.bx0
+        box_y0 = vector.by0
+        box_x1 = vector.bx1
+        box_y1 = vector.by1
+        = box_x1 gt box_x0 or box_y1 gt box_y0
+    ]
+    if [kind eq m.l_text] [
+        if [not type.box l, [s.now l]] [ = false ]
+        box_x0 = type.bx0
+        box_y0 = type.by0
+        box_x1 = type.bx1
+        box_y1 = type.by1
+        = box_x1 gt box_x0 or box_y1 gt box_y0
+    ]
+    space.box l
+    box_x0 = space.bx0
+    box_y0 = space.by0
+    box_x1 = space.bx1
+    box_y1 = space.by1
+    = true
+]
+
+# Paths. A part of a layer can move its path: a matrix from the numbers of the
+# path to the layer. Masks and effects have none.
+pub float part_a = 1.0
+pub float part_b = 0.0
+pub float part_c = 0.0
+pub float part_d = 1.0
+pub float part_e = 0.0
+pub float part_f = 0.0
+extern fn sin [float x] float
+extern fn cos [float x] float
+
+pub fn part_place [int part] int [
+    part_a = 1.0
+    part_b = 0.0
+    part_c = 0.0
+    part_d = 1.0
+    part_e = 0.0
+    part_f = 0.0
+    if [part lt 0] [ = 0 ]
+    if [[m.part_space part] ne cat.in_shape] [ = 0 ]
+    int l = m.parts[part].layer
+    float t = s.now l
+    value.at [m.prop l, part, 'anchor'], t
+    float ax = value.r0
+    float ay = value.r1
+    value.at [m.prop l, part, 'position'], t
+    float px = value.r0
+    float py = value.r1
+    value.at [m.prop l, part, 'scale'], t
+    float sx = value.r0 div 100.0
+    float sy = value.r1 div 100.0
+    float turn = [value.of l, part, 'rotation', t] mul 0.017453292519943295
+    float co = cos turn
+    float si = sin turn
+    part_a = co mul sx
+    part_b = si mul sx
+    part_c = 0.0 sub [si mul sy]
+    part_d = co mul sy
+    part_e = px sub [part_a mul ax] sub [part_c mul ay]
+    part_f = py sub [part_b mul ax] sub [part_d mul ay]
+    = 0
+]
+pub fn part_out [float x, float y] int [
+    got_x = [part_a mul x] add [part_c mul y] add part_e
+    got_y = [part_b mul x] add [part_d mul y] add part_f
+    = 0
+]
+pub fn part_in [float x, float y] bool [
+    float det = [part_a mul part_d] sub [part_b mul part_c]
+    if [eye.magnitude det lt 0.000000001] [ = false ]
+    x = x sub part_e
+    y = y sub part_f
+    got_x = [[part_d mul x] sub [part_c mul y]] div det
+    got_y = [[part_a mul y] sub [part_b mul x]] div det
+    = true
+]
+
+fn cubic [float a, float b, float c, float d, float u] float [
+    float v = 1.0 sub u
+    = [a mul v mul v mul v] add [3.0 mul b mul v mul v mul u] add [3.0 mul c mul v mul u mul u] add [d mul u mul u mul u]
+]
+# A place on the piece of a path after point i.
+pub fn on_curve [int path, int i, float u] int [
+    int j = i add 1
+    if [j ge m.paths[path].n] [ j = 0 ]
+    ptr float d = m.paths[path].d
+    int a = i mul 6
+    int b = j mul 6
+    got_x = cubic d[a], [d[a] add d[a add 4]], [d[b] add d[b add 2]], d[b], u
+    got_y = cubic d[a add 1], [d[a add 1] add d[a add 5]], [d[b add 1] add d[b add 3]], d[b add 1], u
+    = 0
+]
+pub fn pieces [int path] int [
+    if [m.paths[path].n lt 2] [ = 0 ]
+    if [m.paths[path].closed] [ = m.paths[path].n ]
+    = m.paths[path].n sub 1
+]
+pub fn is_straight [int path, int i] bool [
+    int j = i add 1
+    if [j ge m.paths[path].n] [ j = 0 ]
+    ptr float d = m.paths[path].d
+    = d[i mul 6 add 4] eq 0.0 and d[i mul 6 add 5] eq 0.0 and d[j mul 6 add 2] eq 0.0 and d[j mul 6 add 3] eq 0.0
+]
+
+# Is a point inside a path (in the numbers of the path), or nearer to its line
+# than `reach`?
+pub fn on_path_line [int path, float x, float y, float reach] bool [
+    int n = pieces path
+    int i = 0
+    while [i lt n] [
+        int steps = 16
+        if [is_straight path, i] [ steps = 1 ]
+        on_curve path, i, 0.0
+        float ax = got_x
+        float ay = got_y
+        int k = 1
+        while [k le steps] [
+            float u = k
+            on_curve path, i, [u div steps]
+            if [from_line x, y, ax, ay, got_x, got_y le reach] [ = true ]
+            ax = got_x
+            ay = got_y
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    = false
+]
+pub fn in_path [int path, float x, float y] bool [
+    int n = m.paths[path].n
+    if [n lt 2] [ = false ]
+    int turns = 0
+    int i = 0
+    while [i lt n] [
+        int steps = 16
+        if [is_straight path, i] [ steps = 1 ]
+        on_curve path, i, 0.0
+        float ax = got_x
+        float ay = got_y
+        int k = 1
+        while [k le steps] [
+            float u = k
+            on_curve path, i, [u div steps]
+            float bx = got_x
+            float by = got_y
+            float side = [[bx sub ax] mul [y sub ay]] sub [[x sub ax] mul [by sub ay]]
+            if [ay le y and by gt y and side gt 0.0] [ turns = turns add 1 ]
+            if [ay gt y and by le y and side lt 0.0] [ turns = turns sub 1 ]
+            ax = bx
+            ay = by
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    = turns ne 0
+]
+# The distance of a point from a straight line between two others, and in
+# `line_along` where on it the nearest place is.
+pub float line_along = 0.0
+pub fn from_line [float x, float y, float ax, float ay, float bx, float by] float [
+    float dx = bx sub ax
+    float dy = by sub ay
+    float long = [dx mul dx] add [dy mul dy]
+    line_along = 0.0
+    if [long gt 0.0] [ line_along = eye.within [[[[x sub ax] mul dx] add [[y sub ay] mul dy]] div long], 0.0, 1.0 ]
+    = eye.distance x, y, [ax add [dx mul line_along]], [ay add [dy mul line_along]]
+]
+
+# Hit testing.
+
+# How many screen pixels one pixel of the layer takes, about. Needs space.mat.
+pub fn grain [float x, float y] float [
+    space.map x, y
+    float ax = space.px
+    float ay = space.py
+    space.map [x add 1.0], y
+    float a = eye.distance ax, ay, space.px, space.py
+    space.map x, [y add 1.0]
+    float b = eye.distance ax, ay, space.px, space.py
+    = eye.most 0.000001, [[eye.most a, b] mul eye.eye_zoom]
+]
+
+fn hit_shape [int l, float x, float y, float reach] bool [
+    float t = s.now l
+    bool plain = true
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        i = i add 1
+        if [[m.part_space part] ne cat.in_shape or not m.parts[part].on] [ continue ]
+        # Copies, twists and the like move far from the path: their box counts.
+        if [[value.of l, part, 'copies', t] ne 1.0] [ = true ]
+        if [[value.of l, part, 'twist', t] ne 0.0 or [value.of l, part, 'pucker', t] ne 0.0] [ = true ]
+        int path = vector.outline l, part, t
+        if [path lt 0] [ continue ]
+        part_place part
+        if [not part_in x, y] [ continue ]
+        float px = got_x
+        float py = got_y
+        float stretch = sqrt [eye.magnitude [[part_a mul part_d] sub [part_b mul part_c]]]
+        float near = reach div [eye.most stretch, 0.000001]
+        if [[value.of l, part, 'stroke_on', t] gt 0.5] [ near = near add [[value.of l, part, 'stroke_width', t] div 2.0] ]
+        if [[value.of l, part, 'fill_kind', t] gt 0.5] [ if [in_path path, px, py] [ = true ] ]
+        if [on_path_line path, px, py, near] [ = true ]
+        plain = false
+    ]
+    = plain and m.layers[l].parts eq 0
+]
+
+# Masks that add cut away the rest.
+fn masked_away [int l, float x, float y] bool [
+    float t = s.now l
+    bool adds = false
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        i = i add 1
+        if [[m.part_space part] ne cat.in_mask or not m.parts[part].on] [ continue ]
+        if [[value.of l, part, 'mode', t] ne 1.0 or [value.of l, part, 'inverted', t] gt 0.5] [ continue ]
+        value.at [m.prop l, part, 'path'], t
+        if [m.paths[value.path_slot].n lt 2] [ continue ]
+        adds = true
+        if [in_path value.path_slot, x, y] [ = false ]
+    ]
+    = adds
+]
+
+# Is a layer under this point of the picture? Compositions are only hit where
+# something in them is.
+pub fn hit [int l, float x, float y] bool [
+    if [m.layers[l].kind eq m.l_adjust] [ = false ]
+    float t = s.playhead
+    if [not space.layer_matrix l, t] [ = false ]
+    float grown = 4.0 div grain 0.0, 0.0
+    if [not space.inverse []] [ = false ]
+    space.unmap x, y
+    if [space.pw le 0.0] [ = false ]
+    float lx = space.px
+    float ly = space.py
+    if [not box_of l] [ = false ]
+    if [m.layers[l].kind ne m.l_shape and m.layers[l].kind ne m.l_null] [
+        # Only something tiny is easier to hit than it looks.
+        if [[box_x1 sub box_x0] gt [grown mul 4.0] and [box_y1 sub box_y0] gt [grown mul 4.0]] [ grown = 0.0 ]
+    ]
+    if [lx lt [box_x0 sub grown] or lx gt [box_x1 add grown] or ly lt [box_y0 sub grown] or ly gt [box_y1 add grown]] [ = false ]
+    if [m.layers[l].kind eq m.l_null] [
+        # Only its frame, so what lies in it can be reached.
+        float ring = grown mul 1.5
+        = lx lt [box_x0 add ring] or lx gt [box_x1 sub ring] or ly lt [box_y0 add ring] or ly gt [box_y1 sub ring]
+    ]
+    if [m.layers[l].kind eq m.l_shape] [ if [not hit_shape l, lx, ly, grown] [ = false ] ]
+    if [masked_away l, lx, ly] [ = false ]
+    if [m.layers[l].kind eq m.l_comp and m.layers[l].asset ge 0] [ = hit_inside l, lx, ly, 0 ]
+    = true
+]
+
+# The same question one composition deeper, only by the boxes of what is in it.
+fn hit_inside [int outer, float x, float y, int depth] bool [
+    int c = m.layers[outer].asset
+    if [not m.comps[c].used] [ = false ]
+    if [m.comps[c].background ne 0 or depth gt 8 or m.layers[outer].remap] [ = true ]
+    float t = [m.to_layer outer, s.playhead] mul m.comps[c].fps div m.comps[m.layers[outer].comp].fps
+    int i = 0
+    while [i lt m.comps[c].count] [
+        int l = m.comps[c].order[i]
+        i = i add 1
+        if [m.layers[l].kind eq m.l_adjust or m.layers[l].kind eq m.l_null or [m.looks_on m.layers[l].kind] or m.layers[l].kind eq m.l_audio] [ continue ]
+        if [not space.visible l, t] [ continue ]
+        if [not space.layer_matrix l, t] [ continue ]
+        if [not space.inverse []] [ continue ]
+        space.unmap x, y
+        if [space.pw le 0.0] [ continue ]
+        float lx = space.px
+        float ly = space.py
+        if [m.layers[l].kind eq m.l_shape or m.layers[l].kind eq m.l_text] [
+            bool some = false
+            if [m.layers[l].kind eq m.l_shape] [
+                some = vector.box l, [m.to_layer l, t]
+                space.bx0 = vector.bx0
+                space.by0 = vector.by0
+                space.bx1 = vector.bx1
+                space.by1 = vector.by1
+            ] else [
+                some = type.box l, [m.to_layer l, t]
+                space.bx0 = type.bx0
+                space.by0 = type.by0
+                space.bx1 = type.bx1
+                space.by1 = type.by1
+            ]
+            if [not some] [ continue ]
+        ] else [ space.box l ]
+        if [lx ge space.bx0 and lx le space.bx1 and ly ge space.by0 and ly le space.by1] [ = true ]
+    ]
+    = false
+]
+
+pub fn can_pick [int l] bool [
+    if [m.layers[l].locked] [ = false ]
+    if [m.layers[l].kind eq m.l_audio or [m.looks_on m.layers[l].kind]] [ = false ]
+    float t = s.playhead
+    = space.visible l, t
+]
+
+# Layers with depth that lie next to each other in the order hide each other by
+# how near they are there, so the nearest one under the point is meant.
+fn far_at [int l, float x, float y] float [
+    float t = s.playhead
+    if [not space.layer_matrix l, t] [ = 0.0 ]
+    if [not space.inverse []] [ = 0.0 ]
+    space.unmap x, y
+    if [space.pw le 0.0] [ = 0.0 ]
+    = 1.0 div space.pw
+]
+fn nearest_hit [int l, int i, float x, float y] int [
+    float best = far_at l, x, y
+    while [i lt m.comps[s.comp].count] [
+        int other = m.comps[s.comp].order[i]
+        i = i add 1
+        if [not m.layers[other].three] [ = l ]
+        if [not can_pick other] [ continue ]
+        float far = far_at other, x, y
+        if [far ge best sub 0.000001 or far le 0.0] [ continue ]
+        if [not hit other, x, y] [ continue ]
+        best = far
+        l = other
+    ]
+    = l
+]
+
+# The topmost layer under a point that comes after `after` in the order (-1
+# for the first), or -1.
+pub fn pick_at [float x, float y, int after] int [
+    int i = after add 1
+    while [i lt m.comps[s.comp].count] [
+        int l = m.comps[s.comp].order[i]
+        if [can_pick l] [
+            if [hit l, x, y] [
+                if [after lt 0 and m.layers[l].three] [ = nearest_hit l, i, x, y ]
+                = l
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+# The upright rectangle around a layer in the picture, in space.left_edge and
+# so on.
+pub fn around [int l] bool [
+    if [not box_of l] [ = false ]
+    float t = s.playhead
+    if [not space.layer_matrix l, t] [ = false ]
+    = space.bounds box_x0, box_y0, box_x1, box_y1
+]
+
+pub fn angle_between [float ax, float ay, float bx, float by] float [
+    = [atan2 [[ax mul by] sub [ay mul bx]], [[ax mul bx] add [ay mul by]]] mul 57.29577951308232
+]

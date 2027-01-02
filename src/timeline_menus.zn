@@ -1,0 +1,673 @@
+# The menus of the timeline and what they do. Whatever is also a command goes to
+# main.zn by its name, through `toolbar.chosen`.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './session.zn' as s
+use './kit.zn' as kit
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './commands.zn' as cmd
+use './toolbar.zn' as toolbar
+use './arrange.zn' as arrange
+use './timeline_view.zn' as tv
+use './timeline_rows.zn' as rows
+use './timeline_keys.zn' as tk
+
+int menu_base = 53
+int m_layer = 1
+int m_key = 2
+int m_prop = 3
+int m_blend = 4
+int m_matte = 5
+int m_parent = 6
+int m_tint = 7
+int m_part = 8
+int m_empty = 9
+int m_marker = 10
+
+# The layer, part or property the open menu is about.
+int subject = 0
+
+# Answers for timeline.zn, which does the rest: a layer or part to rename, a
+# property whose expression is to be written. -1 for none.
+pub int layer_to_name = 0
+pub int part_to_name = 0
+pub int expr_to_write = 0
+
+int a_command = 5000
+int a_blend = 1000
+int a_layer = 2000
+int a_tint = 3000
+
+pub fn init [] int [
+    layer_to_name = 0 sub 1
+    part_to_name = 0 sub 1
+    expr_to_write = 0 sub 1
+    = 0
+]
+
+pub fn send [str name] int [
+    toolbar.chosen = cmd.find name
+    = toolbar.chosen
+]
+
+fn command [str name, str icon] int [
+    int i = cmd.find name
+    if [i lt 0] [ = 0 ]
+    = kit.menu_item [a_command add i], icon, cmd.list[i].label, cmd.list[i].keys
+]
+fn plain [int action, str label] int [ = kit.menu_item action, '', label, '' ]
+
+fn listed [int menu] int [ = kit.id menu_base, menu ]
+
+# The pictures and names of layers.
+pub fn kind_icon [int l] str [
+    int kind = m.layers[l].kind
+    if [kind eq m.l_solid] [ = icons.solid ]
+    if [kind eq m.l_shape] [ = icons.shape ]
+    if [kind eq m.l_text] [ = icons.text ]
+    if [kind eq m.l_image] [ = icons.image ]
+    if [kind eq m.l_video] [ = icons.video ]
+    if [kind eq m.l_audio] [ = icons.sound ]
+    if [kind eq m.l_null] [ = icons.null_layer ]
+    if [kind eq m.l_adjust] [ = icons.adjustment ]
+    if [kind eq m.l_camera] [ = icons.camera ]
+    if [kind eq m.l_light] [ = icons.light ]
+    = icons.comp
+]
+
+fn blend_lines [int now] int [
+    int i = 0
+    while [i lt cat.blend_count] [
+        if [i eq 3] [ kit.menu_title 'Darken' ]
+        if [i eq 8] [ kit.menu_title 'Lighten' ]
+        if [i eq 14] [ kit.menu_title 'Contrast' ]
+        if [i eq 21] [ kit.menu_title 'Compare' ]
+        if [i eq 25] [ kit.menu_title 'Color' ]
+        if [i eq 29] [ kit.menu_title 'Cut out' ]
+        kit.menu_item [a_blend add i], '', [kit.temp [cat.item cat.blend_list, i]], ''
+        kit.menu_check [i eq now]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn layer_lines [int l, int now, bool parents] int [
+    int c = m.layers[l].comp
+    int i = 0
+    while [i lt m.comps[c].count] [
+        int other = m.comps[c].order[i]
+        if [other ne l and [not parents or m.layers[other].kind ne m.l_audio]] [
+            kit.menu_item [a_layer add other], [kind_icon other], m.layers[other].name, ''
+            kit.menu_check [other eq now]
+            if [parents] [ if [not m.parent_allowed l, other] [ kit.menu_off [] ] ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn matte_lines [int l] int [
+    kit.menu_item 20, '', 'None', ''
+    kit.menu_check [m.layers[l].matte eq 0]
+    kit.menu_title 'Take from it'
+    kit.menu_item 21, '', 'Alpha', ''
+    kit.menu_check [m.layers[l].matte eq 1]
+    kit.menu_item 22, '', 'Alpha inverted', ''
+    kit.menu_check [m.layers[l].matte eq 2]
+    kit.menu_item 23, '', 'Brightness', ''
+    kit.menu_check [m.layers[l].matte eq 3]
+    kit.menu_item 24, '', 'Brightness inverted', ''
+    kit.menu_check [m.layers[l].matte eq 4]
+    kit.menu_title 'Layer'
+    = layer_lines l, m.layers[l].matte_layer, false
+]
+
+pub fn tint_lines [int now] int [
+    int i = 0
+    while [i lt theme.label_count] [
+        kit.menu_item [a_tint add i], '', [kit.temp [cat.item theme.label_names, i]], ''
+        kit.menu_check [i eq now]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn blend_menu [int l, float x, float y, float w, float h] int [
+    subject = l
+    kit.menu_start []
+    blend_lines m.layers[l].blend
+    = kit.menu_under [listed m_blend], x, y, w, h
+]
+pub fn matte_menu [int l, float x, float y, float w, float h] int [
+    subject = l
+    kit.menu_start []
+    matte_lines l
+    = kit.menu_under [listed m_matte], x, y, w, h
+]
+pub fn parent_menu [int l, float x, float y, float w, float h] int [
+    subject = l
+    kit.menu_start []
+    kit.menu_item 30, '', 'None', ''
+    kit.menu_check [m.layers[l].parent lt 0]
+    kit.menu_gap []
+    layer_lines l, m.layers[l].parent, true
+    = kit.menu_under [listed m_parent], x, y, w, h
+]
+pub fn tint_menu [int l, float x, float y, float w, float h] int [
+    subject = l
+    kit.menu_start []
+    tint_lines m.layers[l].tint
+    kit.menu_gap []
+    plain 40, 'Select all of this color'
+    = kit.menu_under [listed m_tint], x, y, w, h
+]
+
+pub fn layer_menu [int l] int [
+    subject = l
+    if [not m.layers[l].picked] [ s.pick_layer l, 0 ]
+    bool seen = m.layers[l].kind ne m.l_audio and not [m.looks_on m.layers[l].kind]
+    kit.menu_start []
+    if [m.layers[l].kind eq m.l_comp] [
+        kit.menu_item 1, icons.comp, 'Open composition', ''
+        kit.menu_gap []
+    ]
+    command 'duplicate', icons.duplicate
+    command 'split', icons.split
+    command 'rename', ''
+    command 'precompose', icons.comp
+    if [m.layers[l].kind eq m.l_text] [ command 'text-path', icons.text ]
+    kit.menu_gap []
+    kit.menu_sub icons.time, 'Time'
+    command 'remap', ''
+    kit.menu_check m.layers[l].remap
+    if [not arrange.can_remap l] [ kit.menu_off [] ]
+    command 'freeze', ''
+    if [not arrange.can_remap l] [ kit.menu_off [] ]
+    command 'backwards', ''
+    command 'stretch', ''
+    plain 3, 'Fit to composition length'
+    kit.menu_gap []
+    command 'to-start', ''
+    command 'to-end', ''
+    command 'trim-start', ''
+    command 'trim-end', ''
+    command 'work-layers', ''
+    kit.menu_sub_end []
+    if [seen] [
+        kit.menu_sub icons.blend, 'Blend mode'
+        blend_lines m.layers[l].blend
+        kit.menu_sub_end []
+        kit.menu_sub icons.matte, 'Track matte'
+        matte_lines l
+        kit.menu_sub_end []
+    ]
+    kit.menu_sub icons.sliders, 'Switches'
+    command 'toggle-visible', ''
+    kit.menu_check m.layers[l].visible
+    command 'toggle-solo', ''
+    kit.menu_check m.layers[l].solo
+    command 'toggle-lock', ''
+    kit.menu_check m.layers[l].locked
+    plain 4, 'Shy'
+    kit.menu_check m.layers[l].shy
+    if [seen] [
+        command 'toggle-three', ''
+        kit.menu_check m.layers[l].three
+        command 'toggle-blur', ''
+        kit.menu_check m.layers[l].blur
+        plain 5, 'Guide layer'
+        kit.menu_check m.layers[l].guide
+    ]
+    kit.menu_sub_end []
+    kit.menu_sub icons.tag, 'Label'
+    tint_lines m.layers[l].tint
+    kit.menu_sub_end []
+    kit.menu_sub icons.front, 'Arrange'
+    command 'top', ''
+    command 'up', ''
+    command 'down', ''
+    command 'bottom', ''
+    if [seen] [
+        kit.menu_gap []
+        command 'center', ''
+        command 'fit', ''
+        command 'anchor', ''
+    ]
+    kit.menu_sub_end []
+    kit.menu_gap []
+    command 'cut', icons.cut
+    command 'copy', ''
+    command 'paste', icons.paste
+    if [[str.len s.clip] eq 0] [ kit.menu_off [] ]
+    kit.menu_gap []
+    command 'delete', icons.trash
+    = kit.menu_open [listed m_layer], kit.mx, kit.my
+]
+
+pub fn key_menu [int p] int [
+    subject = p
+    kit.menu_start []
+    kit.menu_title 'Easing'
+    command 'linear', icons.key
+    command 'ease', icons.key_ease
+    command 'ease-in', icons.key_in
+    command 'ease-out', icons.key_out
+    command 'hold', icons.key_hold
+    command 'bounce', ''
+    command 'spring', icons.spring
+    kit.menu_gap []
+    plain 60, 'Copy ease'
+    plain 61, 'Paste ease'
+    if [not tk.have_ease] [ kit.menu_off [] ]
+    kit.menu_gap []
+    command 'cut', icons.cut
+    command 'copy', ''
+    command 'paste', icons.paste
+    if [[str.len s.clip] eq 0] [ kit.menu_off [] ]
+    command 'reverse', ''
+    kit.menu_gap []
+    plain 62, 'Select all of this property'
+    if [p lt 0] [ kit.menu_off [] ]
+    plain 63, 'Select from the playhead on'
+    plain 64, 'Select up to the playhead'
+    kit.menu_gap []
+    command 'delete', icons.trash
+    = kit.menu_open [listed m_key], kit.mx, kit.my
+]
+
+# About the selected markers, of which `i` is one.
+bool marker_menu_on = false
+pub fn marker_menu [int i] int [
+    kit.menu_start []
+    command 'edit-marker', icons.pen
+    kit.menu_sub '', 'Color'
+    tint_lines m.markers[i].tint
+    kit.menu_sub_end []
+    plain 70, 'Work area from here to the next marker'
+    if [m.markers[i].layer ge 0] [ kit.menu_off [] ]
+    kit.menu_gap []
+    command 'clear-markers', ''
+    command 'delete', icons.trash
+    subject = i
+    = kit.menu_open [listed m_marker], kit.mx, kit.my
+]
+fn tint_markers [int tint] int [
+    int i = 0
+    while [i lt m.marker_count] [
+        if [m.markers[i].picked] [ m.markers[i].tint = tint ]
+        i = i add 1
+    ]
+    = s.done 'Change marker', 0
+]
+# What a composition plays: from this marker to its end or to the next one.
+fn work_to_next [int i] int [
+    if [i ge m.marker_count] [ = 0 ]
+    int c = s.comp
+    int from = m.high 0, [m.low [m.comps[c].frames sub 1], tv.round m.markers[i].t]
+    int to = m.comps[c].frames
+    if [m.markers[i].long gt 0.0] [ to = tv.round [m.markers[i].t add m.markers[i].long] ]
+    else [
+        int k = i add 1
+        while [k lt m.marker_count] [
+            if [[m.marker_of k, c, [0 sub 1]] and [tv.round m.markers[k].t] gt from] [
+                to = tv.round m.markers[k].t
+                break
+            ]
+            k = k add 1
+        ]
+    ]
+    m.comps[c].work_first = from
+    m.comps[c].work_last = m.high [from add 1], [m.low to, m.comps[c].frames]
+    = s.done 'Change work area', 0
+]
+
+pub fn prop_menu [int p] int [
+    subject = p
+    int l = m.props[p].layer
+    kit.menu_start []
+    if [m.props[p].count gt 0] [ kit.menu_item 70, icons.stopwatch_on, 'Stop animating', '' ]
+    else [ kit.menu_item 70, icons.stopwatch, 'Animate', '' ]
+    if [m.props[p].count gt 0] [
+        plain 62, 'Select its keyframes'
+        plain 71, 'Show in the graph'
+    ]
+    if [rows.is_position p or [m.props[p].part lt 0 and str.starts [m.key_name p], 'position_']] [
+        plain 72, 'Separate dimensions'
+        kit.menu_check m.layers[l].separate
+    ]
+    kit.menu_gap []
+    if [m.props[p].expr] [
+        kit.menu_item 73, icons.expression, 'Edit expression', ''
+        plain 74, 'Use expression'
+        kit.menu_check m.props[p].expr_on
+        plain 75, 'Remove expression'
+    ] else [ kit.menu_item 73, icons.expression, 'Write an expression', '' ]
+    kit.menu_gap []
+    command 'copy', icons.duplicate
+    if [s.picked_keys [] eq 0] [ kit.menu_off [] ]
+    command 'paste', icons.paste
+    if [[str.len s.clip] eq 0] [ kit.menu_off [] ]
+    kit.menu_gap []
+    kit.menu_item 76, icons.undo, 'Reset', ''
+    if [m.kind_of p eq cat.t_path] [ kit.menu_off [] ]
+    = kit.menu_open [listed m_prop], kit.mx, kit.my
+]
+
+pub fn part_menu [int part] int [
+    subject = part
+    if [not m.parts[part].picked] [
+        s.clear_rows []
+        m.parts[part].picked = true
+        m.layers[m.parts[part].layer].picked = true
+    ]
+    kit.menu_start []
+    plain 80, 'On'
+    kit.menu_check m.parts[part].on
+    kit.menu_gap []
+    command 'duplicate', icons.duplicate
+    plain 81, 'Rename'
+    kit.menu_item 82, icons.undo, 'Reset', ''
+    plain 83, 'Move up'
+    plain 84, 'Move down'
+    kit.menu_gap []
+    command 'cut', icons.cut
+    command 'copy', ''
+    command 'paste', icons.paste
+    if [[str.len s.clip] eq 0] [ kit.menu_off [] ]
+    kit.menu_gap []
+    command 'delete', icons.trash
+    = kit.menu_open [listed m_part], kit.mx, kit.my
+]
+
+pub fn empty_menu [] int [
+    kit.menu_start []
+    command 'add-text', icons.text
+    command 'add-solid', icons.solid
+    command 'add-rect', icons.rect
+    command 'add-ellipse', icons.ellipse
+    command 'add-null', icons.null_layer
+    command 'add-adjustment', icons.adjustment
+    command 'add-camera', icons.camera
+    command 'add-light', icons.light
+    kit.menu_gap []
+    command 'paste', icons.paste
+    if [[str.len s.clip] eq 0] [ kit.menu_off [] ]
+    command 'select-all', ''
+    command 'comp-settings', icons.settings
+    = kit.menu_open [listed m_empty], kit.mx, kit.my
+]
+
+# Position as one property or as three. Bends of the path are lost when it
+# becomes three.
+pub fn separate [int l, bool on] int [
+    int none = 0 sub 1
+    if [m.layers[l].separate eq on] [ = 0 ]
+    int p = m.prop l, none, 'position'
+    if [p lt 0] [ = 0 ]
+    float now = s.now l
+    int first = m.prop l, none, 'position_x'
+    arr int 3 each = [0, 0, 0]
+    each[0] = first
+    each[1] = m.prop l, none, 'position_y'
+    each[2] = m.prop l, none, 'position_z'
+    int d = 0
+    if [on] [
+        if [tk.any_bent p] [ s.say 'The path is straight now. Undo brings the bends back.', false ]
+        while [d lt 3] [
+            int q = each[d]
+            m.clear_keys q, now
+            m.props[q].v[0] = m.props[p].v[d]
+            int k = 0
+            while [k lt m.props[p].count] [
+                m.Key from = m.props[p].keys[k]
+                int at = m.add_key q, from.t
+                m.props[q].keys[at].v[0] = from.v[d]
+                m.props[q].keys[at].in_kind = from.in_kind
+                m.props[q].keys[at].out_kind = from.out_kind
+                m.props[q].keys[at].in_ease = from.in_ease
+                m.props[q].keys[at].out_ease = from.out_ease
+                m.props[q].keys[at].in_speed[0] = from.in_speed[d]
+                m.props[q].keys[at].out_speed[0] = from.out_speed[d]
+                k = k add 1
+            ]
+            d = d add 1
+        ]
+        m.clear_keys p, now
+        m.layers[l].separate = true
+        = s.done 'Separate dimensions', 0
+    ]
+    m.clear_keys p, now
+    while [d lt 3] [
+        m.sample each[d], now
+        m.props[p].v[d] = m.r0
+        d = d add 1
+    ]
+    # A keyframe wherever one of the three has one.
+    d = 0
+    while [d lt 3] [
+        int q = each[d]
+        int k = 0
+        while [k lt m.props[q].count] [
+            float t = m.props[q].keys[k].t
+            int at = m.add_key p, t
+            m.props[p].keys[at].in_kind = m.props[q].keys[k].in_kind
+            m.props[p].keys[at].out_kind = m.props[q].keys[k].out_kind
+            m.props[p].keys[at].in_ease = m.props[q].keys[k].in_ease
+            m.props[p].keys[at].out_ease = m.props[q].keys[k].out_ease
+            int e = 0
+            while [e lt 3] [
+                m.sample each[e], t
+                m.props[p].keys[at].v[e] = m.r0
+                int same = m.key_at each[e], t
+                if [same ge 0] [
+                    m.props[p].keys[at].in_speed[e] = m.props[each[e]].keys[same].in_speed[0]
+                    m.props[p].keys[at].out_speed[e] = m.props[each[e]].keys[same].out_speed[0]
+                ]
+                e = e add 1
+            ]
+            k = k add 1
+        ]
+        d = d add 1
+    ]
+    m.layers[l].separate = false
+    d = 0
+    while [d lt 3] [
+        m.clear_keys each[d], now
+        d = d add 1
+    ]
+    = s.done 'Join dimensions', 0
+]
+
+# For the layer the menu is about, and all selected ones when it is one of them.
+fn each_layer [int index] int [
+    if [m.layers[subject].picked] [ = s.picked_layer index ]
+    if [index eq 0] [ = subject ]
+    = 0 sub 1
+]
+fn set_blend [int mode] int [
+    int i = 0
+    while [each_layer i ge 0] [
+        m.layers[each_layer i].blend = mode
+        i = i add 1
+    ]
+    = s.done 'Change blend mode', 0
+]
+fn set_tint [int tint] int [
+    int i = 0
+    while [each_layer i ge 0] [
+        m.layers[each_layer i].tint = tint
+        i = i add 1
+    ]
+    = s.done 'Change label', 0
+]
+fn set_parents [int parent] int [
+    int i = 0
+    while [each_layer i ge 0] [
+        int l = each_layer i
+        i = i add 1
+        if [l eq parent] [ continue ]
+        arrange.give_parent l, parent
+    ]
+    = s.done 'Change parent', 0
+]
+fn set_matte [int kind, int from] int [
+    int l = subject
+    if [from lt 0] [ from = m.layers[l].matte_layer ]
+    if [from lt 0] [
+        # The layer above, as it always was.
+        int i = m.layer_index l
+        if [i gt 0] [ from = m.comps[m.layers[l].comp].order[i sub 1] ]
+    ]
+    if [from lt 0 and kind ne 0] [
+        s.say 'Choose the layer that cuts this one out.', false
+        = 0
+    ]
+    if [kind lt 0] [ kind = m.high 1, m.layers[l].matte ]
+    = s.set_matte l, kind, from
+]
+fn fit_length [] int [
+    int i = 0
+    while [each_layer i ge 0] [
+        int l = each_layer i
+        if [not m.layers[l].locked] [
+            int frames = m.comps[s.comp].frames
+            int long = m.layers[l].last sub m.layers[l].first
+            if [m.layers[l].kind eq m.l_video or m.layers[l].kind eq m.l_comp] [
+                if [long gt 0] [ arrange.stretch l, [m.layers[l].stretch mul frames div long] ]
+            ] else [ m.layers[l].last = m.layers[l].first add frames ]
+            s.shift l, [0 sub m.layers[l].first]
+            m.layers[l].last = frames
+        ]
+        i = i add 1
+    ]
+    = s.done 'Fit to composition length', 0
+]
+
+fn act [int a] int [
+    if [a ge a_command] [
+        toolbar.chosen = a sub a_command
+        if [str.eq cmd.list[toolbar.chosen].name, 'rename'] [
+            layer_to_name = subject
+            toolbar.chosen = 0 sub 1
+        ]
+        = 0
+    ]
+    if [a ge a_tint and marker_menu_on] [ = tint_markers [a sub a_tint] ]
+    if [a ge a_tint] [ = set_tint [a sub a_tint] ]
+    if [a ge a_blend and a lt a_layer] [ = set_blend [a sub a_blend] ]
+    if [a eq 20] [ = s.set_matte subject, 0, [0 sub 1] ]
+    if [a ge 21 and a le 24] [ = set_matte [a sub 20], [0 sub 1] ]
+    if [a eq 70] [ = work_to_next subject ]
+    if [a eq 30] [ = set_parents [0 sub 1] ]
+    if [a eq 40] [
+        int tint = m.layers[subject].tint
+        int i = 0
+        while [i lt m.comps[s.comp].count] [
+            int l = m.comps[s.comp].order[i]
+            m.layers[l].picked = m.layers[l].tint eq tint
+            i = i add 1
+        ]
+        = 0
+    ]
+    if [a eq 1] [ = s.open_comp m.layers[subject].asset ]
+    if [a eq 3] [ = fit_length [] ]
+    if [a eq 4 or a eq 5] [
+        bool on = not m.layers[subject].shy
+        if [a eq 5] [ on = not m.layers[subject].guide ]
+        int i = 0
+        while [each_layer i ge 0] [
+            if [a eq 4] [ m.layers[each_layer i].shy = on ]
+            else [ m.layers[each_layer i].guide = on ]
+            i = i add 1
+        ]
+        = s.done 'Change layer', 0
+    ]
+    if [a eq 60] [
+        if [not tk.copy_ease []] [ s.say 'Select keyframes first.', true ]
+        = 0
+    ]
+    if [a eq 61] [ = tk.paste_ease [] ]
+    if [a eq 62] [
+        s.clear_keys []
+        = tk.pick_all_of subject
+    ]
+    if [a eq 63 or a eq 64] [
+        int way = 1
+        if [a eq 64] [ way = 0 sub 1 ]
+        int l = s.first_picked []
+        if [subject ge 0] [ l = m.props[subject].layer ]
+        if [l lt 0] [ = 0 ]
+        = tk.pick_side l, way
+    ]
+    if [a eq 70] [ = s.toggle_animation subject ]
+    if [a eq 71] [
+        s.clear_rows []
+        m.props[subject].picked = true
+        s.focus = subject
+        s.graph = true
+        = 0
+    ]
+    if [a eq 72] [ = separate m.props[subject].layer, [not m.layers[m.props[subject].layer].separate] ]
+    if [a eq 73] [
+        expr_to_write = subject
+        = 0
+    ]
+    if [a eq 74] [
+        m.props[subject].expr_on = not m.props[subject].expr_on
+        = s.done 'Use expression', 0
+    ]
+    if [a eq 75] [
+        m.set_expr subject, null, false
+        = s.done 'Remove expression', 0
+    ]
+    if [a eq 76] [
+        arrange.reset subject
+        = s.done 'Reset', 0
+    ]
+    if [a eq 80] [
+        m.parts[subject].on = not m.parts[subject].on
+        = s.done 'Switch on or off', 0
+    ]
+    if [a eq 81] [
+        part_to_name = subject
+        = 0
+    ]
+    if [a eq 82] [ = arrange.reset_part subject ]
+    if [a eq 83] [ = move_part subject, [0 sub 1] ]
+    if [a eq 84] [ = move_part subject, 1 ]
+    = 0
+]
+
+# Past the next part of the same kind.
+pub fn move_part [int part, int way] int [
+    int l = m.parts[part].layer
+    int space = m.part_space part
+    int i = m.part_index part add way
+    while [i ge 0 and i lt m.layers[l].parts] [
+        if [m.part_space m.layers[l].part[i] eq space] [
+            m.move_part part, i
+            = s.done 'Change order', 0
+        ]
+        i = i add way
+    ]
+    = 0
+]
+
+# Looks whether something was picked. Call once a frame, before the rows.
+pub fn answers [] int [
+    int i = 1
+    while [i le 10] [
+        int a = kit.menu_picked [listed i]
+        if [a gt 0] [
+            if [a ge a_layer and a lt a_tint] [
+                if [i eq m_parent] [ = set_parents [a sub a_layer] ]
+                = set_matte [0 sub 1], [a sub a_layer]
+            ]
+            marker_menu_on = i eq m_marker
+            = act a
+        ]
+        i = i add 1
+    ]
+    = 0
+]

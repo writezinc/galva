@@ -1,0 +1,95 @@
+# Every effect as it starts, on one sheet: make_effects sheet.ppm first last
+use '../src/pix.zn' as pix
+use '../src/catalog.zn' as cat
+use '../src/model.zn' as m
+use '../src/fx.zn' as effect
+use './make_scene.zn' as scene
+use './make_pictures.zn' as sheet_file
+extern fn clock [] long
+extern fn atoi [str s] int
+
+fn wants_letters [str k] bool [
+    str list = 'drop_shadow,inner_shadow,outer_glow,stroke,bevel,long_shadow,roughen_edges,choker,feather,light_sweep,particles,glow,inner_glow,satin,gradient_overlay'
+    int i = 0
+    while [i lt 15] [
+        str one = cat.item list, i
+        bool same = str.eq one, k
+        sys.free one
+        if [same] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+fn byte [int v] int [
+    if [v gt 8192] [ v = 8192 ]
+    = v mul 255 div 8192
+]
+
+fn main [int argc, ptr str argv] int [
+    if [argc lt 4] [ = 1 ]
+    m.init []
+    int c = m.new_comp 'c', 800, 450, 30.0, 300
+    int l = m.new_layer c, m.l_solid, 'l', [0 sub 1]
+    m.set [m.prop l, [0 sub 1], 'width'], 0.0, 800.0, 0.0, 0.0, 0.0
+    m.set [m.prop l, [0 sub 1], 'height'], 0.0, 450.0, 0.0, 0.0, 0.0
+    int first = atoi argv[2]
+    int last = atoi argv[3]
+    int tw = 320
+    int th = 180
+    int cols = 6
+    int rows = [last sub first add cols sub 1] div cols
+    ptr int out = sys.alloc [tw mul cols mul th mul rows]
+    int i = 0
+    while [i lt tw mul cols mul th mul rows] [
+        out[i] = 0
+        i = i add 1
+    ]
+    int n = 0
+    int e = 0
+    while [e lt cat.entry_count] [
+        if [cat.entries[e].space eq cat.in_effect] [
+            if [n ge first and n lt last] [
+                str key = cat.entries[e].key
+                int part = m.new_part l, e
+                effect.input = 0 sub 1
+                int big = scene.photo 1.2, 0, 0, 960, 540
+                int t0 = clock []
+                big = effect.run big, part, l, 45.0, 1.2
+                int took = [clock [] sub t0] div 100
+                int whole = took div 10
+                int tenth = took mod 10
+                pix.drop big
+                int img = 0
+                if [wants_letters key] [ img = scene.letters 0.4, 0, 0, 320, 180 ] else [ img = scene.photo 0.4, 0, 0, 320, 180 ]
+                img = effect.run img, part, l, 45.0, 0.4
+                int see = pix.fit img, 0, 0, 320, 180
+                pix.drop img
+                int at = n sub first
+                int y = 0
+                while [y lt th] [
+                    int x = 0
+                    while [x lt tw] [
+                        int p = [y mul tw add x] mul 4
+                        int a = pix.imgs[see].d[p add 3]
+                        if [a gt 0 and x lt tw sub 2 and y lt th sub 2] [
+                            int r = [pix.imgs[see].d[p] mul 1.0 div a mul 8192.0] as int
+                            int g = [pix.imgs[see].d[p add 1] mul 1.0 div a mul 8192.0] as int
+                            int u = [pix.imgs[see].d[p add 2] mul 1.0 div a mul 8192.0] as int
+                            out[[at div cols mul th add y] mul tw mul cols add [at mod cols mul tw] add x] = [byte a shl 24] add [byte r shl 16] add [byte g shl 8] add byte u
+                        ]
+                        x = x add 1
+                    ]
+                    y = y add 1
+                ]
+                pix.drop see
+                m.free_part part
+                io.print '[at] [key] [whole].[tenth] ms'
+            ]
+            n = n add 1
+        ]
+        e = e add 1
+    ]
+    sheet_file.save argv[1], out, [tw mul cols], [th mul rows]
+    = 0
+]

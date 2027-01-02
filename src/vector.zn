@@ -1,0 +1,661 @@
+# Shape layers and masks: from properties to outlines to pixels.
+#
+# The shapes of a layer lie on top of each other in their order, the first one
+# in front. A shape that is combined joins the outline of the shapes before it,
+# up to the nearest separate one; that one gives fill, stroke, copies and
+# transform for all of them.
+use './model.zn' as m
+use './value.zn' as value
+use './pix.zn' as pix
+use './outline.zn' as o
+use './raster.zn' as r
+link 'm'
+extern fn pow [float x, float y] float
+extern fn floor [float x] float
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+
+pub float bx0 = 0.0
+pub float by0 = 0.0
+pub float bx1 = 0.0
+pub float by1 = 0.0
+
+# A shape ready to be painted.
+struct Item [
+    ptr o.Shape path
+    ptr float matrix
+    ptr r.Paint paint
+    bool open_twice
+    float width
+    int cap
+    int join
+    float dash
+    float gap
+    float dash_offset
+    # Set when its width changes on the way.
+    bool brushed
+    ptr o.Brush brush
+    float anchor_x
+    float anchor_y
+    float copies
+    float copy_offset
+    float copy_x
+    float copy_y
+    float copy_sx
+    float copy_sy
+    float copy_angle
+    float copy_start
+    float copy_end
+]
+
+ptr Item items = null
+int item_count = 0
+int item_room = 0
+# Scratch outlines and matrices.
+ptr o.Shape one = null
+ptr o.Shape two = null
+ptr o.Shape many = null
+ptr o.Shape band = null
+ptr float full = null
+ptr float copied = null
+ptr float other = null
+
+# The layer, part and time that are being read.
+int rl = 0
+int rp = 0
+float rt = 0.0
+fn num [str key] float [ = value.of rl, rp, key, rt ]
+fn whole [str key] int [ = [floor [value.of rl, rp, key, rt add 0.5]] as int ]
+fn read [str key] int [ = value.at [m.prop rl, rp, key], rt ]
+
+fn ready [] int [
+    if [one] [ = 0 ]
+    one = o.make []
+    band = o.make []
+    two = o.make []
+    many = o.make []
+    full = sys.alloc 6
+    copied = sys.alloc 6
+    other = sys.alloc 6
+    = 0
+]
+
+fn swap [] int [
+    ptr o.Shape was = one
+    one = two
+    two = was
+    = 0
+]
+
+# The path a shape starts as, in `one`.
+fn start_path [] int [
+    str kind = m.part_key rp
+    o.clear one
+    if [str.eq kind, 'rect'] [
+        read 'size'
+        float w = value.r0
+        float h = value.r1
+        = o.rectangle one, w, h, [num 'round']
+    ]
+    if [str.eq kind, 'ellipse'] [
+        read 'size'
+        = o.ellipse one, value.r0, value.r1
+    ]
+    if [str.eq kind, 'star'] [ = o.star one, [num 'points'], [num 'outer'], [num 'inner'], [num 'outer_round'], [num 'inner_round'], [num 'spin'] ]
+    if [str.eq kind, 'polygon'] [ = o.polygon one, [num 'points'], [num 'outer'], [num 'outer_round'], [num 'spin'] ]
+    if [str.eq kind, 'path'] [
+        read 'path'
+        int p = value.path_slot
+        # 0 is a path between two keyframes.
+        if [p ge 0 and p lt m.path_count] [ o.load one, m.paths[p].d, m.paths[p].n, m.paths[p].closed ]
+    ]
+    = 0
+]
+
+# The same after everything that distorts it. `scale` is pixels for a unit.
+fn final_path [float scale] int [
+    start_path []
+    float tolerance = 0.04 div [o.most scale, 0.000001]
+    float round = num 'round_corners'
+    if [round gt 0.0] [
+        o.round_corners two, one, round
+        swap []
+    ]
+    float by = num 'offset_path'
+    if [by ne 0.0] [
+        o.offset two, one, by, tolerance
+        swap []
+    ]
+    float amount = num 'pucker'
+    if [amount ne 0.0] [ o.pucker one, [amount div 100.0] ]
+    amount = num 'twist'
+    if [amount ne 0.0] [
+        o.twist two, one, amount
+        swap []
+    ]
+    amount = num 'zigzag'
+    if [amount ne 0.0] [
+        o.zigzag two, one, amount, [num 'ridges']
+        swap []
+    ]
+    amount = num 'wiggle'
+    if [amount gt 0.0] [
+        float turns = rt div m.comps[m.layers[rl].comp].fps mul num 'wiggle_speed'
+        o.wiggle two, one, amount, [num 'wiggle_detail'], turns, rp
+        swap []
+    ]
+    float start = num 'trim_start'
+    float end = num 'trim_end'
+    if [start gt 0.0 or end lt 100.0] [
+        o.trim two, one, [start div 100.0], [end div 100.0], [[num 'trim_offset'] div 360.0]
+        swap []
+    ]
+    = 0
+]
+
+fn read_matrix [ptr float to] int [
+    read 'anchor'
+    float ax = value.r0
+    float ay = value.r1
+    read 'position'
+    float px = value.r0
+    float py = value.r1
+    read 'scale'
+    float sx = value.r0 div 100.0
+    float sy = value.r1 div 100.0
+    = o.place to, ax, ay, px, py, sx, sy, [num 'skew'], [num 'rotation']
+]
+
+fn new_item [] int [
+    if [item_count eq item_room] [
+        int was = item_room
+        item_room = item_room mul 2 add 8
+        if [items] [ items = sys.realloc items, item_room ]
+        else [ items = sys.alloc item_room ]
+        while [was lt item_room] [
+            items[was].path = o.make []
+            items[was].matrix = sys.alloc 6
+            items[was].paint = sys.alloc 1
+            items[was].brush = sys.alloc 1
+            items[was].brushed = false
+            was = was add 1
+        ]
+    ]
+    item_count = item_count add 1
+    = item_count sub 1
+]
+
+fn read_copies [int i] int [
+    read 'anchor'
+    items[i].anchor_x = value.r0
+    items[i].anchor_y = value.r1
+    items[i].copies = num 'copies'
+    items[i].copy_offset = num 'copy_offset'
+    read 'copy_position'
+    items[i].copy_x = value.r0
+    items[i].copy_y = value.r1
+    read 'copy_scale'
+    items[i].copy_sx = value.r0 div 100.0
+    items[i].copy_sy = value.r1 div 100.0
+    items[i].copy_angle = num 'copy_rotation'
+    items[i].copy_start = [num 'copy_start'] div 100.0
+    items[i].copy_end = [num 'copy_end'] div 100.0
+    = 0
+]
+
+fn read_middle [int i, int k, str key, str place, float fade] int [
+    read key
+    items[i].paint.middle[k mul 4] = value.r0
+    items[i].paint.middle[k mul 4 add 1] = value.r1
+    items[i].paint.middle[k mul 4 add 2] = value.r2
+    items[i].paint.middle[k mul 4 add 3] = value.r3 mul fade
+    items[i].paint.middle_at[k] = [num place] div 100.0
+    = 0
+]
+
+fn read_brush [int i] int [
+    bool by_length = [num 'taper_unit'] gt 0.5
+    float start = num 'taper_start'
+    float end = num 'taper_end'
+    if [not by_length] [
+        start = o.least 1.0, [start div 100.0]
+        end = o.least 1.0, [end div 100.0]
+    ]
+    float wave = [num 'wave'] div 100.0
+    items[i].brushed = start gt 0.0 or end gt 0.0 or wave gt 0.0
+    if [not items[i].brushed] [ = 0 ]
+    ptr o.Brush b = items[i].brush
+    b.width = items[i].width
+    b.cap = items[i].cap
+    b.join = items[i].join
+    b.dash = items[i].dash
+    b.gap = items[i].gap
+    b.dash_offset = items[i].dash_offset
+    b.start = start
+    b.start_width = [num 'taper_start_width'] div 100.0
+    b.start_ease = [num 'taper_start_ease'] div 100.0
+    b.end = end
+    b.end_width = [num 'taper_end_width'] div 100.0
+    b.end_ease = [num 'taper_end_ease'] div 100.0
+    b.wave = wave
+    b.by_length = by_length
+    b.by_count = [num 'wave_unit'] gt 0.5
+    b.wave_length = num 'wave_length'
+    if [not b.by_count] [ b.wave_length = o.most b.wave_length, 1.0 ]
+    b.phase = [num 'wave_phase'] div 360.0
+    = 1
+]
+fn read_paint [int i] int [
+    int kind = whole 'fill_kind'
+    float fade = [num 'fill_opacity'] div 100.0
+    bool shaded = kind ge 2 and [num 'stroke_shaded'] gt 0.5 and [num 'stroke_on'] gt 0.5
+    items[i].paint.shaded = shaded
+    items[i].paint.fill_fade = fade
+    if [shaded] [ fade = 1.0 ]
+    items[i].paint.kind = kind
+    read 'fill'
+    items[i].paint.first[0] = value.r0
+    items[i].paint.first[1] = value.r1
+    items[i].paint.first[2] = value.r2
+    items[i].paint.first[3] = value.r3 mul fade
+    if [kind ge 2] [
+        read 'fill_end'
+        items[i].paint.last[0] = value.r0
+        items[i].paint.last[1] = value.r1
+        items[i].paint.last[2] = value.r2
+        items[i].paint.last[3] = value.r3 mul fade
+        read 'fill_from'
+        items[i].paint.x0 = value.r0
+        items[i].paint.y0 = value.r1
+        read 'fill_to'
+        items[i].paint.x1 = value.r0
+        items[i].paint.y1 = value.r1
+        int middles = m.low [whole 'fill_middles'], 3
+        items[i].paint.middles = middles
+        if [middles gt 0] [ read_middle i, 0, 'fill_1', 'fill_1_at', fade ]
+        if [middles gt 1] [ read_middle i, 1, 'fill_2', 'fill_2_at', fade ]
+        if [middles gt 2] [ read_middle i, 2, 'fill_3', 'fill_3_at', fade ]
+    ]
+    items[i].open_twice = whole 'fill_rule' eq 1
+    items[i].width = num 'stroke_width'
+    items[i].paint.stroked = [num 'stroke_on'] gt 0.5 and items[i].width gt 0.0
+    if [items[i].paint.stroked] [
+        read 'stroke'
+        items[i].paint.line[0] = value.r0
+        items[i].paint.line[1] = value.r1
+        items[i].paint.line[2] = value.r2
+        items[i].paint.line[3] = value.r3 mul num 'stroke_opacity' div 100.0
+        items[i].cap = whole 'cap'
+        items[i].join = whole 'join'
+        items[i].dash = num 'dash'
+        items[i].gap = num 'gap'
+        items[i].dash_offset = num 'dash_offset'
+        read_brush i
+    ]
+    items[i].paint.opacity = [num 'opacity'] div 100.0
+    = 0
+]
+
+# The power of a scale, also between whole numbers and for mirrored ones.
+fn raised [float x, float k] float [
+    if [x gt 0.0] [ = o.least [pow x, k], 1000000.0 ]
+    if [x eq 0.0] [
+        if [k eq 0.0] [ = 1.0 ]
+        = 0.0
+    ]
+    float size = o.least [pow [0.0 sub x], k], 1000000.0
+    int n = [floor [k add 0.0001]] as int
+    if [[n band 1] eq 1] [ = 0.0 sub size ]
+    = size
+]
+
+# How many copies there are, the last one maybe only in part.
+fn copies_of [int i] int [
+    float n = items[i].copies
+    if [not [n gt 0.0001]] [ = 0 ]
+    int k = n as int
+    if [n sub k gt 0.0001] [ k = k add 1 ]
+    = k
+]
+
+# Where copy k lies, before the transform of the shape.
+fn place_copy [ptr float to, int i, int k] int [
+    float n = items[i].copy_offset add k
+    if [n eq 0.0] [ = o.identity to ]
+    float ax = items[i].anchor_x
+    float ay = items[i].anchor_y
+    = o.place to, ax, ay, [ax add [items[i].copy_x mul n]], [ay add [items[i].copy_y mul n]], [raised items[i].copy_sx, n], [raised items[i].copy_sy, n], 0.0, [items[i].copy_angle mul n]
+]
+
+fn fade_of_copy [int i, int k] float [
+    float n = items[i].copies
+    float u = 0.0
+    if [n gt 1.0001] [ u = o.least [k div [n sub 1.0]], 1.0 ]
+    float fade = items[i].copy_start add [[items[i].copy_end sub items[i].copy_start] mul u]
+    if [k add 1 gt n] [ fade = fade mul [n sub k] ]
+    = fade
+]
+
+# Reads every shape of the layer and joins the ones that belong together.
+fn gather [int l, float t, float s] int [
+    ready []
+    item_count = 0
+    int spare = new_item []
+    item_count = 0
+    int at = 0 sub 1
+    bool any = false
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        if [m.part_space part eq shape_space] [
+            rl = l
+            rp = part
+            rt = t
+            int how = whole 'combine'
+            if [not any or how lt 1 or how gt 5] [
+                any = true
+                at = 0 sub 1
+                if [m.parts[part].on] [
+                    at = new_item []
+                    read_matrix items[at].matrix
+                    read_paint at
+                    read_copies at
+                    final_path [s mul biggest at]
+                    o.copy items[at].path, one
+                ]
+            ] else [
+                if [at ge 0 and m.parts[part].on] [ add_shape at, how, s ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = item_count
+]
+# As in catalog.zn; a plain number keeps this file independent of it.
+int shape_space = 2
+
+# How much larger than drawn the outline of an item shows up at most.
+fn biggest [int i] float [
+    float k = o.stretch items[i].matrix
+    int n = copies_of i
+    if [n gt 1 or items[i].copy_offset ne 0.0] [
+        place_copy copied, i, 0
+        float a = o.stretch copied
+        place_copy copied, i, [m.high 0, [n sub 1]]
+        k = k mul [o.most a, [o.stretch copied]]
+    ]
+    = o.within k, 0.000001, 1000.0
+]
+
+# Joins the part that is being read to an item.
+fn add_shape [int at, int how, float s] int [
+    int me = new_item []
+    read_matrix items[me].matrix
+    read_copies me
+    final_path [s mul biggest me]
+    o.clear many
+    int n = copies_of me
+    int k = 0
+    while [k lt n] [
+        place_copy copied, me, k
+        o.append many, one, copied
+        k = k add 1
+    ]
+    if [o.invert other, items[at].matrix] [
+        o.multiply other, items[me].matrix, other
+        if [how eq 5] [
+            # Both stay as they are, painted at once.
+            o.append items[at].path, many, other
+            item_count = item_count sub 1
+            = 0
+        ]
+        o.combine two, items[at].path, many, other, how, [0.04 div [s mul biggest at]]
+        o.copy items[at].path, two
+    ]
+    item_count = item_count sub 1
+    = 0
+]
+
+# From the space of copy k of an item to pixels, in `full`.
+fn aim [int i, int k, float s] int [
+    place_copy copied, i, k
+    o.multiply full, copied, items[i].matrix
+    int n = 0
+    while [n lt 6] [
+        full[n] = full[n] mul s
+        n = n add 1
+    ]
+    = 0
+]
+
+fn bound [int i] int [
+    ptr o.Shape p = items[i].path
+    if [items[i].paint.kind gt 0 or not items[i].paint.stroked] [ o.bound_fill p, full, 0, p.count ]
+    if [items[i].paint.stroked] [ o.bound_stroke p, full, [items[i].width div 2.0], items[i].cap, items[i].join ]
+    = 0
+]
+
+# The layer at a time (its own) and scale, as a picture. Only pixels between
+# (x0, y0) and (x1, y1) matter. Returns -1 when there is nothing to see.
+pub fn image [int l, float t, float s, int x0, int y0, int x1, int y1] int [
+    int n = gather l, t, s
+    o.no_bounds []
+    int i = 0
+    while [i lt n] [
+        int k = copies_of i
+        while [k gt 0] [
+            k = k sub 1
+            aim i, k, s
+            bound i
+        ]
+        i = i add 1
+    ]
+    if [not r.window_around 0.0, x0, y0, x1, y1] [ = 0 sub 1 ]
+    int img = pix.take r.wx, r.wy, r.w, r.h
+    if [img lt 0] [ = img ]
+    i = n
+    while [i gt 0] [
+        i = i sub 1
+        # The first copy lies in front too.
+        int k = copies_of i
+        while [k gt 0] [
+            k = k sub 1
+            draw img, i, k, s, x0, y0, x1, y1
+        ]
+    ]
+    = img
+]
+
+fn draw [int img, int i, int k, float s, int x0, int y0, int x1, int y1] int [
+    ptr o.Shape p = items[i].path
+    float opacity = items[i].paint.opacity
+    float fade = opacity mul fade_of_copy i, k
+    if [not [fade gt 0.0]] [ = 0 ]
+    if [items[i].paint.kind eq 0 and not items[i].paint.stroked] [ = 0 ]
+    aim i, k, s
+    o.no_bounds []
+    bound i
+    if [not r.window_around 0.0, x0, y0, x1, y1] [ = 0 ]
+    if [items[i].paint.stroked and items[i].brushed] [
+        o.brush band, p, items[i].brush
+        r.stroke_outline band, full
+    ]
+    if [items[i].paint.kind gt 0] [
+        r.start_fill []
+        r.add_fill p, full, 0, p.count
+        r.open_twice = items[i].open_twice
+        r.end_fill []
+        r.open_twice = false
+    ]
+    # Cairo counts in 1/256 of a pixel and runs out of numbers far outside.
+    bool stroked = items[i].paint.stroked
+    float edge = 2000000.0
+    if [o.left lt 0.0 sub edge or o.top lt 0.0 sub edge or o.right gt edge or o.bottom gt edge] [ items[i].paint.stroked = false ]
+    if [items[i].paint.stroked and not items[i].brushed] [ r.stroke p, full, items[i].width, items[i].cap, items[i].join, items[i].dash, items[i].gap, items[i].dash_offset ]
+    items[i].paint.opacity = fade
+    r.paint img, items[i].paint, full
+    items[i].paint.opacity = opacity
+    items[i].paint.stroked = stroked
+    = 0
+]
+
+# How far the layer reaches, in its own units, strokes included. False when
+# there is nothing.
+pub fn box [int l, float t] bool [
+    int n = gather l, t, 1.0
+    o.no_bounds []
+    int i = 0
+    while [i lt n] [
+        int k = copies_of i
+        while [k gt 0] [
+            k = k sub 1
+            aim i, k, 1.0
+            bound i
+        ]
+        i = i add 1
+    ]
+    bx0 = o.left
+    by0 = o.top
+    bx1 = o.right
+    by1 = o.bottom
+    = o.has_bounds []
+]
+
+# The path of a shape before anything distorts it, in the shape's own space, as
+# a path slot that stays valid until the next call.
+int outline_slot = 0
+pub fn outline [int l, int part, float t] int [
+    ready []
+    rl = l
+    rp = part
+    rt = t
+    start_path []
+    if [outline_slot eq 0] [ outline_slot = m.new_path 0, true ]
+    int n = one.n
+    m.size_path outline_slot, n
+    m.paths[outline_slot].closed = true
+    if [one.count gt 0] [ m.paths[outline_slot].closed = one.closed[0] ]
+    int i = 0
+    while [i lt n mul 6] [
+        m.paths[outline_slot].d[i] = one.d[i]
+        i = i add 1
+    ]
+    = outline_slot
+]
+
+# What a mask covers of the rectangle, 0 to 8192 a pixel in rows of x1 - x0,
+# with feather and expansion but without inversion, mode and opacity. Valid
+# until the next call. Null when it has no closed path: then there is no mask.
+ptr int answer = null
+int answer_room = 0
+pub fn mask [int part, float t, float s, int x0, int y0, int x1, int y1] ptr int [
+    ready []
+    rl = m.parts[part].layer
+    rp = part
+    rt = t
+    int width = x1 sub x0
+    int height = y1 sub y0
+    if [width lt 1 or height lt 1] [ = null ]
+    read 'path'
+    int slot = value.path_slot
+    # 0 is a path between two keyframes.
+    if [slot lt 0 or slot ge m.path_count] [ = null ]
+    if [not m.paths[slot].closed or m.paths[slot].n lt 2] [ = null ]
+    o.load one, m.paths[slot].d, m.paths[slot].n, true
+    float sigma = o.most [num 'feather'], 0.0 mul 0.3 mul s
+    float grow = [num 'expansion'] mul s
+    # A wide blur has no detail, so it is made smaller first.
+    int k = 1
+    while [sigma ge k mul 8.0] [ k = k mul 2 ]
+    int reach = 0
+    if [sigma gt 0.02] [ reach = r.blur_reach [sigma div k] ]
+    if [k gt 1] [ reach = reach add 1 ]
+    r.window [down_to x0, k sub reach], [down_to y0, k sub reach], [down_to [x1 sub 1], k add 1 add reach], [down_to [y1 sub 1], k add 1 add reach]
+    int need = width mul height
+    if [need gt answer_room] [
+        if [answer] [ sys.free answer ]
+        answer = sys.alloc need
+        answer_room = need
+    ]
+    o.identity full
+    full[0] = s div k
+    full[3] = s div k
+    r.start_fill []
+    r.add_fill one, full, 0, one.count
+    r.end_fill []
+    ptr int c = r.cover
+    int n = r.w mul r.h
+    if [grow ne 0.0] [
+        r.stroke one, full, [2.0 mul o.size_of grow div s], 1, 1, 0.0, 0.0, 0.0
+        ptr int e = r.edge
+        int i = 0
+        if [grow gt 0.0] [
+            while [i lt n] [
+                if [e[i] gt c[i]] [ c[i] = e[i] ]
+                i = i add 1
+            ]
+        ] else [
+            while [i lt n] [
+                if [8192 sub e[i] lt c[i]] [ c[i] = 8192 sub e[i] ]
+                i = i add 1
+            ]
+        ]
+    ]
+    r.blur c, r.w, r.h, [sigma div k]
+    if [k eq 1] [
+        int y = 0
+        while [y lt height] [
+            ptr int row = answer
+            int from = [y add y0 sub r.wy] mul r.w add x0 sub r.wx
+            int to = y mul width
+            int x = 0
+            while [x lt width] [
+                row[to add x] = c[from add x]
+                x = x add 1
+            ]
+            y = y add 1
+        ]
+        = answer
+    ]
+    enlarge c, k, x0, y0, width, height
+    = answer
+]
+
+fn down_to [int x, int k] int [
+    if [x ge 0] [ = x div k ]
+    = 0 sub [[k sub 1 sub x] div k]
+]
+
+# From `k` times smaller back to the size of `answer`, straight between samples.
+fn enlarge [ptr int c, int k, int x0, int y0, int width, int height] int [
+    ptr int out = answer
+    int wide = r.w
+    # Positions in halves of 1/k, so they stay whole numbers.
+    int unit = 2 mul k
+    int y = 0
+    while [y lt height] [
+        int v = 2 mul [y add y0] add 1 sub k
+        int row = down_to v, unit
+        int low = v sub [row mul unit]
+        int a = [row sub r.wy] mul wide sub r.wx
+        int b = a add wide
+        int to = y mul width
+        int x = 0
+        int u = 2 mul x0 add 1 sub k
+        int at = down_to u, unit
+        int right = u sub [at mul unit]
+        while [x lt width] [
+            int p = c[a add at] mul [unit sub low] add [c[b add at] mul low]
+            int q = c[a add at add 1] mul [unit sub low] add [c[b add at add 1] mul low]
+            if [k lt 256] [ out[to add x] = [p mul [unit sub right] add [q mul right]] div [unit mul unit] ]
+            else [ out[to add x] = [p div unit mul [unit sub right] add [q div unit mul right]] div unit ]
+            right = right add 2
+            if [right ge unit] [
+                right = right sub unit
+                at = at add 1
+            ]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = 0
+]

@@ -1,0 +1,1574 @@
+# Moving, scaling, turning and tilting pictures.
+#
+# A matrix is nine numbers, row by row, as in space.zn. Here it takes places in
+# a picture to places on the screen, both in pixels, where the middle of the
+# first pixel is at (0.5, 0.5).
+#
+# Pictures of layers with straight borders, such as images, have `hard` edges:
+# a rectangle that is cut out exactly, however much the picture is enlarged.
+# Others simply fade into nothing.
+use './pix.zn' as pix
+use './shelf.zn' as shelf
+use './blend.zn' as blend
+link 'm'
+extern fn sqrt [float x] float
+extern fn floor [float x] float
+extern fn ceil [float x] float
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+
+float near_w = 0.001
+
+fn size [float x] float [
+    if [x lt 0.0] [ = 0.0 sub x ]
+    = x
+]
+fn low [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+fn high [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+fn length [float x, float y] float [ = sqrt [[x mul x] add [y mul y]] ]
+
+# Rounds down and up, also numbers that are too large for an int.
+pub fn down [float x] int [
+    if [not [x gt [0.0 sub 1000000000.0]]] [ = 0 sub 1000000000 ]
+    if [x gt 1000000000.0] [ = 1000000000 ]
+    = [floor x] as int
+]
+pub fn up [float x] int [ = 0 sub down [0.0 sub x] ]
+
+# The matrix that goes back.
+pub fn turn_back [ptr float a, ptr float b] bool [
+    float aa = [a[4] mul a[8]] sub [a[5] mul a[7]]
+    float bb = [a[5] mul a[6]] sub [a[3] mul a[8]]
+    float cc = [a[3] mul a[7]] sub [a[4] mul a[6]]
+    float d = [a[0] mul aa] add [a[1] mul bb] add [a[2] mul cc]
+    if [d eq 0.0 or d ne d] [ = false ]
+    b[0] = aa div d
+    b[1] = [[a[2] mul a[7]] sub [a[1] mul a[8]]] div d
+    b[2] = [[a[1] mul a[5]] sub [a[2] mul a[4]]] div d
+    b[3] = bb div d
+    b[4] = [[a[0] mul a[8]] sub [a[2] mul a[6]]] div d
+    b[5] = [[a[2] mul a[3]] sub [a[0] mul a[5]]] div d
+    b[6] = cc div d
+    b[7] = [[a[1] mul a[6]] sub [a[0] mul a[7]]] div d
+    b[8] = [[a[0] mul a[4]] sub [a[1] mul a[3]]] div d
+    int i = 0
+    while [i lt 9] [
+        if [not [size b[i] lt 1000000000000.0]] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# The smallest upright rectangle around another one seen through a matrix.
+# What lies behind the camera is cut off. False when nothing is left.
+pub float near_x = 0.0
+pub float near_y = 0.0
+pub float far_x = 0.0
+pub float far_y = 0.0
+
+fn cover [float x, float y] int [
+    near_x = low near_x, x
+    far_x = high far_x, x
+    near_y = low near_y, y
+    far_y = high far_y, y
+    = 0
+]
+
+pub fn around [ptr float a, float x0, float y0, float x1, float y1] bool [
+    near_x = 1000000000000.0
+    near_y = near_x
+    far_x = 0.0 sub near_x
+    far_y = far_x
+    arr float 4 x = [x0, x1, x1, x0]
+    arr float 4 y = [y0, y0, y1, y1]
+    int i = 0
+    while [i lt 4] [
+        int j = [i add 1] band 3
+        float v = [a[6] mul x[i]] add [a[7] mul y[i]] add a[8]
+        float w = [a[6] mul x[j]] add [a[7] mul y[j]] add a[8]
+        if [v ge near_w] [
+            cover [[[a[0] mul x[i]] add [a[1] mul y[i]] add a[2]] div v], [[[a[3] mul x[i]] add [a[4] mul y[i]] add a[5]] div v]
+        ]
+        if [[v lt near_w] ne [w lt near_w]] [
+            float u = [near_w sub v] div [w sub v]
+            float ex = x[i] add [[x[j] sub x[i]] mul u]
+            float ey = y[i] add [[y[j] sub y[i]] mul u]
+            cover [[[a[0] mul ex] add [a[1] mul ey] add a[2]] div near_w], [[[a[3] mul ex] add [a[4] mul ey] add a[5]] div near_w]
+        ]
+        i = i add 1
+    ]
+    = near_x le far_x and near_y le far_y
+]
+
+# How much a matrix enlarges at this place, in its strongest direction.
+pub fn stretch_at [ptr float a, float x, float y] float [
+    float w = [a[6] mul x] add [a[7] mul y] add a[8]
+    if [w lt near_w] [ w = near_w ]
+    float u = [[a[0] mul x] add [a[1] mul y] add a[2]] div w
+    float v = [[a[3] mul x] add [a[4] mul y] add a[5]] div w
+    float ux = [a[0] sub [u mul a[6]]] div w
+    float uy = [a[1] sub [u mul a[7]]] div w
+    float vx = [a[3] sub [v mul a[6]]] div w
+    float vy = [a[4] sub [v mul a[7]]] div w
+    # The larger singular value.
+    float p = [ux mul ux] add [vx mul vx]
+    float q = [uy mul uy] add [vy mul vy]
+    float r = [ux mul uy] add [vx mul vy]
+    float m = [p add q] div 2.0
+    float d = [p sub q] div 2.0
+    = sqrt [m add sqrt [[d mul d] add [r mul r]]]
+]
+
+# Room for one row: places in the picture (16 bits after the point), how much
+# of a pixel is covered, and colours.
+ptr int row_u = null
+ptr int row_v = null
+ptr int row_c = null
+ptr blend.Px row_p = null
+int row_room = 0
+
+fn rows [int n] int [
+    if [n le row_room] [ = 0 ]
+    if [row_u] [
+        sys.free row_u
+        sys.free row_v
+        sys.free row_c
+        sys.free row_p
+    ]
+    row_room = n add 256
+    row_u = sys.alloc row_room
+    row_v = sys.alloc row_room
+    row_c = sys.alloc row_room
+    row_p = sys.alloc row_room
+    = 0
+]
+
+# Four weights for each 1/256 of a pixel, together 4096. Goes exactly through
+# the pixels and stays sharp between them.
+ptr blend.Px curve = null
+
+fn cubic [float x] float [
+    x = size x
+    if [x ge 2.0] [ = 0.0 ]
+    if [x lt 1.0] [ = [1.5 mul x sub 2.5] mul x mul x add 1.0 ]
+    = [[2.5 sub [0.5 mul x]] mul x sub 4.0] mul x add 2.0
+]
+
+fn curves [] int [
+    if [curve] [ = 0 ]
+    ptr blend.Px c = sys.alloc 256
+    int i = 0
+    while [i lt 256] [
+        float f = i div 256.0
+        c[i].r = [floor [cubic [1.0 add f] mul 4096.0 add 0.5]] as int
+        c[i].b = [floor [cubic [1.0 sub f] mul 4096.0 add 0.5]] as int
+        c[i].a = [floor [cubic [2.0 sub f] mul 4096.0 add 0.5]] as int
+        c[i].g = 4096 sub c[i].r sub c[i].b sub c[i].a
+        i = i add 1
+    ]
+    curve = c
+    = 0
+]
+
+# One pixel, or its nearest neighbour inside when the edges are hard.
+int tr = 0
+int tg = 0
+int tb = 0
+int ta = 0
+fn texel [ptr blend.Px s, int w, int h, int x, int y, bool hard] int [
+    if [x lt 0 or y lt 0 or x ge w or y ge h] [
+        if [not hard] [
+            tr = 0
+            tg = 0
+            tb = 0
+            ta = 0
+            = 0
+        ]
+        x = blend.most 0, [blend.least x, [w sub 1]]
+        y = blend.most 0, [blend.least y, [h sub 1]]
+    ]
+    int i = y mul w add x
+    tr = s[i].r
+    tg = s[i].g
+    tb = s[i].b
+    ta = s[i].a
+    = 0
+]
+
+# The weighted sum of 2 by 2 or 4 by 4 pixels near a border.
+fn slow_pixel [ptr blend.Px s, int w, int h, int u, int v, bool hard, bool sharp, ptr blend.Px d, int at] int [
+    int x = u shr 16
+    int y = v shr 16
+    arr int 4 wx = [0, 4096 sub [[u shr 4] band 4095], [u shr 4] band 4095, 0]
+    arr int 4 wy = [0, 4096 sub [[v shr 4] band 4095], [v shr 4] band 4095, 0]
+    if [sharp] [
+        int fx = [u shr 8] band 255
+        int fy = [v shr 8] band 255
+        wx[0] = curve[fx].r
+        wx[1] = curve[fx].g
+        wx[2] = curve[fx].b
+        wx[3] = curve[fx].a
+        wy[0] = curve[fy].r
+        wy[1] = curve[fy].g
+        wy[2] = curve[fy].b
+        wy[3] = curve[fy].a
+    ]
+    int r = 0
+    int g = 0
+    int b = 0
+    int a = 0
+    int j = 0
+    while [j lt 4] [
+        if [wy[j] ne 0] [
+            int lr = 0
+            int lg = 0
+            int lb = 0
+            int la = 0
+            int i = 0
+            while [i lt 4] [
+                if [wx[i] ne 0] [
+                    texel s, w, h, [x add i sub 1], [y add j sub 1], hard
+                    lr = lr add [tr mul wx[i]]
+                    lg = lg add [tg mul wx[i]]
+                    lb = lb add [tb mul wx[i]]
+                    la = la add [ta mul wx[i]]
+                ]
+                i = i add 1
+            ]
+            r = r add [[lr shr 12] mul wy[j]]
+            g = g add [[lg shr 12] mul wy[j]]
+            b = b add [[lb shr 12] mul wy[j]]
+            a = a add [[la shr 12] mul wy[j]]
+        ]
+        j = j add 1
+    ]
+    d[at].r = color_of [r shr 12]
+    d[at].g = color_of [g shr 12]
+    d[at].b = color_of [b shr 12]
+    d[at].a = alpha_of [a shr 12]
+    = 0
+]
+
+fn color_of [int x] int [ = blend.most 0, [blend.least x, 32767] ]
+fn alpha_of [int x] int [ = blend.most 0, [blend.least x, 8192] ]
+
+# Reads a row of places with straight lines between the pixels.
+fn read_soft [ptr blend.Px s, int w, int h, ptr int us, ptr int vs, int n, bool hard, ptr blend.Px d, int at] int [
+    int k = 0
+    while [k lt n] [
+        int u = us[k]
+        int v = vs[k]
+        int x = u shr 16
+        int y = v shr 16
+        if [x ge 0 and y ge 0 and x lt [w sub 1] and y lt [h sub 1]] [
+            int fx = [u shr 4] band 4095
+            int fy = [v shr 4] band 4095
+            int i = y mul w add x
+            int j = i add w
+            int r0 = s[i].r add [[[s[i add 1].r sub s[i].r] mul fx] shr 12]
+            int g0 = s[i].g add [[[s[i add 1].g sub s[i].g] mul fx] shr 12]
+            int b0 = s[i].b add [[[s[i add 1].b sub s[i].b] mul fx] shr 12]
+            int a0 = s[i].a add [[[s[i add 1].a sub s[i].a] mul fx] shr 12]
+            int r1 = s[j].r add [[[s[j add 1].r sub s[j].r] mul fx] shr 12]
+            int g1 = s[j].g add [[[s[j add 1].g sub s[j].g] mul fx] shr 12]
+            int b1 = s[j].b add [[[s[j add 1].b sub s[j].b] mul fx] shr 12]
+            int a1 = s[j].a add [[[s[j add 1].a sub s[j].a] mul fx] shr 12]
+            d[at add k].r = r0 add [[[r1 sub r0] mul fy] shr 12]
+            d[at add k].g = g0 add [[[g1 sub g0] mul fy] shr 12]
+            d[at add k].b = b0 add [[[b1 sub b0] mul fy] shr 12]
+            d[at add k].a = a0 add [[[a1 sub a0] mul fy] shr 12]
+        ] else [ slow_pixel s, w, h, u, v, hard, false, d, [at add k] ]
+        k = k add 1
+    ]
+    = 0
+]
+
+# The same with a smooth curve through four pixels each way.
+fn read_sharp [ptr blend.Px s, int w, int h, ptr int us, ptr int vs, int n, bool hard, ptr blend.Px d, int at] int [
+    ptr blend.Px c = curve
+    int k = 0
+    while [k lt n] [
+        int u = us[k]
+        int v = vs[k]
+        int x = u shr 16
+        int y = v shr 16
+        if [x ge 1 and y ge 1 and x lt [w sub 2] and y lt [h sub 2]] [
+            int fx = [u shr 8] band 255
+            int fy = [v shr 8] band 255
+            int w0 = c[fx].r
+            int w1 = c[fx].g
+            int w2 = c[fx].b
+            int w3 = c[fx].a
+            arr int 4 wy = [c[fy].r, c[fy].g, c[fy].b, c[fy].a]
+            int i = [y sub 1] mul w add x sub 1
+            int r = 2048
+            int g = 2048
+            int b = 2048
+            int a = 2048
+            int j = 0
+            while [j lt 4] [
+                int q = wy[j]
+                r = r add [[[s[i].r mul w0 add [s[i add 1].r mul w1] add [s[i add 2].r mul w2] add [s[i add 3].r mul w3]] shr 12] mul q]
+                g = g add [[[s[i].g mul w0 add [s[i add 1].g mul w1] add [s[i add 2].g mul w2] add [s[i add 3].g mul w3]] shr 12] mul q]
+                b = b add [[[s[i].b mul w0 add [s[i add 1].b mul w1] add [s[i add 2].b mul w2] add [s[i add 3].b mul w3]] shr 12] mul q]
+                a = a add [[[s[i].a mul w0 add [s[i add 1].a mul w1] add [s[i add 2].a mul w2] add [s[i add 3].a mul w3]] shr 12] mul q]
+                i = i add w
+                j = j add 1
+            ]
+            d[at add k].r = color_of [r shr 12]
+            d[at add k].g = color_of [g shr 12]
+            d[at add k].b = color_of [b shr 12]
+            d[at add k].a = alpha_of [a shr 12]
+        ] else [ slow_pixel s, w, h, u, v, hard, true, d, [at add k] ]
+        k = k add 1
+    ]
+    = 0
+]
+
+# Smaller versions of a picture, each half of the one before, made when they
+# are needed. Number 0 is the picture itself, which stays the caller's.
+struct Tower [
+    bool used
+    bool hard
+    arr int 12 floors
+    # Are the smaller ones on the shelf too, and under which key?
+    bool shelved
+    int layer
+    int sig0
+    int sig1
+    float scale
+    int x0
+    int y0
+    int x1
+    int y1
+]
+ptr Tower towers = null
+int tower_count = 0
+int tower_room = 0
+
+pub fn tower [int img, bool hard] int [
+    int i = 0
+    while [i lt tower_count] [
+        if [not towers[i].used] [ break ]
+        i = i add 1
+    ]
+    if [i eq tower_room] [
+        tower_room = tower_room mul 2 add 16
+        if [towers] [ towers = sys.realloc towers, tower_room ]
+        else [ towers = sys.alloc tower_room ]
+    ]
+    if [i eq tower_count] [ tower_count = i add 1 ]
+    int no = 0 sub 1
+    towers[i] = Tower [true, hard, [img, no, no, no, no, no, no, no, no, no, no, no], false, 0, 0, 0, 0.0, 0, 0, 0, 0]
+    = i
+]
+
+# The same for a picture that others draw as well, with the key that the shelf
+# has now. Its smaller versions go on the shelf.
+pub fn tower_of_all [int img, bool hard] int [
+    int i = tower img, hard
+    towers[i].shelved = true
+    towers[i].layer = shelf.k_layer
+    towers[i].sig0 = shelf.k_sig0
+    towers[i].sig1 = shelf.k_sig1
+    towers[i].scale = shelf.k_scale
+    towers[i].x0 = shelf.k_x0
+    towers[i].y0 = shelf.k_y0
+    towers[i].x1 = shelf.k_x1
+    towers[i].y1 = shelf.k_y1
+    = i
+]
+fn shelved_floor [int t, int i] int [
+    shelf.k_layer = towers[t].layer
+    shelf.k_sig0 = towers[t].sig0
+    shelf.k_sig1 = towers[t].sig1
+    shelf.k_scale = towers[t].scale
+    shelf.k_x0 = towers[t].x0
+    shelf.k_y0 = towers[t].y0
+    shelf.k_x1 = towers[t].x1
+    shelf.k_y1 = towers[t].y1
+    shelf.k_floor = i
+    int img = shelf.find []
+    if [img lt 0] [
+        img = halve towers[t].floors[i sub 1], towers[t].hard
+        if [img ge 0] [ img = shelf.keep img, towers[t].hard ]
+    ]
+    shelf.k_floor = 0
+    = img
+]
+
+pub fn drop_tower [int t] int [
+    int i = 1
+    while [i lt 12] [
+        if [towers[t].floors[i] ge 0] [ shelf.back towers[t].floors[i] ]
+        i = i add 1
+    ]
+    towers[t].used = false
+    = 0
+]
+
+pub fn floor_of [int t, int k] int [
+    int i = 1
+    while [i le k] [
+        if [towers[t].floors[i] lt 0] [
+            int made = 0
+            if [towers[t].shelved] [ made = shelved_floor t, i ]
+            else [ made = halve towers[t].floors[i sub 1], towers[t].hard ]
+            towers[t].floors[i] = made
+        ]
+        i = i add 1
+    ]
+    = towers[t].floors[k]
+]
+
+fn halve_row [ptr blend.Px s, int i, int j, ptr blend.Px d, int at, int n] int [
+    int k = 0
+    while [k lt n] [
+        int a = i add k add k
+        int b = j add k add k
+        d[at add k].r = [s[a].r add s[a add 1].r add s[b].r add s[b add 1].r add 2] shr 2
+        d[at add k].g = [s[a].g add s[a add 1].g add s[b].g add s[b add 1].g add 2] shr 2
+        d[at add k].b = [s[a].b add s[a add 1].b add s[b].b add s[b add 1].b add 2] shr 2
+        d[at add k].a = [s[a].a add s[a add 1].a add s[b].a add s[b add 1].a add 2] shr 2
+        k = k add 1
+    ]
+    = 0
+]
+
+# A new picture, half as large.
+pub fn halve [int img, bool hard] int [
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int x0 = pix.imgs[img].x shr 1
+    int y0 = pix.imgs[img].y shr 1
+    int x1 = [pix.imgs[img].x add w add 1] shr 1
+    int y1 = [pix.imgs[img].y add h add 1] shr 1
+    int to = pix.take_raw x0, y0, [x1 sub x0], [y1 sub y0]
+    if [to lt 0] [ = to ]
+    ptr blend.Px s = pix.imgs[img].d as ptr blend.Px
+    ptr blend.Px d = pix.imgs[to].d as ptr blend.Px
+    int tw = x1 sub x0
+    int left = x0 mul 2 sub pix.imgs[img].x
+    int first = 0 sub left
+    int last = tw
+    if [left add [tw mul 2] gt w] [ last = tw sub 1 ]
+    int y = 0
+    while [y lt [y1 sub y0]] [
+        int sy = [y0 add y] mul 2 sub pix.imgs[img].y
+        bool inside = sy ge 0 and [sy add 1] lt h
+        if [inside and last gt first] [
+            int i = sy mul w add left add [first mul 2]
+            halve_row s, i, [i add w], d, [y mul tw add first], [last sub first]
+        ]
+        int x = 0
+        while [x lt tw] [
+            if [inside and x ge first and x lt last] [ x = last ]
+            if [x lt tw] [
+                int r = 2
+                int g = 2
+                int b = 2
+                int a = 2
+                int k = 0
+                while [k lt 4] [
+                    texel s, w, h, [left add [x mul 2] add [k band 1]], [sy add [k shr 1]], hard
+                    r = r add tr
+                    g = g add tg
+                    b = b add tb
+                    a = a add ta
+                    k = k add 1
+                ]
+                d[y mul tw add x].r = r shr 2
+                d[y mul tw add x].g = g shr 2
+                d[y mul tw add x].b = b shr 2
+                d[y mul tw add x].a = a shr 2
+            ]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = to
+]
+
+# The borders of a rectangle on the screen: a, b, c so that a*x + b*y + c is
+# the distance to the inside in pixels. The fifth keeps what is in front of the
+# camera.
+arr float 5 la = [0.0, 0.0, 0.0, 0.0, 0.0]
+arr float 5 lb = [0.0, 0.0, 0.0, 0.0, 0.0]
+arr float 5 lc = [0.0, 0.0, 0.0, 0.0, 0.0]
+
+fn line [int i, float a, float b, float c] int [
+    float n = length a, b
+    if [n lt 0.000000000001] [
+        # Nowhere on the screen: everything is on one side.
+        la[i] = 0.0
+        lb[i] = 0.0
+        lc[i] = 1000000.0
+        if [c lt 0.0] [ lc[i] = 0.0 sub 1000000.0 ]
+        = 0
+    ]
+    la[i] = a div n
+    lb[i] = b div n
+    lc[i] = c div n
+    = 0
+]
+
+fn borders [ptr float q, float x0, float y0, float x1, float y1] int [
+    line 0, [q[0] sub [x0 mul q[6]]], [q[1] sub [x0 mul q[7]]], [q[2] sub [x0 mul q[8]]]
+    line 1, [[x1 mul q[6]] sub q[0]], [[x1 mul q[7]] sub q[1]], [[x1 mul q[8]] sub q[2]]
+    line 2, [q[3] sub [y0 mul q[6]]], [q[4] sub [y0 mul q[7]]], [q[5] sub [y0 mul q[8]]]
+    line 3, [[y1 mul q[6]] sub q[3]], [[y1 mul q[7]] sub q[4]], [[y1 mul q[8]] sub q[5]]
+    line 4, q[6], q[7], q[8]
+    = 0
+]
+
+# The pixels of a row between `from` and `to` that are at least `inside`
+# pixels away from every border.
+int span_a = 0
+int span_b = 0
+fn span [float y, int from, int to, float inside] bool [
+    float a = from add 0.5
+    float b = to sub 0.5
+    int i = 0
+    while [i lt 5] [
+        float c = [lb[i] mul y] add lc[i] sub inside
+        if [size la[i] lt 0.000000001] [ if [c lt 0.0] [ = false ] ]
+        else [
+            float x = [0.0 sub c] div la[i]
+            if [la[i] gt 0.0] [ a = high a, x ] else [ b = low b, x ]
+        ]
+        i = i add 1
+    ]
+    if [not [b ge a]] [ = false ]
+    span_a = up [a sub 0.500001]
+    span_b = [down [b sub 0.499999]] add 1
+    = span_b gt span_a
+]
+
+fn share [float d] float [ = low 1.0, [high 0.0, [d add 0.5]] ]
+
+# How much of a pixel is inside, 0 to 8192.
+fn inside_at [float x, float y] int [
+    float a = share [[la[0] mul x] add [lb[0] mul y] add lc[0]]
+    float b = share [[la[1] mul x] add [lb[1] mul y] add lc[1]]
+    float c = share [[la[2] mul x] add [lb[2] mul y] add lc[2]]
+    float d = share [[la[3] mul x] add [lb[3] mul y] add lc[3]]
+    = [[high 0.0, [a add b sub 1.0]] mul [high 0.0, [c add d sub 1.0]] mul 8192.0 add 0.5] as int
+]
+
+fn fade_pixel [ptr blend.Px d, int i, int k] int [
+    d[i].r = [d[i].r mul k add 4096] shr 13
+    d[i].g = [d[i].g mul k add 4096] shr 13
+    d[i].b = [d[i].b mul k add 4096] shr 13
+    d[i].a = [d[i].a mul k add 4096] shr 13
+    = 0
+]
+
+# Cuts the ends of a row, from x = `from` on, at the borders.
+fn cut_row [ptr blend.Px d, int at, float y, int from, int to] int [
+    int a = to
+    int b = to
+    if [span y, from, to, 0.5] [
+        a = span_a
+        b = span_b
+    ]
+    int x = from
+    while [x lt to] [
+        if [x eq a and b gt a] [ x = b ]
+        if [x lt to] [ fade_pixel d, [at add x sub from], [inside_at [x add 0.5], y] ]
+        x = x add 1
+    ]
+    = 0
+]
+
+# Places in a picture for `n` pixels from (x, y) on.
+fn places [ptr float q, float x, float y, int n, int ox, int oy, ptr int us, ptr int vs] int [
+    float u = [q[0] mul x] add [q[1] mul y] add q[2]
+    float v = [q[3] mul x] add [q[4] mul y] add q[5]
+    float w = [q[6] mul x] add [q[7] mul y] add q[8]
+    float du = q[0]
+    float dv = q[3]
+    float dw = q[6]
+    float bx = ox add 0.5
+    float by = oy add 0.5
+    int k = 0
+    if [dw eq 0.0] [
+        # Moved up by 64 pixels, because `as int` cuts towards zero. The rest
+        # keeps exact places from falling just short.
+        float z = 65536.0 div w
+        u = [u sub [bx mul w]] mul z add 4194305.5
+        v = [v sub [by mul w]] mul z add 4194305.5
+        du = du mul z
+        dv = dv mul z
+        while [k lt n] [
+            us[k] = [[u add [du mul k]] as int] sub 4194304
+            vs[k] = [[v add [dv mul k]] as int] sub 4194304
+            k = k add 1
+        ]
+        = 0
+    ]
+    while [k lt n] [
+        float z = 1.0 div [w add [dw mul k]]
+        float x1 = [u add [du mul k]] mul z sub bx
+        float y1 = [v add [dv mul k]] mul z sub by
+        x1 = low 30000.0, [high [0.0 sub 30000.0], x1]
+        y1 = low 30000.0, [high [0.0 sub 30000.0], y1]
+        us[k] = [floor [x1 mul 65536.0 add 1.5]] as int
+        vs[k] = [floor [y1 mul 65536.0 add 1.5]] as int
+        k = k add 1
+    ]
+    = 0
+]
+
+fn add_row [ptr blend.Px s, ptr blend.Px d, int at, int n] int [
+    int k = 0
+    while [k lt n] [
+        d[at add k].r = d[at add k].r add s[k].r
+        d[at add k].g = d[at add k].g add s[k].g
+        d[at add k].b = d[at add k].b add s[k].b
+        d[at add k].a = d[at add k].a add s[k].a
+        k = k add 1
+    ]
+    = 0
+]
+fn share_row [ptr blend.Px d, int at, int n, float k] int [
+    int i = 0
+    while [i lt n] [
+        d[at add i].r = [d[at add i].r mul k add 0.5] as int
+        d[at add i].g = [d[at add i].g mul k add 0.5] as int
+        d[at add i].b = [d[at add i].b mul k add 0.5] as int
+        d[at add i].a = [d[at add i].a mul k add 0.5] as int
+        i = i add 1
+    ]
+    = 0
+]
+
+fn wipe_row [ptr blend.Px d, int at, int n] int [
+    int i = 0
+    while [i lt n] [
+        d[at add i].r = 0
+        d[at add i].g = 0
+        d[at add i].b = 0
+        d[at add i].a = 0
+        i = i add 1
+    ]
+    = 0
+]
+
+# The matrix from the screen to one floor of a tower.
+ptr float back = null
+ptr float half = null
+
+# Reads `n` pixels from (x, y) on through `back`. Where the picture gets
+# smaller several places are read for every pixel, from a smaller version of it
+# when it gets much smaller.
+fn read_part [int t, int x, int y, int n, bool sharp, ptr blend.Px d, int at] int [
+    ptr float q = back
+    float mx = x add [n div 2.0]
+    float my = y add 0.5
+    float w = [q[6] mul mx] add [q[7] mul my] add q[8]
+    if [w lt 0.000001] [ w = 0.000001 ]
+    float u = [[q[0] mul mx] add [q[1] mul my] add q[2]] div w
+    float v = [[q[3] mul mx] add [q[4] mul my] add q[5]] div w
+    float across = [length [q[0] sub [u mul q[6]]], [q[3] sub [v mul q[6]]]] div w
+    float along = [length [q[1] sub [u mul q[7]]], [q[4] sub [v mul q[7]]]] div w
+    int k = 0
+    while [[[low across, along] ge 2.0 or [high across, along] gt 16.0] and k lt 11] [
+        k = k add 1
+        across = across div 2.0
+        along = along div 2.0
+    ]
+    int img = floor_of t, k
+    if [k gt 0] [
+        float part = 1.0 div [1 shl k]
+        int i = 0
+        while [i lt 9] [
+            half[i] = q[i]
+            if [i lt 6] [ half[i] = q[i] mul part ]
+            i = i add 1
+        ]
+        q = half
+    ]
+    int iw = pix.imgs[img].w
+    int ih = pix.imgs[img].h
+    int ox = pix.imgs[img].x
+    int oy = pix.imgs[img].y
+    ptr blend.Px s = pix.imgs[img].d as ptr blend.Px
+    bool hard = towers[t].hard
+    int nx = blend.least 16, [up [across sub 0.06]]
+    int ny = blend.least 16, [up [along sub 0.06]]
+    if [nx le 1 and ny le 1] [
+        places q, [x add 0.5], [y add 0.5], n, ox, oy, row_u, row_v
+        if [sharp] [ read_sharp s, iw, ih, row_u, row_v, n, hard, d, at ]
+        else [ read_soft s, iw, ih, row_u, row_v, n, hard, d, at ]
+        = 0
+    ]
+    nx = blend.most nx, 1
+    ny = blend.most ny, 1
+    wipe_row d, at, n
+    int j = 0
+    while [j lt ny] [
+        int i = 0
+        while [i lt nx] [
+            places q, [x add [[i add 0.5] div nx]], [y add [[j add 0.5] div ny]], n, ox, oy, row_u, row_v
+            read_soft s, iw, ih, row_u, row_v, n, hard, row_p, 0
+            add_row row_p, d, at, n
+            i = i add 1
+        ]
+        j = j add 1
+    ]
+    = share_row d, at, n, [1.0 div [nx mul ny]]
+]
+
+# A row in pieces, because with perspective the size changes along it.
+fn read_row [int t, int x, int y, int n, bool sharp, ptr blend.Px d, int at] int [
+    if [back[6] eq 0.0 and back[7] eq 0.0] [ = read_part t, x, y, n, sharp, d, at ]
+    while [n gt 0] [
+        int part = blend.least n, 48
+        read_part t, x, y, part, sharp, d, at
+        x = x add part
+        at = at add part
+        n = n sub part
+    ]
+    = 0
+]
+
+# What of a layer can be seen, after `around`: a rectangle of whole pixels.
+pub int seen_x0 = 0
+pub int seen_y0 = 0
+pub int seen_x1 = 0
+pub int seen_y1 = 0
+pub fn seen [ptr float a, float bx0, float by0, float bx1, float by1, int x0, int y0, int x1, int y1] bool [
+    if [not [around a, bx0, by0, bx1, by1]] [ = false ]
+    seen_x0 = blend.most x0, [down [near_x add 0.002]]
+    seen_y0 = blend.most y0, [down [near_y add 0.002]]
+    seen_x1 = blend.least x1, [up [far_x sub 0.002]]
+    seen_y1 = blend.least y1, [up [far_y sub 0.002]]
+    = seen_x1 gt seen_x0 and seen_y1 gt seen_y0
+]
+
+fn is_whole [float x] bool [
+    float d = x sub floor [x add 0.5]
+    = d lt 0.004 and d gt [0.0 sub 0.004]
+]
+
+# The rectangle that is cut out of a picture with hard edges, in its pixels.
+# Without hard edges it is the whole picture and a little around it.
+pub float cut_x0 = 0.0
+pub float cut_y0 = 0.0
+pub float cut_x1 = 0.0
+pub float cut_y1 = 0.0
+
+fn soft_cut [int img, float more] int [
+    cut_x0 = pix.imgs[img].x sub more
+    cut_y0 = pix.imgs[img].y sub more
+    cut_x1 = pix.imgs[img].x add pix.imgs[img].w add more
+    cut_y1 = pix.imgs[img].y add pix.imgs[img].h add more
+    = 0
+]
+
+# How much of the pixel from x to x + 1 lies between two borders.
+fn overlap [int x, float a, float b] float [
+    = high 0.0, [[low b, [x add 1.0]] sub [high a, [x mul 1.0]]]
+]
+
+# Cuts a picture at an upright rectangle. Does nothing when it is all inside.
+fn trim_to [int img, float x0, float y0, float x1, float y1] int [
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int ox = pix.imgs[img].x
+    int oy = pix.imgs[img].y
+    ptr blend.Px d = pix.imgs[img].d as ptr blend.Px
+    int y = 0
+    while [y lt h] [
+        float down_share = overlap [oy add y], y0, y1
+        int full = [down_share mul 8192.0 add 0.5] as int
+        if [full lt 8192] [
+            int x = 0
+            while [x lt w] [
+                fade_pixel d, [y mul w add x], full
+                x = x add 1
+            ]
+        ]
+        int a = 0
+        while [a lt w] [
+            int k = [[overlap [ox add a], x0, x1] mul 8192.0 add 0.5] as int
+            if [k ge 8192] [ break ]
+            fade_pixel d, [y mul w add a], k
+            a = a add 1
+        ]
+        int b = w sub 1
+        while [b gt a] [
+            int k = [[overlap [ox add b], x0, x1] mul 8192.0 add 0.5] as int
+            if [k ge 8192] [ break ]
+            fade_pixel d, [y mul w add b], k
+            b = b sub 1
+        ]
+        y = y add 1
+    ]
+    = 0
+]
+
+# Upright pictures are scaled in two steps, across and down. Every new pixel is
+# a weighted sum of `tap_n` old ones from `tap_first` on.
+struct Taps [
+    int n
+    int count
+    ptr int first
+    ptr int weight
+]
+
+# Weights for a pixel, a multiple of four, when it covers r old ones.
+fn reach [float r] int [ = [[up [4.0 mul r sub 0.001]] add 3] div 4 mul 4 ]
+
+# For `count` pixels from `from` on, where a pixel at x reads from k*x + c.
+fn taps_for [int from, int count, float k, float c, int start, int size_now, bool hard] Taps [
+    float r = high 1.0, [size k]
+    int n = reach r
+    ptr int firsts = sys.alloc count
+    ptr int weights = sys.alloc [count mul n]
+    Taps t = Taps [n, count, firsts, weights]
+    int i = 0
+    while [i lt count] [
+        float middle = k mul [from add i add 0.5] add c sub start sub 0.5
+        int first = up [middle sub [2.0 mul r]]
+        int put = blend.most 0, [blend.least first, [size_now sub n]]
+        t.first[i] = put
+        int at = i mul n
+        int j = 0
+        while [j lt n] [
+            t.weight[at add j] = 0
+            j = j add 1
+        ]
+        float sum = 0.0
+        j = 0
+        while [j lt n] [
+            sum = sum add cubic [[first add j sub middle] div r]
+            j = j add 1
+        ]
+        float run = 0.0
+        int given = 0
+        j = 0
+        while [j lt n] [
+            # Rounding the running sum keeps the total exact.
+            run = run add [[cubic [[first add j sub middle] div r]] div sum]
+            int upto = [floor [run mul 4096.0 add 0.5]] as int
+            int w = upto sub given
+            given = upto
+            int p = first add j
+            if [hard] [ p = blend.most 0, [blend.least p, [size_now sub 1]] ]
+            if [p ge 0 and p lt size_now] [
+                t.weight[at add p sub put] = t.weight[at add p sub put] add w
+            ]
+            j = j add 1
+        ]
+        i = i add 1
+    ]
+    = t
+]
+
+fn drop_taps [Taps t] int [
+    sys.free t.first
+    sys.free t.weight
+    = 0
+]
+
+fn across_row [ptr blend.Px s, int si, ptr blend.Px d, int di, int count, int n, ptr int first, ptr int weight] int [
+    int i = 0
+    while [i lt count] [
+        int r = 2048
+        int g = 2048
+        int b = 2048
+        int a = 2048
+        int p = si add first[i]
+        int w = i mul n
+        int end = w add n
+        while [w lt end] [
+            int w0 = weight[w]
+            int w1 = weight[w add 1]
+            int w2 = weight[w add 2]
+            int w3 = weight[w add 3]
+            r = r add [s[p].r mul w0] add [s[p add 1].r mul w1] add [s[p add 2].r mul w2] add [s[p add 3].r mul w3]
+            g = g add [s[p].g mul w0] add [s[p add 1].g mul w1] add [s[p add 2].g mul w2] add [s[p add 3].g mul w3]
+            b = b add [s[p].b mul w0] add [s[p add 1].b mul w1] add [s[p add 2].b mul w2] add [s[p add 3].b mul w3]
+            a = a add [s[p].a mul w0] add [s[p add 1].a mul w1] add [s[p add 2].a mul w2] add [s[p add 3].a mul w3]
+            p = p add 4
+            w = w add 4
+        ]
+        d[di add i].r = color_of [r shr 12]
+        d[di add i].g = color_of [g shr 12]
+        d[di add i].b = color_of [b shr 12]
+        d[di add i].a = alpha_of [a shr 12]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn four_rows [ptr int s, int i, int w, ptr int d, int n, int w0, int w1, int w2, int w3, int start] int [
+    int j = i add w
+    int k = j add w
+    int l = k add w
+    int x = 0
+    if [start gt 0] [
+        while [x lt n] [
+            d[x] = start add [s[i add x] mul w0] add [s[j add x] mul w1] add [s[k add x] mul w2] add [s[l add x] mul w3]
+            x = x add 1
+        ]
+        = 0
+    ]
+    while [x lt n] [
+        d[x] = d[x] add [s[i add x] mul w0] add [s[j add x] mul w1] add [s[k add x] mul w2] add [s[l add x] mul w3]
+        x = x add 1
+    ]
+    = 0
+]
+fn end_rows [ptr blend.Px s, ptr blend.Px d, int at, int n] int [
+    int i = 0
+    while [i lt n] [
+        d[at add i].r = color_of [s[i].r shr 12]
+        d[at add i].g = color_of [s[i].g shr 12]
+        d[at add i].b = color_of [s[i].b shr 12]
+        d[at add i].a = alpha_of [s[i].a shr 12]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Too few pixels for four at a time: room is made with empty or repeated ones.
+fn at_least [int img, int n, bool hard] int [
+    int w = blend.most n, pix.imgs[img].w
+    int h = blend.most n, pix.imgs[img].h
+    int to = pix.fit img, pix.imgs[img].x, pix.imgs[img].y, w, h
+    if [to lt 0 or not hard] [ = to ]
+    ptr blend.Px s = pix.imgs[img].d as ptr blend.Px
+    ptr blend.Px d = pix.imgs[to].d as ptr blend.Px
+    int y = 0
+    while [y lt h] [
+        int x = 0
+        while [x lt w] [
+            texel s, pix.imgs[img].w, pix.imgs[img].h, x, y, true
+            d[y mul w add x] = blend.Px [tr, tg, tb, ta]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = to
+]
+
+# Scales an upright picture into the rectangle found by `seen`.
+fn upright [int t, ptr float q] int [
+    int k = 0
+    float kx = q[0] div q[8]
+    float ky = q[4] div q[8]
+    float cx = q[2] div q[8]
+    float cy = q[5] div q[8]
+    # From half as large on the steps between floors would show, so a floor is
+    # only used when more than twice too large.
+    while [[low [size kx], [size ky]] ge 2.5 and k lt 11] [
+        k = k add 1
+        kx = kx div 2.0
+        ky = ky div 2.0
+        cx = cx div 2.0
+        cy = cy div 2.0
+    ]
+    int img = floor_of t, k
+    bool hard = towers[t].hard
+    int out_w = seen_x1 sub seen_x0
+    int out_h = seen_y1 sub seen_y0
+    int need = reach [high 1.0, [high [size kx], [size ky]]]
+    int from = img
+    if [pix.imgs[img].w lt need or pix.imgs[img].h lt need] [
+        from = at_least img, need, hard
+        if [from lt 0] [ = from ]
+    ]
+    Taps tx = taps_for seen_x0, out_w, kx, cx, pix.imgs[from].x, pix.imgs[from].w, hard
+    Taps ty = taps_for seen_y0, out_h, ky, cy, pix.imgs[from].y, pix.imgs[from].h, hard
+    int first = blend.least ty.first[0], ty.first[out_h sub 1]
+    int last = [blend.most ty.first[0], ty.first[out_h sub 1]] add ty.n
+    int part = pix.take_raw seen_x0, first, out_w, [last sub first]
+    int to = pix.take_raw seen_x0, seen_y0, out_w, out_h
+    if [part ge 0 and to ge 0] [
+        ptr blend.Px s = pix.imgs[from].d as ptr blend.Px
+        ptr blend.Px m = pix.imgs[part].d as ptr blend.Px
+        int y = first
+        while [y lt last] [
+            across_row s, [y mul pix.imgs[from].w], m, [[y sub first] mul out_w], out_w, tx.n, tx.first, tx.weight
+            y = y add 1
+        ]
+        rows out_w
+        ptr int f = pix.imgs[part].d
+        ptr int sum = row_p as ptr int
+        ptr blend.Px d = pix.imgs[to].d as ptr blend.Px
+        int line_n = out_w mul 4
+        y = 0
+        while [y lt out_h] [
+            int j = 0
+            int at = [ty.first[y] sub first] mul line_n
+            while [j lt ty.n] [
+                int w = y mul ty.n add j
+                int start = 0
+                if [j eq 0] [ start = 2048 ]
+                four_rows f, at, line_n, sum, line_n, ty.weight[w], ty.weight[w add 1], ty.weight[w add 2], ty.weight[w add 3], start
+                at = at add [line_n mul 4]
+                j = j add 4
+            ]
+            end_rows row_p, d, [y mul out_w], out_w
+            y = y add 1
+        ]
+    ]
+    pix.drop part
+    drop_taps tx
+    drop_taps ty
+    if [from ne img] [ pix.drop from ]
+    = to
+]
+
+fn ready [] int [
+    curves []
+    if [not back] [
+        back = sys.alloc 9
+        half = sys.alloc 9
+    ]
+    = 0
+]
+
+# When the result of `through` is the picture itself, it has to be moved by
+# this much.
+pub int moved_x = 0
+pub int moved_y = 0
+
+# The picture as seen through a matrix, inside the rectangle from (x0, y0) to
+# (x1, y1). With `hard` edges only what is inside cut_x0 .. cut_y1 is kept.
+# Returns the first picture of the tower when it only has to be moved, or a new
+# one, or -1 when nothing can be seen.
+pub fn through [int t, ptr float a, int x0, int y0, int x1, int y1] int [
+    int img = towers[t].floors[0]
+    bool hard = towers[t].hard
+    moved_x = 0
+    moved_y = 0
+    ready []
+    if [not [turn_back a, back]] [ = 0 sub 1 ]
+    bool upright_now = a[1] eq 0.0 and a[3] eq 0.0 and a[6] eq 0.0 and a[7] eq 0.0
+    float kx = a[0] div a[8]
+    float ky = a[4] div a[8]
+    float dx = a[2] div a[8]
+    float dy = a[5] div a[8]
+    if [upright_now] [
+        float more = 0.004
+        bool same = [size [kx sub 1.0]] mul pix.imgs[img].w lt more and [size [ky sub 1.0]] mul pix.imgs[img].h lt more
+        if [same and is_whole dx and is_whole dy] [
+            bool clean = true
+            if [hard] [
+                clean = [is_whole cut_x0 or cut_x0 lt pix.imgs[img].x] and [is_whole cut_x1 or cut_x1 gt pix.imgs[img].x add pix.imgs[img].w]
+                if [clean] [ clean = [is_whole cut_y0 or cut_y0 lt pix.imgs[img].y] and [is_whole cut_y1 or cut_y1 gt pix.imgs[img].y add pix.imgs[img].h] ]
+            ]
+            moved_x = down [dx add 0.5]
+            moved_y = down [dy add 0.5]
+            if [clean and [not hard or [cut_x0 lt pix.imgs[img].x add 0.5 and cut_y0 lt pix.imgs[img].y add 0.5 and cut_x1 gt pix.imgs[img].x add pix.imgs[img].w sub 0.5 and cut_y1 gt pix.imgs[img].y add pix.imgs[img].h sub 0.5]]] [ = img ]
+            if [not [seen a, cut_x0, cut_y0, cut_x1, cut_y1, x0, y0, x1, y1]] [ = 0 sub 1 ]
+            int part = pix.fit img, [seen_x0 sub moved_x], [seen_y0 sub moved_y], [seen_x1 sub seen_x0], [seen_y1 sub seen_y0]
+            if [part lt 0] [ = part ]
+            trim_to part, cut_x0, cut_y0, cut_x1, cut_y1
+            pix.imgs[part].x = seen_x0
+            pix.imgs[part].y = seen_y0
+            = part
+        ]
+    ]
+    if [not hard] [ soft_cut img, 1.0 ]
+    if [not [seen a, cut_x0, cut_y0, cut_x1, cut_y1, x0, y0, x1, y1]] [ = 0 sub 1 ]
+    if [upright_now] [
+        int to = upright t, back
+        if [to ge 0 and hard] [
+            float left = low [cut_x0 mul kx add dx], [cut_x1 mul kx add dx]
+            float right = high [cut_x0 mul kx add dx], [cut_x1 mul kx add dx]
+            float top = low [cut_y0 mul ky add dy], [cut_y1 mul ky add dy]
+            float bottom = high [cut_y0 mul ky add dy], [cut_y1 mul ky add dy]
+            trim_to to, left, top, right, bottom
+        ]
+        = to
+    ]
+    int w = seen_x1 sub seen_x0
+    int h = seen_y1 sub seen_y0
+    int to = pix.take_raw seen_x0, seen_y0, w, h
+    if [to lt 0] [ = to ]
+    rows w
+    borders back, cut_x0, cut_y0, cut_x1, cut_y1
+    ptr blend.Px d = pix.imgs[to].d as ptr blend.Px
+    int y = 0
+    while [y lt h] [
+        int at = y mul w
+        float my = seen_y0 add y add 0.5
+        if [span my, seen_x0, seen_x1, [0.0 sub 0.5]] [
+            int a0 = span_a sub seen_x0
+            int b0 = span_b sub seen_x0
+            wipe_row d, at, a0
+            read_row t, span_a, [seen_y0 add y], [b0 sub a0], true, d, [at add a0]
+            wipe_row d, [at add b0], [w sub b0]
+            if [hard] [ cut_row d, [at add a0], my, [seen_x0 add a0], [seen_x0 add b0] ]
+        ] else [ wipe_row d, at, w ]
+        y = y add 1
+    ]
+    = to
+]
+
+# Which of `n` matrices, nine numbers each, is worked on.
+ptr float one_m = null
+fn pick [ptr float ms, int i] ptr float [
+    if [not one_m] [ one_m = sys.alloc 9 ]
+    int k = 0
+    while [k lt 9] [
+        one_m[k] = ms[i mul 9 add k]
+        k = k add 1
+    ]
+    = one_m
+]
+
+# What can be seen through any of them.
+fn seen_all [ptr float ms, int n, float bx0, float by0, float bx1, float by1, int x0, int y0, int x1, int y1] bool [
+    int left = x1
+    int top = y1
+    int right = x0
+    int bottom = y0
+    int i = 0
+    while [i lt n] [
+        if [seen [pick ms, i], bx0, by0, bx1, by1, x0, y0, x1, y1] [
+            left = blend.least left, seen_x0
+            top = blend.least top, seen_y0
+            right = blend.most right, seen_x1
+            bottom = blend.most bottom, seen_y1
+        ]
+        i = i add 1
+    ]
+    seen_x0 = left
+    seen_y0 = top
+    seen_x1 = right
+    seen_y1 = bottom
+    = right gt left and bottom gt top
+]
+
+fn fill_row [ptr blend.Px d, int at, int n, int r, int g, int b, int a] int [
+    int i = 0
+    while [i lt n] [
+        d[at add i].r = r
+        d[at add i].g = g
+        d[at add i].b = b
+        d[at add i].a = a
+        i = i add 1
+    ]
+    = 0
+]
+fn more_row [ptr blend.Px d, int at, int n] int [
+    int i = 0
+    while [i lt n] [
+        d[at add i].a = d[at add i].a add 8192
+        i = i add 1
+    ]
+    = 0
+]
+fn tint_row [ptr blend.Px d, int at, int n, float k, int r, int g, int b, int a] int [
+    int i = 0
+    while [i lt n] [
+        int c = [d[at add i].a mul k add 0.5] as int
+        d[at add i].r = [r mul c add 4096] shr 13
+        d[at add i].g = [g mul c add 4096] shr 13
+        d[at add i].b = [b mul c add 4096] shr 13
+        d[at add i].a = [a mul c add 4096] shr 13
+        i = i add 1
+    ]
+    = 0
+]
+
+# A rectangle of one premultiplied colour, seen through `n` matrices at once.
+# More than one is a movement: each counts for its share. -1 when invisible.
+pub fn slab [ptr float ms, int n, float bx0, float by0, float bx1, float by1, int r, int g, int b, int a, int x0, int y0, int x1, int y1] int [
+    ready []
+    if [not [seen_all ms, n, bx0, by0, bx1, by1, x0, y0, x1, y1]] [ = 0 sub 1 ]
+    int w = seen_x1 sub seen_x0
+    int h = seen_y1 sub seen_y0
+    int to = pix.take_raw seen_x0, seen_y0, w, h
+    if [to lt 0] [ = to ]
+    ptr blend.Px d = pix.imgs[to].d as ptr blend.Px
+    if [n gt 1] [ pix.wipe to ]
+    int m = 0
+    while [m lt n] [
+        bool good = turn_back [pick ms, m], back
+        if [good] [ borders back, bx0, by0, bx1, by1 ]
+        int y = 0
+        while [y lt h] [
+            float my = seen_y0 add y add 0.5
+            int at = y mul w sub seen_x0
+            bool some = good
+            if [some] [ some = span my, seen_x0, seen_x1, [0.0 sub 0.5] ]
+            int a0 = seen_x1
+            int b0 = seen_x1
+            if [some] [
+                a0 = span_a
+                b0 = span_b
+            ]
+            int a1 = b0
+            int b1 = b0
+            if [some] [ if [span my, a0, b0, 0.5] [
+                a1 = span_a
+                b1 = span_b
+            ] ]
+            if [n eq 1] [
+                wipe_row d, [at add seen_x0], [a0 sub seen_x0]
+                wipe_row d, [at add b0], [seen_x1 sub b0]
+                fill_row d, [at add a0], [b0 sub a0], r, g, b, a
+            ] else [ more_row d, [at add a1], [b1 sub a1] ]
+            int x = a0
+            while [x lt b0] [
+                if [x eq a1 and b1 gt a1] [ x = b1 ]
+                if [x lt b0] [
+                    int k = inside_at [x add 0.5], my
+                    if [n eq 1] [ fade_pixel d, [at add x], k ]
+                    else [ d[at add x].a = d[at add x].a add k ]
+                ]
+                x = x add 1
+            ]
+            y = y add 1
+        ]
+        m = m add 1
+    ]
+    if [n gt 1] [ tint_row d, 0, [w mul h], [1.0 div n], r, g, b, a ]
+    = to
+]
+
+# Adds a picture, moved by a part of a pixel, to a sum. Weights are 4096ths.
+fn sum_row [ptr blend.Px s, int i, int w, ptr blend.Px d, int at, int n, int fx, int fy] int [
+    int w3 = [fx mul fy] shr 12
+    int w2 = fy sub w3
+    int w1 = fx sub w3
+    int w0 = 4096 sub w1 sub w2 sub w3
+    int j = i sub w
+    int k = 0
+    while [k lt n] [
+        d[at add k].r = d[at add k].r add [[s[i add k].r mul w0 add [s[i add k sub 1].r mul w1] add [s[j add k].r mul w2] add [s[j add k sub 1].r mul w3] add 2048] shr 12]
+        d[at add k].g = d[at add k].g add [[s[i add k].g mul w0 add [s[i add k sub 1].g mul w1] add [s[j add k].g mul w2] add [s[j add k sub 1].g mul w3] add 2048] shr 12]
+        d[at add k].b = d[at add k].b add [[s[i add k].b mul w0 add [s[i add k sub 1].b mul w1] add [s[j add k].b mul w2] add [s[j add k sub 1].b mul w3] add 2048] shr 12]
+        d[at add k].a = d[at add k].a add [[s[i add k].a mul w0 add [s[i add k sub 1].a mul w1] add [s[j add k].a mul w2] add [s[j add k sub 1].a mul w3] add 2048] shr 12]
+        k = k add 1
+    ]
+    = 0
+]
+
+# Adds `img` moved by (dx, dy) to the sum. The outermost pixels of `img` have
+# to be empty.
+fn add_moved [int img, int to, float dx, float dy] int [
+    int ix = down dx
+    int iy = down dy
+    int fx = [[dx sub ix] mul 4096.0] as int
+    int fy = [[dy sub iy] mul 4096.0] as int
+    int left = pix.imgs[img].x add ix add 1
+    int top = pix.imgs[img].y add iy add 1
+    int x0 = blend.most left, pix.imgs[to].x
+    int y0 = blend.most top, pix.imgs[to].y
+    int x1 = blend.least [left add pix.imgs[img].w sub 1], [pix.imgs[to].x add pix.imgs[to].w]
+    int y1 = blend.least [top add pix.imgs[img].h sub 1], [pix.imgs[to].y add pix.imgs[to].h]
+    if [x1 le x0] [ = 0 ]
+    ptr blend.Px s = pix.imgs[img].d as ptr blend.Px
+    ptr blend.Px d = pix.imgs[to].d as ptr blend.Px
+    int y = y0
+    while [y lt y1] [
+        int i = [y sub top add 1] mul pix.imgs[img].w add x0 sub left add 1
+        int at = [y sub pix.imgs[to].y] mul pix.imgs[to].w add x0 sub pix.imgs[to].x
+        sum_row s, i, pix.imgs[img].w, d, at, [x1 sub x0], fx, fy
+        y = y add 1
+    ]
+    = 0
+]
+
+# Multiplies a picture, also a sum far above white.
+pub fn share_all [int img, float k] int [
+    = share_row [pix.imgs[img].d as ptr blend.Px], 0, [pix.imgs[img].w mul pix.imgs[img].h], k
+]
+
+# Can these be told apart by where they put the picture alone?
+fn only_moves [ptr float ms, int n, float wide, float tall] bool [
+    if [ms[6] ne 0.0 or ms[7] ne 0.0 or ms[8] ne 1.0] [ = false ]
+    int i = 1
+    while [i lt n] [
+        int at = i mul 9
+        if [ms[at add 6] ne 0.0 or ms[at add 7] ne 0.0 or ms[at add 8] ne 1.0] [ = false ]
+        float a = [size [ms[at] sub ms[0]]] mul wide add [[size [ms[at add 1] sub ms[1]]] mul tall]
+        float b = [size [ms[at add 3] sub ms[3]]] mul wide add [[size [ms[at add 4] sub ms[4]]] mul tall]
+        if [a gt 0.1 or b gt 0.1] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# Is it a straight line at an even speed?
+fn even_line [ptr float ms, int n] bool [
+    float x = ms[2]
+    float y = ms[5]
+    float dx = [ms[n mul 9 sub 7] sub x] div [n sub 1]
+    float dy = [ms[n mul 9 sub 4] sub y] div [n sub 1]
+    int i = 1
+    while [i lt n] [
+        if [[size [ms[i mul 9 add 2] sub x sub [dx mul i]]] gt 0.25] [ = false ]
+        if [[size [ms[i mul 9 add 5] sub y sub [dy mul i]]] gt 0.25] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# A picture that moves while the shutter is open: the mean of what is seen
+# through each of `n` matrices. The rest is as in `through`, but the result is
+# always a new picture.
+pub fn smear [int t, ptr float ms, int n, int x0, int y0, int x1, int y1] int [
+    ready []
+    int img = towers[t].floors[0]
+    bool hard = towers[t].hard
+    if [not hard] [ soft_cut img, 1.0 ]
+    if [not [seen_all ms, n, cut_x0, cut_y0, cut_x1, cut_y1, x0, y0, x1, y1]] [ = 0 sub 1 ]
+    int left = seen_x0
+    int top = seen_y0
+    int right = seen_x1
+    int bottom = seen_y1
+    if [only_moves ms, n, [cut_x1 sub cut_x0], [cut_y1 sub cut_y0]] [
+        = slide t, ms, n, left, top, right, bottom
+    ]
+    int w = right sub left
+    int to = pix.take left, top, w, [bottom sub top]
+    if [to lt 0] [ = to ]
+    ptr blend.Px d = pix.imgs[to].d as ptr blend.Px
+    int line = pix.take_raw 0, 0, w, 1
+    ptr blend.Px one = pix.imgs[line].d as ptr blend.Px
+    rows w
+    int m = 0
+    while [m lt n] [
+        bool good = seen [pick ms, m], cut_x0, cut_y0, cut_x1, cut_y1, left, top, right, bottom
+        if [good] [ good = turn_back one_m, back ]
+        if [good] [
+            borders back, cut_x0, cut_y0, cut_x1, cut_y1
+            int y = seen_y0
+            while [y lt seen_y1] [
+                float my = y add 0.5
+                if [span my, left, right, [0.0 sub 0.5]] [
+                    int a = span_a
+                    int b = span_b
+                    read_row t, a, y, [b sub a], false, one, 0
+                    if [hard] [ cut_row one, 0, my, a, b ]
+                    add_row one, d, [[y sub top] mul w add a sub left], [b sub a]
+                ]
+                y = y add 1
+            ]
+        ]
+        m = m add 1
+    ]
+    pix.drop line
+    share_all to, [1.0 div n]
+    = to
+]
+
+# The same when the picture only moves. It is drawn once, well, and the
+# movement is a sum of copies.
+fn slide [int t, ptr float ms, int n, int x0, int y0, int x1, int y1] int [
+    int last = n mul 9 sub 9
+    float dx = ms[last add 2] sub ms[2]
+    float dy = ms[last add 5] sub ms[5]
+    int ox = [up [size dx]] add 2
+    int oy = [up [size dy]] add 2
+    # A curved path can leave the box between its ends.
+    int i = 0
+    while [i lt n] [
+        ox = blend.most ox, [[up [size [ms[i mul 9 add 2] sub ms[2]]]] add 2]
+        oy = blend.most oy, [[up [size [ms[i mul 9 add 5] sub ms[5]]]] add 2]
+        i = i add 1
+    ]
+    int img = through t, [pick ms, 0], [x0 sub ox], [y0 sub oy], [x1 add ox], [y1 add oy]
+    if [img lt 0] [ = img ]
+    int from = img
+    if [img eq towers[t].floors[0]] [
+        from = pix.fit img, [pix.imgs[img].x sub 1], [pix.imgs[img].y sub 1], [pix.imgs[img].w add 2], [pix.imgs[img].h add 2]
+        if [from lt 0] [ = from ]
+        pix.imgs[from].x = pix.imgs[from].x add moved_x
+        pix.imgs[from].y = pix.imgs[from].y add moved_y
+    ] else [ from = pix.grow img, 1, 1, 1, 1 ]
+    if [from lt 0] [ = from ]
+    if [n gt 8 and [even_line ms, n]] [
+        # Every step doubles the number of copies: 2, 4, 8 and so on.
+        float far = length dx, dy
+        int steps = 1
+        while [[1 shl steps] lt [far mul 1.5] and steps lt 10] [ steps = steps add 1 ]
+        float whole = n div [n sub 1.0]
+        dx = dx mul whole div [1 shl steps]
+        dy = dy mul whole div [1 shl steps]
+        i = 0
+        while [i lt steps] [
+            int ax = blend.least 0, [down dx]
+            int ay = blend.least 0, [down dy]
+            int bx = blend.most 0, [up dx]
+            int by = blend.most 0, [up dy]
+            int more = pix.take [pix.imgs[from].x add ax sub 1], [pix.imgs[from].y add ay sub 1], [pix.imgs[from].w add bx sub ax add 2], [pix.imgs[from].h add by sub ay add 2]
+            if [more lt 0] [ = from ]
+            add_moved from, more, 0.0, 0.0
+            add_moved from, more, dx, dy
+            share_all more, 0.5
+            pix.drop from
+            from = more
+            dx = dx mul 2.0
+            dy = dy mul 2.0
+            i = i add 1
+        ]
+        = from
+    ]
+    int to = pix.take x0, y0, [x1 sub x0], [y1 sub y0]
+    if [to ge 0] [
+        i = 0
+        while [i lt n] [
+            add_moved from, to, [ms[i mul 9 add 2] sub ms[2]], [ms[i mul 9 add 5] sub ms[5]]
+            i = i add 1
+        ]
+        share_all to, [1.0 div n]
+    ]
+    pix.drop from
+    = to
+]
+
+# Blurs a picture as a lens does that is out of focus: a disc of this radius
+# in pixels, done as three boxes. Gives the picture back.
+pub fn soften [int img, float radius] int [
+    if [not [radius gt 0.2]] [ = img ]
+    radius = low radius, 500.0
+    float r = [[sqrt [radius mul radius add 1.0]] sub 1.0] div 2.0
+    int more = [up r] mul 3 add 1
+    img = pix.grow img, more, more, more, more
+    if [img lt 0] [ = img ]
+    int other = pix.take_raw 0, 0, pix.imgs[img].w, pix.imgs[img].h
+    if [other lt 0] [ = img ]
+    int i = 0
+    while [i lt 3] [
+        box_across [pix.imgs[img].d as ptr blend.Px], [pix.imgs[other].d as ptr blend.Px], pix.imgs[img].w, pix.imgs[img].h, r
+        box_down [pix.imgs[other].d as ptr blend.Px], [pix.imgs[img].d as ptr blend.Px], pix.imgs[img].w, pix.imgs[img].h, r
+        i = i add 1
+    ]
+    pix.drop other
+    = img
+]
+
+fn box_across [ptr blend.Px s, ptr blend.Px d, int w, int h, float r] int [
+    int n = down r
+    float part = r sub n
+    float k = 1.0 div [2.0 mul r add 1.0]
+    int y = 0
+    while [y lt h] [
+        int at = y mul w
+        int sr = 0
+        int sg = 0
+        int sb = 0
+        int sa = 0
+        int x = 0 sub n sub 1
+        while [x lt w] [
+            # The window reaches from x - n to x + n, and a part of one more.
+            int in = x add n
+            int out = x sub n sub 1
+            blend.Px a = blend.Px [0, 0, 0, 0]
+            blend.Px b = blend.Px [0, 0, 0, 0]
+            blend.Px c = blend.Px [0, 0, 0, 0]
+            if [in ge 0 and in lt w] [ a = s[at add in] ]
+            if [out ge 0] [ b = s[at add out] ]
+            if [in add 1 ge 0 and in add 1 lt w] [ c = s[at add in add 1] ]
+            sr = sr add a.r sub b.r
+            sg = sg add a.g sub b.g
+            sb = sb add a.b sub b.b
+            sa = sa add a.a sub b.a
+            if [x ge 0] [
+                d[at add x].r = [[sr add [[b.r add c.r] mul part]] mul k add 0.5] as int
+                d[at add x].g = [[sg add [[b.g add c.g] mul part]] mul k add 0.5] as int
+                d[at add x].b = [[sb add [[b.b add c.b] mul part]] mul k add 0.5] as int
+                d[at add x].a = [[sa add [[b.a add c.a] mul part]] mul k add 0.5] as int
+            ]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = 0
+]
+
+fn change_row [ptr int sum, ptr int s, int at, int n, int sign] int [
+    int i = 0
+    while [i lt n] [
+        sum[i] = sum[i] add [s[at add i] mul sign]
+        i = i add 1
+    ]
+    = 0
+]
+fn mean_row [ptr int sum, ptr int s, int a, float ka, int b, float kb, ptr int d, int at, int n, float k] int [
+    int i = 0
+    while [i lt n] [
+        d[at add i] = [[sum[i] add [s[a add i] mul ka] add [s[b add i] mul kb]] mul k add 0.5] as int
+        i = i add 1
+    ]
+    = 0
+]
+
+fn box_down [ptr blend.Px s, ptr blend.Px d, int w, int h, float r] int [
+    int n = down r
+    float part = r sub n
+    float k = 1.0 div [2.0 mul r add 1.0]
+    rows w
+    ptr int sum = row_p as ptr int
+    ptr int from = s as ptr int
+    ptr int to = d as ptr int
+    int m = w mul 4
+    wipe_row row_p, 0, w
+    int y = 0 sub n sub 1
+    while [y lt h] [
+        int in = y add n
+        int out = y sub n sub 1
+        if [in ge 0 and in lt h] [ change_row sum, from, [in mul m], m, 1 ]
+        if [out ge 0] [ change_row sum, from, [out mul m], m, [0 sub 1] ]
+        if [y ge 0] [
+            float ka = 0.0
+            float kb = 0.0
+            int a = 0
+            int b = 0
+            if [out ge 0] [
+                a = out mul m
+                ka = part
+            ]
+            if [in add 1 lt h] [
+                b = [in add 1] mul m
+                kb = part
+            ]
+            mean_row sum, from, a, ka, b, kb, to, [y mul m], m, k
+        ]
+        y = y add 1
+    ]
+    = 0
+]
+
+fn sum_plain [ptr blend.Px s, int i, ptr blend.Px d, int at, int n] int [
+    int k = 0
+    while [k lt n] [
+        d[at add k].r = d[at add k].r add s[i add k].r
+        d[at add k].g = d[at add k].g add s[i add k].g
+        d[at add k].b = d[at add k].b add s[i add k].b
+        d[at add k].a = d[at add k].a add s[i add k].a
+        k = k add 1
+    ]
+    = 0
+]
+
+# Adds a picture, moved by whole pixels, to a sum.
+pub fn add_to [int to, int img, int dx, int dy] int [
+    int ox = pix.imgs[img].x add dx
+    int oy = pix.imgs[img].y add dy
+    int x0 = blend.most ox, pix.imgs[to].x
+    int y0 = blend.most oy, pix.imgs[to].y
+    int x1 = blend.least [ox add pix.imgs[img].w], [pix.imgs[to].x add pix.imgs[to].w]
+    int y1 = blend.least [oy add pix.imgs[img].h], [pix.imgs[to].y add pix.imgs[to].h]
+    if [x1 le x0] [ = to ]
+    int y = y0
+    while [y lt y1] [
+        sum_plain [pix.imgs[img].d as ptr blend.Px], [[y sub oy] mul pix.imgs[img].w add x0 sub ox], [pix.imgs[to].d as ptr blend.Px], [[y sub pix.imgs[to].y] mul pix.imgs[to].w add x0 sub pix.imgs[to].x], [x1 sub x0]
+        y = y add 1
+    ]
+    = to
+]

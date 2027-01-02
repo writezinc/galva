@@ -1,0 +1,1931 @@
+# What another program can do in Galva, by name: the tools of `galva mcp`.
+#
+# `call` carries out one of them. The answer is in `said` as JSON, or, when
+# something is wrong, as a sentence that says what to do instead. Pictures come
+# back in `picture`. Some tools need time: then `call` says so, and `ready` is
+# asked until they are done. Everything one call changes is one step to undo.
+use './json.zn' as json
+use './catalog.zn' as cat
+use './model.zn' as m
+use './value.zn' as value
+use './space.zn' as space
+use './session.zn' as s
+use './arrange.zn' as arrange
+use './type.zn' as type
+use './presets.zn' as presets
+use './export.zn' as export
+use './track.zn' as track
+use './calm.zn' as calm
+use './hunt.zn' as hunt
+use './latch.zn' as latch
+use './glance.zn' as glance
+
+pub str said = ''
+pub bool failed = false
+# A PNG picture, when there is one. Free it with bytes.free.
+pub bytes picture = null
+pub int picture_len = 0
+# There is a window that somebody else may be working in.
+pub bool window = false
+# Where a new project without a window is going to be saved.
+pub str meant = ''
+
+int none = 0
+bool plain = false
+
+# What is still going on.
+int w_nothing = 0
+int w_picture = 1
+int w_export = 2
+int w_track = 3
+int w_calm = 4
+int waiting = 0
+
+fn tell [str text] int [
+    if [[str.len said] gt 0] [ sys.free said ]
+    said = m.own text
+    = 0
+]
+fn join [str a, str b] str [ = str.concat a, b ]
+# Ends a tool with a sentence about what is wrong.
+fn no [str why] bool [
+    tell why
+    failed = true
+    = false
+]
+fn no_about [str before, str what, str after] bool [
+    str a = join before, what
+    str b = join a, after
+    no b
+    sys.free a
+    sys.free b
+    = false
+]
+fn small [int c] int [
+    if [c ge 65 and c le 90] [ = c add 32 ]
+    = c
+]
+fn same [str a, str b] bool [
+    int n = str.len a
+    if [n ne str.len b] [ = false ]
+    int i = 0
+    while [i lt n] [
+        if [[small [str.at a, i]] ne [small [str.at b, i]]] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+fn ends [str text, str end] bool [
+    int n = str.len text
+    int k = str.len end
+    if [k gt n] [ = false ]
+    int i = 0
+    while [i lt k] [
+        if [[small [str.at text, [n sub k add i]]] ne [str.at end, i]] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+fn has [str text, str part] bool [
+    int n = str.len text
+    int k = str.len part
+    int i = 0
+    while [i add k le n] [
+        int j = 0
+        while [j lt k] [
+            if [[small [str.at text, [i add j]]] ne [small [str.at part, j]]] [ break ]
+            j = j add 1
+        ]
+        if [j eq k] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+fn given [int args, str name] bool [
+    int k = json.kind [json.get args, name]
+    = k ne json.k_none and k ne json.k_null
+]
+fn round [float x] int [
+    if [x lt 0.0] [ = 0 sub [[0.5 sub x] as int] ]
+    = [x add 0.5] as int
+]
+fn whole_of [int args, str name, int other] int [
+    int node = json.get args, name
+    if [json.kind node ne json.k_number] [ = other ]
+    = round [json.number node]
+]
+fn number_of [int args, str name, float other] float [
+    int node = json.get args, name
+    if [json.kind node ne json.k_number] [ = other ]
+    = json.number node
+]
+fn flag_of [int args, str name, bool other] bool [
+    int node = json.get args, name
+    if [json.kind node ne json.k_flag] [ = other ]
+    = json.number node gt 0.5
+]
+fn words_of [int args, str name] str [ = json.words [json.get args, name] ]
+
+# --- Finding things
+
+str kinds = 'solid,shape,text,image,video,audio,null,adjustment,camera,composition,light'
+fn kind_name [int kind] str [ = cat.item kinds, [kind sub 1] ]
+
+# A composition by its number or name; the open one when none is named.
+fn find_comp [int args, str name] int [
+    int node = json.get args, name
+    if [not given args, name] [
+        if [s.has_comp []] [ = s.comp ]
+        no 'There is no composition yet. Make one with new_composition.'
+        = none
+    ]
+    if [json.kind node eq json.k_number] [
+        int c = round [json.number node]
+        if [c ge 0 and c lt m.comp_count] [ if [m.comps[c].used] [ = c ] ]
+    ]
+    int i = 0
+    while [i lt m.comp_count] [
+        if [m.comps[i].used] [ if [same m.comps[i].name, [json.words node]] [ = i ] ]
+        i = i add 1
+    ]
+    no 'There is no such composition. get_project lists them.'
+    = none
+]
+fn layer_from [int node] int [
+    if [json.kind node eq json.k_number] [
+        int l = round [json.number node]
+        if [l ge 0 and l lt m.layer_count] [ if [m.layers[l].used] [ = l ] ]
+        no 'There is no layer with this id. get_composition lists the layers.'
+        = none
+    ]
+    # In the open composition first.
+    int found = none
+    int i = 0
+    while [i lt m.layer_count] [
+        if [m.layers[i].used] [
+            if [same m.layers[i].name, [json.words node]] [
+                if [m.layers[i].comp eq s.comp] [ = i ]
+                if [found lt 0] [ found = i ]
+            ]
+        ]
+        i = i add 1
+    ]
+    if [found lt 0] [ no_about 'There is no layer named "', [json.words node], '". get_composition lists the layers.' ]
+    = found
+]
+fn find_layer [int args] int [
+    if [not given args, 'layer'] [
+        no 'Say which layer: its id or its name.'
+        = none
+    ]
+    = layer_from [json.get args, 'layer']
+]
+# A part of a layer by its id, key or name; -1 is the layer itself, -2 wrong.
+fn find_part [int args, int l] int [
+    if [not given args, 'part'] [ = none ]
+    int node = json.get args, 'part'
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        i = i add 1
+        if [json.kind node eq json.k_number] [
+            if [round [json.number node] eq part] [ = part ]
+            continue
+        ]
+        if [same [m.part_key part], [json.words node] or same m.parts[part].name, [json.words node]] [ = part ]
+    ]
+    no 'This layer has no such part. get_layer lists its effects, shapes, masks, animators and styles with their ids.'
+    = 0 sub 2
+]
+
+fn list_keys [int l, int part] int [
+    json.start []
+    int i = 0
+    int n = m.layers[l].count
+    if [part ge 0] [ n = m.parts[part].count ]
+    while [i lt n] [
+        int p = 0
+        if [part ge 0] [ p = m.parts[part].props[i] ]
+        else [ p = m.layers[l].props[i] ]
+        if [i gt 0] [ json.raw ', ' ]
+        json.raw [m.key_name p]
+        i = i add 1
+    ]
+    str list = json.finish []
+    no_about 'There is no property with this key. There are: ', list, '. Parts have their own; name the part.'
+    sys.free list
+    = none
+]
+# A property by its key. Without a part, the parts are looked at as well.
+fn find_prop [int l, int part, str key] int [
+    int p = m.prop l, part, key
+    if [p ge 0 or part ge 0] [
+        if [p lt 0] [ = list_keys l, part ]
+        if [part lt 0 and m.layers[l].separate and str.eq key, 'position'] [
+            no 'The position of this layer is separated: set position_x, position_y and position_z.'
+            = none
+        ]
+        if [part lt 0 and not m.layers[l].separate and str.starts key, 'position_'] [
+            no 'Set position as [x, y], or switch separate_position on with set_layer first.'
+            = none
+        ]
+        = p
+    ]
+    int i = 0
+    int found = none
+    while [i lt m.layers[l].parts] [
+        int q = m.prop l, m.layers[l].part[i], key
+        i = i add 1
+        if [q lt 0] [ continue ]
+        if [found ge 0] [
+            no 'Several parts of this layer have a property with this key. Name the part; get_layer lists them.'
+            = none
+        ]
+        found = q
+    ]
+    if [found lt 0] [ = list_keys l, none ]
+    = found
+]
+
+# --- Values
+
+fn hex_digit [int c] int [
+    c = small c
+    if [c ge 48 and c le 57] [ = c sub 48 ]
+    if [c ge 97 and c le 102] [ = c sub 87 ]
+    = none
+]
+arr float 4 got = [0.0, 0.0, 0.0, 0.0]
+fn read_color [int node] bool [
+    got[3] = 1.0
+    if [json.kind node eq json.k_list and json.count node ge 3] [
+        int i = 0
+        while [i lt 4 and i lt json.count node] [
+            got[i] = json.number [json.item node, i]
+            i = i add 1
+        ]
+        = true
+    ]
+    str text = json.words node
+    int n = str.len text
+    if [n ne 7 and n ne 9] [ = no 'Write a color as "#rrggbb".' ]
+    int i = 0
+    while [i lt [n sub 1] div 2] [
+        int a = hex_digit [str.at text, [i mul 2 add 1]]
+        int b = hex_digit [str.at text, [i mul 2 add 2]]
+        if [a lt 0 or b lt 0 or [str.at text, 0] ne 35] [ = no 'Write a color as "#rrggbb".' ]
+        got[i] = [a mul 16 add b] div 255.0
+        i = i add 1
+    ]
+    = true
+]
+fn hex_pair [float x] int [
+    int n = round [x mul 255.0]
+    n = m.high 0, [m.low 255, n]
+    int i = 0
+    while [i lt 2] [
+        int d = n div 16
+        if [i eq 1] [ d = n mod 16 ]
+        if [d lt 10] [ json.put [48 add d] ]
+        else [ json.put [87 add d] ]
+        i = i add 1
+    ]
+    = 0
+]
+fn write_color [str name, float r, float g, float b, float a] int [
+    json.lead name
+    json.put 34
+    json.put 35
+    hex_pair r
+    hex_pair g
+    hex_pair b
+    if [a lt 0.998] [ hex_pair a ]
+    = json.put 34
+]
+fn write_path [str name, int slot] int [
+    json.object name
+    json.flag 'closed', m.paths[slot].closed
+    json.list 'points'
+    int i = 0
+    while [i lt m.paths[slot].n] [
+        json.list ''
+        int k = 0
+        int n = 6
+        if [m.paths[slot].d[i mul 6 add 2] eq 0.0 and m.paths[slot].d[i mul 6 add 3] eq 0.0 and m.paths[slot].d[i mul 6 add 4] eq 0.0 and m.paths[slot].d[i mul 6 add 5] eq 0.0] [ n = 2 ]
+        while [k lt n] [
+            json.real '', m.paths[slot].d[i mul 6 add k]
+            k = k add 1
+        ]
+        json.end []
+        i = i add 1
+    ]
+    json.end []
+    = json.end []
+]
+
+# The numbers `v0`..`v3`, words or path of a property, the way they are given.
+fn write_value [str name, int p, float v0, float v1, float v2, float v3, str words, int path] int [
+    int kind = m.kind_of p
+    int param = m.props[p].param
+    if [kind eq cat.t_color] [ = write_color name, v0, v1, v2, v3 ]
+    if [kind eq cat.t_toggle] [ = json.flag name, [v0 gt 0.5] ]
+    if [kind eq cat.t_choice] [ = json.text name, [cat.choice_name param, [round v0]] ]
+    if [kind eq cat.t_text or kind eq cat.t_font] [ = json.text name, words ]
+    if [kind eq cat.t_path] [ = write_path name, path ]
+    if [kind eq cat.t_layer] [
+        if [v0 lt 0.0] [ = json.nothing name ]
+        = json.whole name, [round v0]
+    ]
+    int dims = m.dims_of p
+    if [dims eq 1] [ = json.real name, v0 ]
+    json.list name
+    json.real '', v0
+    json.real '', v1
+    if [dims gt 2] [
+        # Depth says nothing on a flat layer.
+        if [m.layers[m.props[p].layer].three or [kind eq cat.t_point and v2 ne 0.0]] [ json.real '', v2 ]
+    ]
+    = json.end []
+]
+
+# Sets a property at a time of its layer. An animated one gets a keyframe.
+fn put_value [int p, float own, int node] bool [
+    int kind = m.kind_of p
+    int given_kind = json.kind node
+    if [kind eq cat.t_text or kind eq cat.t_font] [
+        if [given_kind ne json.k_words] [ = no_about 'Give "', [m.key_name p], '" as text.' ]
+        if [str.eq [m.key_name p], 'source'] [
+            value.at p, own
+            if [value.words] [ arrange.move_styles m.props[p].layer, value.words, [json.words node] ]
+        ]
+        m.set_words p, own, [json.words node]
+        = true
+    ]
+    if [kind eq cat.t_path] [
+        int points = json.get node, 'points'
+        if [json.kind points ne json.k_list] [ = no 'Give a path as {"closed": true, "points": [[x, y], ...]}; a point may have four more numbers, the handles in and out relative to it.' ]
+        int slot = m.edit_path p, own
+        m.size_path slot, [json.count points]
+        m.paths[slot].closed = flag_of node, 'closed', true
+        int i = 0
+        int one = json.first points
+        while [one ge 0] [
+            m.set_point slot, i, [json.number [json.item one, 0]], [json.number [json.item one, 1]], [json.number [json.item one, 2]], [json.number [json.item one, 3]], [json.number [json.item one, 4]], [json.number [json.item one, 5]]
+            i = i add 1
+            one = json.next one
+        ]
+        = true
+    ]
+    int i = 0
+    m.sample p, own
+    got[0] = m.r0
+    got[1] = m.r1
+    got[2] = m.r2
+    got[3] = m.r3
+    if [kind eq cat.t_color] [
+        if [not [read_color node]] [ = false ]
+        m.set p, own, got[0], got[1], got[2], got[3]
+        = true
+    ]
+    if [kind eq cat.t_choice and given_kind eq json.k_words] [
+        int n = cat.choice_count m.props[p].param
+        while [i lt n] [
+            if [same [cat.choice_name m.props[p].param, i], [json.words node]] [
+                m.set p, own, i, 0.0, 0.0, 0.0
+                = true
+            ]
+            i = i add 1
+        ]
+        = no_about 'That is not one of the choices: ', cat.params[m.props[p].param].list, '.'
+    ]
+    if [kind eq cat.t_layer] [
+        float to = 0.0 sub 1.0
+        if [given_kind ne json.k_null] [
+            int l = layer_from node
+            if [l lt 0] [ = false ]
+            to = l
+        ]
+        m.set p, own, to, 0.0, 0.0, 0.0
+        = true
+    ]
+    int dims = m.dims_of p
+    if [given_kind eq json.k_list and dims gt 1] [
+        if [json.count node gt dims] [ = no_about 'There are too many numbers for "', [m.key_name p], '".' ]
+        while [i lt json.count node] [
+            if [json.kind [json.item node, i] ne json.k_number] [ = no 'Give a list of numbers.' ]
+            got[i] = json.number [json.item node, i]
+            i = i add 1
+        ]
+        m.set p, own, got[0], got[1], got[2], got[3]
+        = true
+    ]
+    if [given_kind ne json.k_number and given_kind ne json.k_flag] [
+        if [dims gt 1] [ = no_about 'Give "', [m.key_name p], '" as a list of numbers.' ]
+        = no_about 'Give "', [m.key_name p], '" as a number.'
+    ]
+    float x = json.number node
+    if [dims gt 1] [
+        if [kind ne cat.t_scale] [ = no_about 'Give "', [m.key_name p], '" as a list of numbers.' ]
+        m.set p, own, x, x, x, 0.0
+        = true
+    ]
+    m.set p, own, x, 0.0, 0.0, 0.0
+    = true
+]
+
+# --- Telling about things
+
+fn ease_word [int p, int i] str [
+    int out = m.props[p].keys[i].out_kind
+    if [out eq m.k_hold] [ = 'Hold' ]
+    if [out eq m.k_bounce] [ = 'Bounce' ]
+    if [out eq m.k_spring] [ = 'Spring' ]
+    if [out eq m.k_bezier or m.props[p].keys[i add 1].in_kind eq m.k_bezier] [ = 'curved' ]
+    = 'Linear'
+]
+
+# More keyframes than this only say how many there are.
+int key_limit = 40
+fn tell_prop [int p, float own] int [
+    str name = m.key_name p
+    bool animated = m.props[p].count gt 0
+    if [not animated and not m.props[p].expr] [ = write_value name, p, m.props[p].v[0], m.props[p].v[1], m.props[p].v[2], m.props[p].v[3], m.props[p].words, m.props[p].path ]
+    int l = m.props[p].layer
+    json.object name
+    if [animated] [
+        json.list 'keyframes'
+        int i = 0
+        while [i lt m.props[p].count and i lt key_limit] [
+            json.object ''
+            json.real 'frame', [m.to_comp l, m.props[p].keys[i].t]
+            write_value 'value', p, m.props[p].keys[i].v[0], m.props[p].keys[i].v[1], m.props[p].keys[i].v[2], m.props[p].keys[i].v[3], m.props[p].keys[i].words, m.props[p].keys[i].path
+            if [i add 1 lt m.props[p].count] [ json.text 'ease', [ease_word p, i] ]
+            json.end []
+            i = i add 1
+        ]
+        json.end []
+        if [m.props[p].count gt key_limit] [ json.whole 'keyframes_in_all', m.props[p].count ]
+    ]
+    if [m.props[p].expr] [
+        json.text 'expression', m.props[p].expr
+        if [not m.props[p].expr_on] [ json.flag 'expression_on', false ]
+        str wrong = value.error_of p
+        if [m.props[p].expr_on and [str.len wrong] gt 0] [ json.text 'expression_problem', wrong ]
+    ]
+    value.at p, own
+    int slot = 0
+    if [m.kind_of p eq cat.t_path] [ slot = value.path_slot ]
+    write_value 'value_now', p, value.r0, value.r1, value.r2, value.r3, value.words, slot
+    = json.end []
+]
+
+fn tell_props [int l, int part, bool all, float own] int [
+    int i = 0
+    int n = m.layers[l].count
+    if [part ge 0] [ n = m.parts[part].count ]
+    json.object 'properties'
+    while [i lt n] [
+        int p = 0
+        if [part ge 0] [ p = m.parts[part].props[i] ]
+        else [ p = m.layers[l].props[i] ]
+        i = i add 1
+        str key = m.key_name p
+        if [part lt 0] [
+            bool one = str.starts key, 'position_'
+            if [one ne m.layers[l].separate and [one or str.eq key, 'position']] [ continue ]
+        ]
+        # What one wants to know first, changed or not.
+        bool main = part lt 0 and [str.eq key, 'position' or str.eq key, 'source']
+        if [part ge 0] [ main = [m.part_space part] eq cat.in_shape and [str.eq key, 'size' or str.eq key, 'fill'] ]
+        if [all or main or s.is_changed p] [ tell_prop p, own ]
+    ]
+    = json.end []
+]
+
+fn space_name [int kind] str [
+    if [kind eq cat.in_shape] [ = 'shape' ]
+    if [kind eq cat.in_mask] [ = 'mask' ]
+    if [kind eq cat.in_animator] [ = 'animator' ]
+    if [kind eq cat.in_style] [ = 'style' ]
+    = 'effect'
+]
+
+# What a layer is, without its properties.
+fn tell_layer [int l] int [
+    json.whole 'id', l
+    json.text 'name', m.layers[l].name
+    json.text 'kind', [kind_name m.layers[l].kind]
+    json.whole 'from', m.layers[l].first
+    json.whole 'to', m.layers[l].last
+    if [m.layers[l].start ne 0.0] [ json.real 'start', m.layers[l].start ]
+    if [m.layers[l].stretch ne 100.0] [ json.real 'stretch', m.layers[l].stretch ]
+    if [m.layers[l].parent ge 0] [ json.whole 'parent', m.layers[l].parent ]
+    if [m.layers[l].asset ge 0] [
+        if [m.layers[l].kind eq m.l_comp] [ json.text 'shows_composition', m.comps[m.layers[l].asset].name ]
+        else [ json.text 'file', m.assets[m.layers[l].asset].path ]
+    ]
+    if [m.layers[l].blend gt 0] [
+        str blend = m.own [cat.item cat.blend_list, m.layers[l].blend]
+        json.text 'blend', blend
+        sys.free blend
+    ]
+    if [m.layers[l].matte gt 0] [
+        json.object 'matte'
+        json.text 'mode', [cat.item 'none,alpha,alpha inverted,luma,luma inverted', m.layers[l].matte]
+        json.whole 'layer', m.layers[l].matte_layer
+        json.end []
+    ]
+    if [not m.layers[l].visible] [ json.flag 'visible', false ]
+    if [m.layers[l].solo] [ json.flag 'solo', true ]
+    if [m.layers[l].locked] [ json.flag 'locked', true ]
+    if [m.layers[l].three] [ json.flag 'three_d', true ]
+    if [m.layers[l].blur] [ json.flag 'motion_blur', true ]
+    if [m.layers[l].guide] [ json.flag 'guide', true ]
+    if [m.layers[l].picked] [ json.flag 'selected', true ]
+    = 0
+]
+
+# The markers of a composition or, when l is given, of a layer.
+fn tell_markers [int c, int l] int [
+    int n = m.count_markers c, l
+    if [n eq 0] [ = 0 ]
+    json.list 'markers'
+    int k = 0
+    while [k lt n] [
+        int i = m.nth_marker c, l, k
+        k = k add 1
+        float t = m.markers[i].t
+        float long = m.markers[i].long
+        if [l ge 0] [
+            t = m.to_comp l, t
+            long = long mul m.layers[l].stretch div 100.0
+        ]
+        json.object ''
+        json.real 'frame', t
+        if [long gt 0.0] [ json.real 'length', long ]
+        json.text 'text', m.markers[i].words
+        json.text 'color', [kit.temp [cat.item theme.label_names, m.markers[i].tint]]
+        json.end []
+    ]
+    = json.end []
+]
+# Puts the markers of a call in place of those that are there.
+fn markers_from [int args, int c, int l] bool [
+    if [not given args, 'markers'] [ = true ]
+    int list = json.get args, 'markers'
+    if [[json.kind list] ne json.k_list] [ = no 'Give the markers as a list, [] for none.' ]
+    if [[json.count list] gt 1000] [ = no 'That is more than 1000 markers.' ]
+    int at = json.first list
+    while [at ge 0] [
+        if [[json.kind [json.get at, 'frame']] ne json.k_number] [ = no 'Every marker needs a frame.' ]
+        if [[number_of at, 'length', 0.0] lt 0.0] [ = no 'A marker can not last less than 0 frames.' ]
+        if [[label_from at] lt 0] [ = no 'A marker is Blue, Coral, Amber, Green, Pink, Aqua, Orange, Sky, Lime, Rose, Slate or Gray.' ]
+        at = json.next at
+    ]
+    m.free_markers c, l
+    at = json.first list
+    while [at ge 0] [
+        float t = number_of at, 'frame', 0.0
+        float long = number_of at, 'length', 0.0
+        if [l ge 0] [
+            t = m.to_layer l, t
+            long = long mul 100.0 div m.layers[l].stretch
+        ]
+        int owner = c
+        if [l ge 0] [ owner = none ]
+        m.new_marker owner, l, t, long, [label_from at], [words_of at, 'text']
+        at = json.next at
+    ]
+    = true
+]
+# The number of a label color, -1 when there is none of this name.
+fn label_from [int node] int [
+    if [not given node, 'color'] [ = 2 ]
+    str wanted = words_of node, 'color'
+    int i = 0
+    while [i lt theme.label_count] [
+        if [str.eq [kit.temp [cat.item theme.label_names, i]], wanted] [ = i ]
+        i = i add 1
+    ]
+    = none
+]
+
+fn whole_layer [int l, bool all, float t] int [
+    float own = m.to_layer l, t
+    tell_layer l
+    json.text 'composition', m.comps[m.layers[l].comp].name
+    tell_markers 0, l
+    if [m.layers[l].kind ne m.l_audio and not [m.looks_on m.layers[l].kind]] [
+        if [m.centered l] [
+            if [arrange.content l] [
+                # Where its words or shapes are, in its own pixels.
+                json.list 'reaches'
+                json.real '', arrange.x0
+                json.real '', arrange.y0
+                json.real '', arrange.x1
+                json.real '', arrange.y1
+                json.end []
+            ]
+        ] else [
+            json.list 'size'
+            json.whole '', [m.layer_w l]
+            json.whole '', [m.layer_h l]
+            json.end []
+        ]
+    ]
+    tell_props l, none, all, own
+    if [m.layers[l].parts gt 0] [
+        json.list 'parts'
+        int i = 0
+        while [i lt m.layers[l].parts] [
+            int part = m.layers[l].part[i]
+            i = i add 1
+            json.object ''
+            json.whole 'id', part
+            json.text 'type', [space_name [m.part_space part]]
+            json.text 'key', [m.part_key part]
+            json.text 'name', m.parts[part].name
+            if [not m.parts[part].on] [ json.flag 'on', false ]
+            tell_props l, part, all, own
+            json.end []
+        ]
+        json.end []
+    ]
+    = 0
+]
+
+fn tell_comp [int c] int [
+    json.whole 'id', c
+    json.text 'name', m.comps[c].name
+    json.whole 'width', m.comps[c].w
+    json.whole 'height', m.comps[c].h
+    json.real 'fps', m.comps[c].fps
+    json.whole 'frames', m.comps[c].frames
+    json.whole 'layers', m.comps[c].count
+    = 0
+]
+
+# The JSON that was written becomes the answer.
+fn answer [] bool [
+    if [[str.len said] gt 0] [ sys.free said ]
+    said = json.finish []
+    = true
+]
+fn answer_layer [int l] bool [
+    json.start []
+    json.object ''
+    whole_layer l, false, s.playhead
+    json.end []
+    = answer []
+]
+
+# --- The tools
+
+fn get_project [] bool [
+    json.start []
+    json.object ''
+    if [window] [ json.text 'where', 'in the Galva window that is open, where the person sees every change' ]
+    else [ json.text 'where', 'without a window; the project is kept only when save_project is used' ]
+    json.text 'file', s.file
+    json.flag 'unsaved_changes', [s.changed []]
+    if [s.has_comp []] [
+        json.text 'open_composition', m.comps[s.comp].name
+        json.whole 'playhead', s.playhead
+    ]
+    json.list 'compositions'
+    int i = 0
+    while [i lt m.comp_count] [
+        if [m.comps[i].used] [
+            json.object ''
+            tell_comp i
+            json.end []
+        ]
+        i = i add 1
+    ]
+    json.end []
+    json.list 'files'
+    i = 0
+    while [i lt m.asset_count] [
+        if [m.assets[i].used] [
+            json.object ''
+            json.whole 'id', i
+            json.text 'path', m.assets[i].path
+            json.text 'kind', [cat.item 'image,video,audio', [m.assets[i].kind sub 1]]
+            if [m.assets[i].kind ne m.a_audio] [
+                json.whole 'width', m.assets[i].w
+                json.whole 'height', m.assets[i].h
+            ]
+            if [m.assets[i].fps gt 0.0 and m.assets[i].kind ne m.a_image] [ json.real 'seconds', [m.assets[i].frames div m.assets[i].fps] ]
+            if [m.assets[i].missing] [ json.flag 'missing', true ]
+            json.end []
+        ]
+        i = i add 1
+    ]
+    json.end []
+    json.end []
+    = answer []
+]
+
+fn get_composition [int args] bool [
+    int c = find_comp args, 'composition'
+    if [c lt 0] [ = false ]
+    json.start []
+    json.object ''
+    json.whole 'id', c
+    json.text 'name', m.comps[c].name
+    json.whole 'width', m.comps[c].w
+    json.whole 'height', m.comps[c].h
+    json.real 'fps', m.comps[c].fps
+    json.whole 'frames', m.comps[c].frames
+    int back = m.comps[c].background
+    write_color 'background', [[back shr 16] div 255.0], [[[back shr 8] band 255] div 255.0], [[back band 255] div 255.0], 1.0
+    json.flag 'motion_blur', m.comps[c].blur
+    json.list 'work_area'
+    json.whole '', m.comps[c].work_first
+    json.whole '', m.comps[c].work_last
+    json.end []
+    tell_markers c, none
+    json.list 'layers'
+    int i = 0
+    while [i lt m.comps[c].count] [
+        int l = m.comps[c].order[i]
+        i = i add 1
+        json.object ''
+        tell_layer l
+        if [m.layers[l].kind eq m.l_text] [ json.text 'text', m.props[m.prop l, none, 'source'].words ]
+        if [m.layers[l].parts gt 0] [
+            json.list 'parts'
+            int k = 0
+            while [k lt m.layers[l].parts] [
+                json.text '', m.parts[m.layers[l].part[k]].name
+                k = k add 1
+            ]
+            json.end []
+        ]
+        json.end []
+    ]
+    json.end []
+    json.end []
+    = answer []
+]
+
+fn get_layer [int args] bool [
+    int l = find_layer args
+    if [l lt 0] [ = false ]
+    json.start []
+    json.object ''
+    if [flag_of args, 'all', false] [ key_limit = 2000 ]
+    whole_layer l, [flag_of args, 'all', false], [number_of args, 'frame', s.playhead]
+    json.end []
+    = answer []
+]
+
+fn comp_from [int args, int c] bool [
+    if [given args, 'name'] [
+        if [[str.len [words_of args, 'name']] eq 0] [ = no 'A composition needs a name.' ]
+        str old = m.comps[c].name
+        m.comps[c].name = m.own [words_of args, 'name']
+        sys.free old
+    ]
+    int w = whole_of args, 'width', m.comps[c].w
+    int h = whole_of args, 'height', m.comps[c].h
+    if [w lt 4 or h lt 4 or w gt 16384 or h gt 16384] [ = no 'A composition is 4 to 16384 pixels wide and high.' ]
+    float fps = number_of args, 'fps', m.comps[c].fps
+    if [fps lt 1.0 or fps gt 240.0] [ = no 'Use 1 to 240 frames a second.' ]
+    int frames = whole_of args, 'frames', m.comps[c].frames
+    if [given args, 'seconds'] [ frames = round [fps mul [number_of args, 'seconds', 1.0]] ]
+    if [frames lt 1 or frames gt 1000000] [ = no 'A composition has 1 to 1000000 frames.' ]
+    if [w ne m.comps[c].w or h ne m.comps[c].h] [ arrange.resize_comp c, w, h ]
+    if [fps ne m.comps[c].fps] [ arrange.set_fps c, fps ]
+    if [frames ne m.comps[c].frames] [ arrange.set_length c, frames ]
+    if [given args, 'background'] [
+        if [not [read_color [json.get args, 'background']]] [ = false ]
+        m.comps[c].background = [[round [got[0] mul 255.0]] shl 16] add [[round [got[1] mul 255.0]] shl 8] add round [got[2] mul 255.0]
+    ]
+    m.comps[c].blur = flag_of args, 'motion_blur', m.comps[c].blur
+    int area = json.get args, 'work_area'
+    if [json.count area eq 2] [
+        int from = round [json.number [json.item area, 0]]
+        int to = round [json.number [json.item area, 1]]
+        if [from lt 0 or to gt frames or to le from] [ = no 'The work area lies outside of the composition.' ]
+        m.comps[c].work_first = from
+        m.comps[c].work_last = to
+    ]
+    = markers_from args, c, none
+]
+fn new_composition [int args] bool [
+    float fps = number_of args, 'fps', 30.0
+    if [fps lt 1.0 or fps gt 240.0] [ = no 'Use 1 to 240 frames a second.' ]
+    int c = s.new_comp 1920, 1080, fps, round [fps mul 10.0]
+    if [not [comp_from args, c]] [ = false ]
+    m.comps[c].work_first = 0
+    m.comps[c].work_last = m.comps[c].frames
+    json.start []
+    json.object ''
+    tell_comp c
+    json.end []
+    = answer []
+]
+fn set_composition [int args] bool [
+    int c = find_comp args, 'composition'
+    if [c lt 0] [ = false ]
+    if [not [comp_from args, c]] [ = false ]
+    s.go s.playhead
+    = get_composition args
+]
+
+# Several properties at once, at one time.
+fn put_values [int l, int part, int values, float t] bool [
+    if [json.kind values ne json.k_object] [ = no 'Give the values as an object of property keys, such as {"opacity": 50}.' ]
+    int one = json.first values
+    while [one ge 0] [
+        int p = find_prop l, part, [json.name_of one]
+        if [p lt 0] [ = false ]
+        if [not [put_value p, [m.to_layer l, t], one]] [ = false ]
+        one = json.next one
+    ]
+    = true
+]
+
+fn unlocked [int l] bool [
+    if [m.layers[l].locked] [ = no 'This layer is locked. Unlock it with set_layer if the person agrees.' ]
+    = true
+]
+
+fn layer_from_args [int args, int l] bool [
+    if [not [markers_from args, 0, l]] [ = false ]
+    if [given args, 'name'] [ s.rename_layer l, [words_of args, 'name'] ]
+    if [given args, 'from'] [
+        int from = whole_of args, 'from', 0
+        int kind = m.layers[l].kind
+        # What plays begins at its beginning; the rest keeps frames as they are.
+        if [kind eq m.l_video or kind eq m.l_audio or kind eq m.l_comp] [ s.shift l, [from sub m.layers[l].first] ]
+        else [
+            if [from ge m.layers[l].last] [ m.layers[l].last = from add 1 ]
+            m.layers[l].first = from
+        ]
+    ]
+    if [given args, 'to'] [
+        int to = whole_of args, 'to', 0
+        if [to le m.layers[l].first] [ = no 'A layer has to end after it begins: "to" is the frame after its last one.' ]
+        m.layers[l].last = to
+    ]
+    if [given args, 'index'] [ m.move_layer l, [m.high 0, [m.low [m.comps[m.layers[l].comp].count sub 1], [whole_of args, 'index', 0]]] ]
+    if [json.kind [json.get args, 'parent'] ne json.k_none] [
+        int parent = none
+        if [given args, 'parent'] [
+            parent = layer_from [json.get args, 'parent']
+            if [parent lt 0] [ = false ]
+            if [m.layers[parent].comp ne m.layers[l].comp or not [m.parent_allowed l, parent]] [ = no 'This layer can not be its parent.' ]
+        ]
+        arrange.give_parent l, parent
+    ]
+    if [given args, 'blend'] [
+        int i = 0
+        int found = none
+        while [i lt cat.blend_count] [
+            if [same [cat.item cat.blend_list, i], [words_of args, 'blend']] [ found = i ]
+            i = i add 1
+        ]
+        if [found lt 0] [ = no_about 'The blend modes are: ', cat.blend_list, '.' ]
+        m.layers[l].blend = found
+    ]
+    m.layers[l].visible = flag_of args, 'visible', m.layers[l].visible
+    m.layers[l].audible = flag_of args, 'audible', m.layers[l].audible
+    m.layers[l].solo = flag_of args, 'solo', m.layers[l].solo
+    m.layers[l].blur = flag_of args, 'motion_blur', m.layers[l].blur
+    m.layers[l].guide = flag_of args, 'guide', m.layers[l].guide
+    m.layers[l].fx = flag_of args, 'effects_on', m.layers[l].fx
+    m.layers[l].collapse = flag_of args, 'collapse', m.layers[l].collapse
+    if [not [m.looks_on m.layers[l].kind]] [ m.layers[l].three = flag_of args, 'three_d', m.layers[l].three ]
+    if [given args, 'separate_position'] [ arrange.split_position l, [flag_of args, 'separate_position', false] ]
+    if [given args, 'time_remap'] [
+        if [not [arrange.can_remap l]] [ = no 'Only video and compositions can be remapped.' ]
+        arrange.remap l, [flag_of args, 'time_remap', false]
+    ]
+    if [given args, 'stretch'] [
+        float percent = number_of args, 'stretch', 100.0
+        if [percent lt 1.0 or percent gt 10000.0] [ = no 'Stretch is 1 to 10000 percent.' ]
+        arrange.stretch l, percent
+    ]
+    if [given args, 'matte'] [
+        int matte = json.get args, 'matte'
+        int mode = none
+        int i = 0
+        while [i lt 5] [
+            if [same [cat.item 'none,alpha,alpha inverted,luma,luma inverted', i], [words_of matte, 'mode']] [ mode = i ]
+            i = i add 1
+        ]
+        if [mode lt 0] [ = no 'A matte is {"layer": id, "mode": "alpha"}; the modes are none, alpha, alpha inverted, luma and luma inverted.' ]
+        int from = none
+        if [mode gt 0] [
+            from = layer_from [json.get matte, 'layer']
+            if [from lt 0] [ = false ]
+            if [from eq l or m.layers[from].comp ne m.layers[l].comp] [ = no 'The matte has to be another layer of the same composition.' ]
+        ]
+        s.set_matte l, mode, from
+    ]
+    if [given args, 'values'] [ if [not [put_values l, none, [json.get args, 'values'], s.playhead]] [ = false ] ]
+    m.layers[l].locked = flag_of args, 'locked', m.layers[l].locked
+    = true
+]
+
+fn find_file [int args] int [
+    int node = json.get args, 'file'
+    if [json.kind node eq json.k_number] [
+        int a = round [json.number node]
+        if [a ge 0 and a lt m.asset_count] [ if [m.assets[a].used] [ = a ] ]
+        no 'There is no file with this id. get_project lists them.'
+        = none
+    ]
+    str path = json.words node
+    if [s.is_animation path] [
+        no 'An animation becomes a composition: use import_file, then add_layer with the kind composition.'
+        = none
+    ]
+    int before = s.notice_count
+    if [[str.len path] eq 0] [
+        no 'Give the path of the file.'
+        = none
+    ]
+    if [str.at path, 0 ne 47] [
+        no 'Give the full path of the file, starting with /.'
+        = none
+    ]
+    int a = s.import_file path
+    if [a lt 0] [
+        if [s.notice_count ne before] [ no s.notice ]
+        else [ no 'This file can not be read.' ]
+    ]
+    = a
+]
+
+fn add_layer [int args] bool [
+    int c = find_comp args, 'composition'
+    if [c lt 0] [ = false ]
+    if [c ne s.comp] [ s.open_comp c ]
+    str kind = words_of args, 'kind'
+    int l = none
+    bool shape = str.eq kind, 'rectangle' or str.eq kind, 'ellipse' or str.eq kind, 'star' or str.eq kind, 'polygon' or str.eq kind, 'path'
+    if [str.eq kind, 'text'] [
+        str text = words_of args, 'text'
+        if [[str.len text] eq 0] [ text = 'Text' ]
+        l = s.add_text text
+    ]
+    if [str.eq kind, 'solid'] [ l = s.add_solid 0.18, 0.4, 1.0 ]
+    if [shape] [
+        if [str.eq kind, 'rectangle'] [ l = s.add_shape 'rect' ]
+        else [ l = s.add_shape kind ]
+    ]
+    if [str.eq kind, 'null'] [ l = s.add_null [] ]
+    if [str.eq kind, 'adjustment'] [ l = s.add_adjustment [] ]
+    if [str.eq kind, 'camera'] [ l = s.add_camera [] ]
+    if [str.eq kind, 'light'] [ l = s.add_light [] ]
+    if [str.eq kind, 'file'] [
+        int a = find_file args
+        if [a lt 0] [ = false ]
+        int at = s.playhead
+        s.playhead = 0
+        l = s.add_asset a
+        s.playhead = at
+    ]
+    if [str.eq kind, 'composition'] [
+        int inner = find_comp args, 'shows'
+        if [inner lt 0 or not given args, 'shows'] [ = no 'Say with "shows" which composition the layer shows.' ]
+        if [m.shows inner, c] [ = no 'A composition can not be inside itself.' ]
+        int at = s.playhead
+        s.playhead = 0
+        l = s.add_comp inner
+        s.playhead = at
+    ]
+    if [l lt 0] [ = no 'The kinds of layers are text, solid, rectangle, ellipse, star, polygon, path, null, adjustment, camera, light, file and composition.' ]
+    if [not given args, 'index'] [ m.move_layer l, 0 ]
+    # A solid turns around its middle, whatever its size.
+    if [not [layer_from_args args, l]] [ = false ]
+    if [m.layers[l].kind eq m.l_solid and not [given [json.get args, 'values'], 'anchor']] [
+        int p = m.prop l, none, 'anchor'
+        m.set p, 0.0, [[m.layer_w l] div 2.0], [[m.layer_h l] div 2.0], 0.0, 0.0
+    ]
+    = answer_layer l
+]
+
+fn set_layer [int args] bool [
+    int l = find_layer args
+    if [l lt 0] [ = false ]
+    if [not flag_of args, 'locked', true] [ m.layers[l].locked = false ]
+    if [not [unlocked l]] [ = false ]
+    if [not [layer_from_args args, l]] [ = false ]
+    = answer_layer l
+]
+
+fn set_properties [int args] bool [
+    int l = find_layer args
+    if [l lt 0] [ = false ]
+    int part = find_part args, l
+    if [part lt none or not [unlocked l]] [ = false ]
+    if [not [put_values l, part, [json.get args, 'values'], [number_of args, 'frame', s.playhead]]] [ = false ]
+    if [part ge 0 and given args, 'on'] [ m.parts[part].on = flag_of args, 'on', true ]
+    = answer_layer l
+]
+
+fn animate [int args] bool [
+    int l = find_layer args
+    if [l lt 0] [ = false ]
+    int part = find_part args, l
+    if [part lt none or not [unlocked l]] [ = false ]
+    int p = find_prop l, part, [words_of args, 'property']
+    if [p lt 0] [ = false ]
+    int keys = json.get args, 'keyframes'
+    if [json.kind keys ne json.k_list or json.count keys eq 0] [ = no 'Give the keyframes as a list of {"frame": 0, "value": 100, "ease": "Easy ease"}.' ]
+    if [not flag_of args, 'keep_others', false] [ m.clear_keys p, 0.0 ]
+    int one = json.first keys
+    while [one ge 0] [
+        if [json.kind [json.get one, 'frame'] ne json.k_number or not given one, 'value'] [ = no 'Every keyframe needs a frame and a value.' ]
+        float own = m.to_layer l, [json.number [json.get one, 'frame']]
+        m.add_key p, own
+        if [not [put_value p, own, [json.get one, 'value']]] [ = false ]
+        one = json.next one
+    ]
+    # The way from each to the one after it.
+    one = json.first keys
+    while [one ge 0] [
+        str word = words_of one, 'ease'
+        if [[str.len word] eq 0] [ word = words_of args, 'ease' ]
+        if [[str.len word] gt 0] [
+            int which = none
+            int i = 0
+            while [i lt presets.ease_count] [
+                if [same [presets.ease_name i], word] [ which = i ]
+                i = i add 1
+            ]
+            if [which lt 0] [ = no 'The easings are Linear, Easy ease, Ease in, Ease out, Fast in and slow out, Smooth, Snappy, Expo out, Expo in, Back out, Back in, Back in and out, Bounce, Spring and Hold.' ]
+            int k = m.key_at p, [m.to_layer l, [json.number [json.get one, 'frame']]]
+            if [k ge 0 and k add 1 lt m.props[p].count] [ presets.ease_apply p, k, [k add 1], which ]
+        ]
+        one = json.next one
+    ]
+    json.start []
+    json.object ''
+    json.whole 'layer', l
+    tell_prop p, [m.to_layer l, s.playhead]
+    json.end []
+    = answer []
+]
+
+fn stop_animating [int args] bool [
+    int l = find_layer args
+    if [l lt 0] [ = false ]
+    int part = find_part args, l
+    if [part lt none or not [unlocked l]] [ = false ]
+    int p = find_prop l, part, [words_of args, 'property']
+    if [p lt 0] [ = false ]
+    m.clear_keys p, [m.to_layer l, [number_of args, 'frame', s.playhead]]
+    m.set_expr p, null, false
+    = answer_layer l
+]
+
+fn set_expression [int args] bool [
+    int l = find_layer args
+    if [l lt 0] [ = false ]
+    int part = find_part args, l
+    if [part lt none or not [unlocked l]] [ = false ]
+    int p = find_prop l, part, [words_of args, 'property']
+    if [p lt 0] [ = false ]
+    str text = words_of args, 'expression'
+    if [[str.len text] gt 0] [
+        str wrong = value.check p, text
+        if [[str.len wrong] gt 0] [ = no_about 'The expression does not work: ', wrong, '' ]
+    ]
+    m.set_expr p, text, true
+    m.touch []
+    json.start []
+    json.object ''
+    json.whole 'layer', l
+    tell_prop p, [m.to_layer l, s.playhead]
+    json.end []
+    = answer []
+]
+
+fn tell_param [int i] int [
+    json.object ''
+    json.text 'key', cat.params[i].key
+    json.text 'label', cat.params[i].label
+    int kind = cat.params[i].kind
+    json.text 'type', [cat.item 'number,angle,percent,point,scale,color,toggle,choice,text,font,path,layer', [kind sub 1]]
+    if [kind eq cat.t_choice] [ json.text 'choices', cat.params[i].list ]
+    if [kind eq cat.t_number or kind eq cat.t_percent] [
+        json.real 'min', cat.params[i].lo
+        json.real 'max', cat.params[i].hi
+        json.real 'default', cat.params[i].d0
+        if [[str.len cat.params[i].list] gt 0] [ json.text 'unit', cat.params[i].list ]
+    ]
+    if [kind eq cat.t_color] [ write_color 'default', cat.params[i].d0, cat.params[i].d1, cat.params[i].d2, cat.params[i].d3 ]
+    if [kind eq cat.t_toggle] [ json.flag 'default', [cat.params[i].d0 gt 0.5] ]
+    = json.end []
+]
+
+fn find_effects [int args] bool [
+    str search = words_of args, 'search'
+    str one = words_of args, 'key'
+    json.start []
+    json.object ''
+    if [[str.len one] gt 0] [
+        int e = 0
+        int found = none
+        while [e lt cat.entry_count] [
+            if [str.eq cat.entries[e].key, one and cat.entries[e].space ne cat.in_layer] [ found = e ]
+            e = e add 1
+        ]
+        if [found lt 0] [ = no 'There is no effect, shape, mask, animator or style with this key.' ]
+        json.text 'key', one
+        json.text 'type', [space_name cat.entries[found].space]
+        json.text 'label', cat.entries[found].label
+        json.list 'properties'
+        int i = 0
+        while [i lt cat.entries[found].count] [
+            tell_param [cat.entries[found].first add i]
+            i = i add 1
+        ]
+        json.end []
+        json.end []
+        = answer []
+    ]
+    json.list 'effects'
+    int e = 0
+    while [e lt cat.entry_count] [
+        if [cat.entries[e].space eq cat.in_effect and [has cat.entries[e].label, search or has cat.entries[e].group, search]] [
+            json.object ''
+            json.text 'key', cat.entries[e].key
+            json.text 'label', cat.entries[e].label
+            json.text 'group', cat.entries[e].group
+            json.end []
+        ]
+        e = e add 1
+    ]
+    json.end []
+    json.list 'presets'
+    int i = 0
+    while [i lt presets.count] [
+        if [has [presets.name i], search or has [presets.group i], search] [
+            json.object ''
+            json.text 'name', [presets.name i]
+            json.text 'group', [presets.group i]
+            json.end []
+        ]
+        i = i add 1
+    ]
+    json.end []
+    json.end []
+    = answer []
+]
+
+# Where some words are in others, or -1.
+fn place_of [str all, str some] int [
+    int n = str.len all
+    int k = str.len some
+    if [k eq 0] [ = none ]
+    int i = 0
+    while [i add k le n] [
+        int j = 0
+        while [j lt k] [
+            if [[str.at all, [i add j]] ne [str.at some, j]] [ break ]
+            j = j add 1
+        ]
+        if [j eq k] [ = i ]
+        i = i add 1
+    ]
+    = none
+]
+
+fn add_part [int args] bool [
+    int l = find_layer args
+    if [l lt 0] [ = false ]
+    if [not [unlocked l]] [ = false ]
+    str key = words_of args, 'key'
+    str sort = words_of args, 'type'
+    int space_kind = cat.in_effect
+    if [str.eq sort, 'shape'] [ space_kind = cat.in_shape ]
+    if [str.eq sort, 'mask'] [
+        space_kind = cat.in_mask
+        key = 'mask'
+    ]
+    if [str.eq sort, 'animator'] [
+        space_kind = cat.in_animator
+        key = 'animator'
+    ]
+    if [str.eq sort, 'style'] [
+        space_kind = cat.in_style
+        key = 'style'
+    ]
+    int entry = cat.find_entry space_kind, key
+    if [entry lt 0] [ = no 'There is nothing with this key. find_effects lists the effects; the shapes are rect, ellipse, star, polygon and path.' ]
+    int kind = m.layers[l].kind
+    if [kind eq m.l_audio or [m.looks_on kind]] [ = no 'This layer has no picture, so nothing can be added to it.' ]
+    if [space_kind eq cat.in_shape and kind ne m.l_shape] [ = no 'Only shape layers hold shapes.' ]
+    if [space_kind eq cat.in_animator and kind ne m.l_text] [ = no 'Only text layers have animators.' ]
+    if [space_kind eq cat.in_style and kind ne m.l_text] [ = no 'Only text layers have styles.' ]
+    int part = 0
+    int from = 0
+    int to = 0
+    if [space_kind eq cat.in_style] [
+        value.at [m.prop l, none, 'source'], [m.to_layer l, s.playhead]
+        str all = value.words
+        if [not all] [ all = '' ]
+        int n = str.len all
+        to = n
+        if [given args, 'letters'] [
+            str some = words_of args, 'letters'
+            int at = place_of all, some
+            if [at lt 0] [ = no 'The text does not have these letters.' ]
+            to = type.letters_before all, [at add [str.len some]]
+            from = type.letters_before all, at
+        ] else [ to = type.letters_before all, n ]
+        if [to le from] [ = no 'There are no letters to style.' ]
+    ]
+    if [space_kind eq cat.in_mask] [ part = arrange.add_mask l, [str.eq [words_of args, 'mask_shape'], 'ellipse'] ]
+    else [ if [space_kind eq cat.in_style] [ part = arrange.style_letters l, from, to ] else [ part = m.new_part l, entry ] ]
+    if [given args, 'values'] [ if [not [put_values l, part, [json.get args, 'values'], s.playhead]] [ = false ] ]
+    json.start []
+    json.object ''
+    json.whole 'part', part
+    json.whole 'layer', l
+    json.text 'name', m.parts[part].name
+    tell_props l, part, true, [m.to_layer l, s.playhead]
+    json.end []
+    = answer []
+]
+
+fn apply_preset [int args] bool [
+    int l = find_layer args
+    if [l lt 0] [ = false ]
+    if [not [unlocked l]] [ = false ]
+    int which = none
+    int i = 0
+    while [i lt presets.count] [
+        if [same [presets.name i], [words_of args, 'preset']] [ which = i ]
+        i = i add 1
+    ]
+    if [which lt 0] [ = no 'There is no preset with this name. find_effects lists them.' ]
+    if [not [presets.apply which, l, [number_of args, 'frame', s.playhead]]] [ = no 'This preset does not fit this kind of layer.' ]
+    = answer_layer l
+]
+
+fn remove [int args] bool [
+    if [given args, 'layer'] [
+        int l = find_layer args
+        if [l lt 0] [ = false ]
+        if [not [unlocked l]] [ = false ]
+        if [given args, 'part'] [
+            int part = find_part args, l
+            if [part lt 0] [ = false ]
+            m.free_part part
+            = answer_layer l
+        ]
+        m.free_layer l
+        tell '{"removed": true}'
+        = true
+    ]
+    if [given args, 'composition'] [
+        int c = find_comp args, 'composition'
+        if [c lt 0] [ = false ]
+        s.remove_comp c
+        tell '{"removed": true}'
+        = true
+    ]
+    if [given args, 'file'] [
+        int a = whole_of args, 'file', none
+        if [a lt 0 or a ge m.asset_count] [ = no 'Give the id of the file.' ]
+        if [not m.assets[a].used] [ = no 'There is no file with this id.' ]
+        s.remove_asset a
+        tell '{"removed": true}'
+        = true
+    ]
+    = no 'Say what to remove: a layer, a part of a layer, a composition or a file.'
+]
+
+# Selects a list of layers of one composition, which is opened for it.
+fn pick_list [int list] bool [
+    if [json.kind list ne json.k_list or json.count list eq 0] [ = no 'Give a list of layers.' ]
+    int one = json.first list
+    bool begun = false
+    while [one ge 0] [
+        int l = layer_from one
+        if [l lt 0] [ = false ]
+        if [not begun] [
+            if [m.layers[l].comp ne s.comp] [ s.open_comp m.layers[l].comp ]
+            s.clear_selection []
+        ]
+        if [m.layers[l].comp ne s.comp] [ = no 'The layers have to be in one composition.' ]
+        m.layers[l].picked = true
+        begun = true
+        one = json.next one
+    ]
+    = true
+]
+fn duplicate_layer [int args] bool [
+    int l = find_layer args
+    if [l lt 0] [ = false ]
+    if [m.layers[l].comp ne s.comp] [ s.open_comp m.layers[l].comp ]
+    s.pick_layer l, 0
+    s.clear_rows []
+    s.duplicate []
+    int copy = s.first_picked []
+    if [copy lt 0] [ = no 'This layer could not be copied.' ]
+    if [given args, 'name'] [ s.rename_layer copy, [words_of args, 'name'] ]
+    = answer_layer copy
+]
+fn precompose [int args] bool [
+    if [not [pick_list [json.get args, 'layers']]] [ = false ]
+    str name = words_of args, 'name'
+    if [[str.len name] eq 0] [ name = 'Group' ]
+    int inner = s.precompose name
+    json.start []
+    json.object ''
+    json.text 'composition', m.comps[inner].name
+    json.whole 'composition_id', inner
+    json.whole 'layer', [s.first_picked []]
+    json.end []
+    = answer []
+]
+
+fn show [int args] bool [
+    if [given args, 'composition'] [
+        int c = find_comp args, 'composition'
+        if [c lt 0] [ = false ]
+        s.open_comp c
+    ]
+    if [given args, 'layers'] [
+        int list = json.get args, 'layers'
+        # An empty list selects nothing.
+        if [[json.kind list] eq json.k_list and [json.count list] eq 0] [ s.clear_selection [] ]
+        else [ if [not [pick_list list]] [ = false ] ]
+    ]
+    if [given args, 'frame'] [
+        s.playing = false
+        s.go [whole_of args, 'frame', 0]
+    ]
+    = get_project []
+]
+
+fn see_frame [int args] bool [
+    plain = true
+    int c = find_comp args, 'composition'
+    if [c lt 0] [ = false ]
+    int f = s.playhead
+    if [c ne s.comp] [ f = 0 ]
+    f = whole_of args, 'frame', f
+    if [given args, 'seconds'] [ f = round [m.comps[c].fps mul [number_of args, 'seconds', 0.0]] ]
+    if [f lt 0 or f ge m.comps[c].frames] [ = no 'This frame lies outside of the composition.' ]
+    int wide = m.high 64, [m.low 1920, [whole_of args, 'width', 960]]
+    if [not [glance.start c, f, wide]] [ = no glance.problem ]
+    waiting = w_picture
+    = true
+]
+fn picture_ready [] bool [
+    if [not [glance.ready []]] [ = false ]
+    waiting = w_nothing
+    if [[str.len glance.problem] gt 0] [
+        no glance.problem
+        = true
+    ]
+    picture = glance.picture
+    picture_len = glance.picture_len
+    json.start []
+    json.object ''
+    json.whole 'frame', glance.frame
+    json.whole 'picture_width', glance.w
+    json.whole 'picture_height', glance.h
+    json.whole 'composition_width', m.comps[glance.comp].w
+    json.whole 'composition_height', m.comps[glance.comp].h
+    json.end []
+    answer []
+    = true
+]
+
+fn export_video [int args] bool [
+    plain = true
+    int c = find_comp args, 'composition'
+    if [c lt 0] [ = false ]
+    str path = words_of args, 'path'
+    if [[str.len path] eq 0] [ = no 'Give the path of the new file.' ]
+    if [str.at path, 0 ne 47] [ = no 'Give the full path of the new file, starting with /.' ]
+    if [fs.exists path and not flag_of args, 'replace', false] [ = no 'There is a file with this name already. Choose another name, or say "replace": true if the person agrees.' ]
+    int from = whole_of args, 'from', m.comps[c].work_first
+    int to = whole_of args, 'to', m.comps[c].work_last
+    if [ends path, '.png' or ends path, '.jpg'] [
+        if [not given args, 'from'] [ from = s.playhead ]
+        if [not given args, 'to'] [ to = from add 1 ]
+    ]
+    if [from lt 0 or to gt m.comps[c].frames or to le from] [ = no 'These frames lie outside of the composition. "to" is the frame after the last one.' ]
+    int div = 1
+    str size = words_of args, 'size'
+    if [str.eq size, 'half'] [ div = 2 ]
+    if [str.eq size, 'third'] [ div = 3 ]
+    if [str.eq size, 'quarter'] [ div = 4 ]
+    str text = m.save_text []
+    bool ok = export.start text, c, from, to, div, [whole_of args, 'quality', 80], [flag_of args, 'sound', true], [m.own path]
+    sys.free text
+    if [not ok] [ = no export.problem ]
+    waiting = w_export
+    json.start []
+    json.object ''
+    json.text 'path', path
+    json.whole 'frames', [to sub from]
+    json.end []
+    = answer []
+]
+fn export_ready [] bool [
+    export.pump []
+    if [export.stage eq export.st_running] [ = false ]
+    waiting = w_nothing
+    if [export.stage eq export.st_failed] [ no export.problem ]
+    if [export.stage eq export.st_cancelled] [ no 'The export was stopped in the window.' ]
+    = true
+]
+
+# Tracking goes forwards, then back, and then uses what was found.
+int track_layer = 0
+int track_from = 0
+bool track_back = false
+int track_use = 0
+str track_for = ''
+bool track_turn = true
+bool track_scale = true
+bool track_cover = true
+float track_smooth = 0.0
+int track_target = 0
+arr int 8 track_list = [0, 0, 0, 0, 0, 0, 0, 0]
+int track_count = 0
+int track_lost = 0
+
+fn track_motion [int args] bool [
+    int l = find_layer args
+    if [l lt 0] [ = false ]
+    if [not [unlocked l]] [ = false ]
+    if [m.layers[l].comp ne s.comp] [ s.open_comp m.layers[l].comp ]
+    int f = whole_of args, 'frame', s.playhead
+    int use = json.get args, 'then'
+    track_for = ''
+    track_target = none
+    if [given args, 'then'] [
+        str what = words_of use, 'do'
+        if [str.eq what, 'follow'] [ track_for = 'follow' ]
+        if [str.eq what, 'hold still'] [ track_for = 'hold still' ]
+        if [str.eq what, 'corner pin'] [ track_for = 'corner pin' ]
+        if [[str.len track_for] eq 0] [ = no '"do" is "follow", "hold still" or "corner pin".' ]
+        if [given use, 'layer'] [
+            track_target = layer_from [json.get use, 'layer']
+            if [track_target lt 0] [ = false ]
+            if [m.layers[track_target].comp ne m.layers[l].comp] [ = no 'The layers have to be in one composition.' ]
+        ]
+        if [[str.eq track_for, 'corner pin'] and track_target lt 0] [ = no 'Say which layer to put between the four corners.' ]
+        track_turn = flag_of use, 'rotation', true
+        track_scale = flag_of use, 'scale', true
+        track_cover = flag_of use, 'hide_edges', true
+        track_smooth = number_of use, 'smooth', 0.0
+    ]
+    s.clear_rows []
+    track_count = 0
+    if [given args, 'points'] [
+        int points = json.get args, 'points'
+        int n = json.count points
+        if [n lt 1 or n gt 8] [ = no 'Give one to eight points.' ]
+        if [not space.layer_matrix l, f] [ = no 'The layer can not be seen at this frame.' ]
+        if [not space.inverse []] [ = no 'The layer can not be seen at this frame.' ]
+        arr float 8 px = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        arr float 8 py = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        int one = json.first points
+        while [one ge 0] [
+            int where = one
+            float x = json.number [json.item one, 0]
+            float y = json.number [json.item one, 1]
+            if [json.kind one ne json.k_list or json.count one ne 2] [ = no 'Give each point as [x, y] in pixels of the composition.' ]
+            space.unmap x, y
+            px[track_count] = space.px
+            py[track_count] = space.py
+            track_count = track_count add 1
+            one = json.next one
+        ]
+        s.pick_layer l, 0
+        int i = 0
+        int old = 0
+        float own = m.to_layer l, f
+        while [i lt track_count] [
+            int part = hunt.new_point l
+            if [part lt 0] [ = no 'There is no picture on this layer to follow.' ]
+            m.set [m.prop l, part, 'point'], own, px[i], py[i], 0.0, 0.0
+            if [given args, 'pattern'] [ m.set [m.prop l, part, 'wide'], own, [number_of args, 'pattern', 40.0], 0.0, 0.0, 0.0 ]
+            if [given args, 'search'] [ m.set [m.prop l, part, 'reach'], own, [number_of args, 'search', 30.0], 0.0, 0.0, 0.0 ]
+            track_list[i] = part
+            i = i add 1
+        ]
+    ] else [
+        int i = 0
+        while [i lt m.layers[l].parts and track_count lt 8] [
+            int part = m.layers[l].part[i]
+            i = i add 1
+            if [track.is_point part and m.parts[part].on] [
+                track_list[track_count] = part
+                track_count = track_count add 1
+            ]
+        ]
+        if [track_count eq 0] [ = no 'Give the points to follow, as [[x, y], ...] in pixels of the composition.' ]
+    ]
+    pick_points []
+    str way = words_of args, 'direction'
+    track_layer = l
+    track_from = f
+    track_lost = 0
+    track_back = f gt track.first_of l and not [str.eq way, 'forward']
+    int first_way = 1
+    if [str.eq way, 'back' or f ge track.last_of l] [
+        first_way = 0 sub 1
+        track_back = false
+    ]
+    if [not [track.start l, f, first_way, 0, true]] [ = no track.problem ]
+    waiting = w_track
+    = true
+]
+fn pick_points [] int [
+    s.clear_rows []
+    int i = 0
+    while [i lt track_count] [
+        m.parts[track_list[i]].picked = true
+        i = i add 1
+    ]
+    = 0
+]
+fn track_ready [] bool [
+    int l = track_layer
+    int i = 0
+    bool there = l lt m.layer_count
+    if [there] [ there = m.layers[l].used ]
+    while [i lt track_count and there] [
+        if [not m.parts[track_list[i]].used or m.parts[track_list[i]].layer ne l] [ there = false ]
+        i = i add 1
+    ]
+    if [not there] [
+        track.abandon []
+        waiting = w_nothing
+        no 'The track points were removed while they were followed.'
+        = true
+    ]
+    bool stopped = not track.running
+    int news = track.pump []
+    if [news eq 1] [ s.live [] ]
+    if [news ne 2 and not stopped] [ = false ]
+    if [stopped] [
+        waiting = w_nothing
+        no 'Tracking was stopped in the window.'
+        = true
+    ]
+    waiting = w_nothing
+    if [[str.len track.problem] gt 0] [
+        no track.problem
+        = true
+    ]
+    i = 0
+    while [i lt track.point_count] [
+        if [track.ends[i] eq track.flat] [
+            no 'There is nothing to hold on to at one of the points. Put them on corners or spots that stand out.'
+            = true
+        ]
+        if [track.ends[i] ne track.fine] [ track_lost = track_lost add 1 ]
+        i = i add 1
+    ]
+    if [track_back] [
+        track_back = false
+        pick_points []
+        if [track.start l, track_from, [0 sub 1], 0, true] [
+            waiting = w_track
+            = false
+        ]
+    ]
+    pick_points []
+    bool ok = true
+    i = 0
+    while [i lt track_count and [str.len track_for] gt 0] [
+        if [m.props[m.prop l, track_list[i], 'point'].count lt 2] [
+            str number = int.str [i add 1]
+            no_about 'Point ', number, ' was lost at once: too little stands out there. Look at the frame, and put it on a corner or a spot with clear edges.'
+            sys.free number
+            = true
+        ]
+        i = i add 1
+    ]
+    if [str.eq track_for, 'follow'] [
+        bool fresh = track_target lt 0
+        if [fresh] [
+            s.pick_layer l, 0
+            track_target = s.add_null []
+            pick_points []
+        ]
+        ok = latch.attach l, track_target, track_from, track_turn, track_scale, fresh, true
+    ]
+    if [str.eq track_for, 'hold still'] [ ok = latch.steady l, track_from, track_turn, track_scale, track_smooth, track_cover, true ]
+    if [str.eq track_for, 'corner pin'] [ ok = latch.pin l, track_target, track_from, true ]
+    if [not ok] [
+        no latch.problem
+        = true
+    ]
+    json.start []
+    json.object ''
+    json.whole 'layer', l
+    if [track_target ge 0] [ json.whole 'moved_layer', track_target ]
+    json.list 'points'
+    i = 0
+    while [i lt track_count] [
+        int p = m.prop l, track_list[i], 'point'
+        int n = m.props[p].count
+        json.object ''
+        json.whole 'part', track_list[i]
+        if [n gt 0] [
+            json.real 'from', [m.to_comp l, m.props[p].keys[0].t]
+            json.real 'to', [m.to_comp l, m.props[p].keys[n sub 1].t]
+        ]
+        # The worst match on the way.
+        int q = m.prop l, track_list[i], 'match'
+        float worst = 100.0
+        int k = 0
+        while [k lt m.props[q].count] [
+            if [m.props[q].keys[k].v[0] lt worst] [ worst = m.props[q].keys[k].v[0] ]
+            k = k add 1
+        ]
+        json.real 'worst_match', worst
+        json.end []
+        i = i add 1
+    ]
+    json.end []
+    if [track_lost gt 0] [ json.text 'note', 'A point was lost or left the picture before the end; "from" and "to" say how far each one goes.' ]
+    json.end []
+    answer []
+    = true
+]
+
+# Taking the shaking out of a shot.
+int calm_layer = 0
+int calm_frame = 0
+float calm_smooth = 0.0
+bool calm_cover = true
+fn steady_shot [int args] bool [
+    int l = find_layer args
+    if [l lt 0] [ = false ]
+    if [not [unlocked l]] [ = false ]
+    if [m.layers[l].comp ne s.comp] [ s.open_comp m.layers[l].comp ]
+    calm_layer = l
+    calm_frame = whole_of args, 'frame', s.playhead
+    calm_smooth = number_of args, 'smooth', 1.0
+    calm_cover = flag_of args, 'hide_edges', true
+    if [calm_smooth lt 0.0 or calm_smooth gt 10.0] [ = no '"smooth" goes from 0 to 10 seconds.' ]
+    if [not [calm.start l]] [ = no calm.problem ]
+    waiting = w_calm
+    = true
+]
+fn calm_ready [] bool [
+    int l = calm_layer
+    bool there = l lt m.layer_count
+    if [there] [ there = m.layers[l].used ]
+    if [not there] [
+        calm.abandon []
+        waiting = w_nothing
+        no 'The layer was removed meanwhile.'
+        = true
+    ]
+    calm.pump []
+    if [calm.running] [ = false ]
+    waiting = w_nothing
+    if [[str.len calm.problem] gt 0] [
+        no calm.problem
+        = true
+    ]
+    if [not [latch.calm l, calm_frame, calm.first, calm.total, calm.steps, calm_smooth, calm_cover]] [
+        no latch.problem
+        = true
+    ]
+    int unknown = 0
+    int i = 0
+    while [i lt calm.total] [
+        if [calm.steps[i mul 5] lt 0.5] [ unknown = unknown add 1 ]
+        i = i add 1
+    ]
+    json.start []
+    json.object ''
+    json.whole 'layer', l
+    json.whole 'from', calm.first
+    json.whole 'to', [calm.first add calm.total]
+    json.real 'enlarged_to_percent', latch.zoomed
+    if [unknown gt 0] [ json.whole 'frames_without_a_clear_movement', unknown ]
+    if [latch.zoomed gt 199.0] [ json.text 'note', 'The picture moves too much to hide all of its edges. More smoothing time makes this worse, less makes it better.' ]
+    json.end []
+    answer []
+    = true
+]
+
+fn undo [int args] bool [
+    plain = true
+    int n = m.high 1, [m.low 50, [whole_of args, 'steps', 1]]
+    bool forward = flag_of args, 'redo', false
+    int done = 0
+    while [done lt n] [
+        if [forward] [
+            if [not [s.can_redo []]] [ break ]
+            s.redo []
+        ] else [
+            if [not [s.can_undo []]] [ break ]
+            s.undo []
+        ]
+        done = done add 1
+    ]
+    json.start []
+    json.object ''
+    json.whole 'steps', done
+    if [s.can_undo []] [ json.text 'next_undo', [s.undo_label []] ]
+    json.end []
+    = answer []
+]
+
+fn may_leave [int args] bool [
+    if [s.changed [] and not flag_of args, 'discard_changes', false] [ = no 'The open project has changes that are not saved. Use save_project first, or say "discard_changes": true if the person agrees.' ]
+    = true
+]
+fn open_project [int args] bool [
+    plain = true
+    str path = words_of args, 'path'
+    if [not [may_leave args]] [ = false ]
+    if [flag_of args, 'new', false] [
+        s.new_project []
+        = get_project []
+    ]
+    if [[str.len path] eq 0] [ = no 'Give the full path of the project, or "new": true for an empty one.' ]
+    if [not [s.open_file path]] [ = no s.notice ]
+    = get_project []
+]
+fn save_project [int args] bool [
+    plain = true
+    str path = words_of args, 'path'
+    if [[str.len path] eq 0] [ path = s.file ]
+    if [[str.len path] eq 0] [ path = meant ]
+    if [[str.len path] eq 0] [ = no 'This project has no file yet. Give a full path that ends in .galva.' ]
+    if [str.at path, 0 ne 47] [ = no 'Give the full path, starting with /.' ]
+    if [not ends path, '.galva'] [ = no 'Project files end in .galva.' ]
+    if [not str.eq path, s.file and fs.exists path and not flag_of args, 'replace', false] [ = no 'There is a file with this name already. Choose another name, or say "replace": true if the person agrees.' ]
+    str mine = m.own path
+    bool ok = s.save_file mine
+    sys.free mine
+    if [not ok] [ = no 'The project could not be saved there.' ]
+    json.start []
+    json.object ''
+    json.text 'saved', s.file
+    json.end []
+    = answer []
+]
+fn import_file [int args] bool [
+    if [not given args, 'file'] [ = no 'Give the full path of the file.' ]
+    str path = words_of args, 'file'
+    if [s.is_animation path] [
+        if [str.at path, 0 ne 47] [ = no 'Give the full path of the file, starting with /.' ]
+        # Reading it ends the life of `args`.
+        str mine = m.own path
+        int c = s.import_animation mine
+        sys.free mine
+        if [c lt 0] [ = no s.notice ]
+        if [not s.has_comp []] [ s.open_comp c ]
+        = get_project []
+    ]
+    int a = find_file args
+    if [a lt 0] [ = false ]
+    = get_project []
+]
+
+str label = ''
+fn carry_out [str name, int args] bool [
+    label = 'Change'
+    if [str.eq name, 'get_project'] [ = get_project [] ]
+    if [str.eq name, 'get_composition'] [ = get_composition args ]
+    if [str.eq name, 'get_layer'] [ = get_layer args ]
+    if [str.eq name, 'find_effects'] [ = find_effects args ]
+    if [str.eq name, 'see_frame'] [ = see_frame args ]
+    if [str.eq name, 'show'] [ = show args ]
+    if [str.eq name, 'undo'] [ = undo args ]
+    if [str.eq name, 'open_project'] [ = open_project args ]
+    if [str.eq name, 'save_project'] [ = save_project args ]
+    if [str.eq name, 'new_composition'] [ label = 'New composition' = new_composition args ]
+    if [str.eq name, 'set_composition'] [ label = 'Composition settings' = set_composition args ]
+    if [str.eq name, 'add_layer'] [ label = 'Add layer' = add_layer args ]
+    if [str.eq name, 'set_layer'] [ label = 'Change layer' = set_layer args ]
+    if [str.eq name, 'set_properties'] [ label = 'Change properties' = set_properties args ]
+    if [str.eq name, 'animate'] [ label = 'Animate' = animate args ]
+    if [str.eq name, 'stop_animating'] [ label = 'Stop animating' = stop_animating args ]
+    if [str.eq name, 'set_expression'] [ label = 'Expression' = set_expression args ]
+    if [str.eq name, 'add_part'] [ label = 'Add effect' = add_part args ]
+    if [str.eq name, 'apply_preset'] [ label = 'Apply preset' = apply_preset args ]
+    if [str.eq name, 'remove'] [ label = 'Remove' = remove args ]
+    if [str.eq name, 'duplicate_layer'] [ label = 'Duplicate layer' = duplicate_layer args ]
+    if [str.eq name, 'precompose'] [ label = 'Put in a composition' = precompose args ]
+    if [str.eq name, 'import_file'] [ label = 'Import' = import_file args ]
+    if [str.eq name, 'export'] [ = export_video args ]
+    if [str.eq name, 'track_motion'] [ label = 'Track' = track_motion args ]
+    if [str.eq name, 'steady_shot'] [ label = 'Steady the shot' = steady_shot args ]
+    = no_about 'There is no tool named ', name, '.'
+]
+
+# How many steps there were before, and when a tool began to wait.
+int steps = 0
+int before = 0
+# Makes one step out of what was done, or takes it all back.
+fn close [] int [
+    if [plain] [ = 0 ]
+    if [failed] [
+        s.done label, 0
+        = s.take_back [s.steps_made sub steps]
+    ]
+    s.done label, 0
+    = s.join_steps [s.steps_done [] sub [s.steps_made sub steps]], label
+]
+
+# Carries out a tool. True when the answer is there already.
+pub fn call [str name, int args] bool [
+    none = 0 sub 1
+    failed = false
+    plain = false
+    if [picture] [ bytes.free picture ]
+    picture = null
+    waiting = w_nothing
+    key_limit = 40
+    # What the person has not finished stays a step of its own.
+    s.done 'Change', 0
+    steps = s.steps_made
+    tell ''
+    carry_out name, args
+    if [waiting ne w_nothing and not failed] [
+        if [not plain] [ s.done label, 0 ]
+        before = s.steps_made
+        = false
+    ]
+    waiting = w_nothing
+    close []
+    = true
+]
+# Asks again after a call that needs time.
+pub fn ready [] bool [
+    # The person went on working: that is not part of this.
+    if [s.steps_made ne before] [ steps = s.steps_made ]
+    bool over = true
+    if [waiting eq w_picture] [ over = picture_ready [] ]
+    if [waiting eq w_export] [ over = export_ready [] ]
+    if [waiting eq w_track] [ over = track_ready [] ]
+    if [waiting eq w_calm] [ over = calm_ready [] ]
+    before = s.steps_made
+    if [not over] [ = false ]
+    close []
+    = true
+]
+# Is a tracking of ours going on? Then the window leaves it to us.
+pub fn tracks [] bool [ = waiting eq w_track ]
+pub fn progress [] int [
+    if [waiting eq w_export] [ = export.done ]
+    if [waiting eq w_track] [ = track.done ]
+    if [waiting eq w_calm] [ = calm.done ]
+    = 0
+]
+pub fn progress_all [] int [
+    if [waiting eq w_export] [ = export.total ]
+    if [waiting eq w_track] [ = track.total ]
+    if [waiting eq w_calm] [ = calm.total ]
+    = 0
+]
+# Gives up on what is still going on. What was tracked so far stays.
+pub fn drop [] int [
+    int was = waiting
+    waiting = w_nothing
+    if [was eq w_picture] [ glance.stop [] ]
+    if [was eq w_export] [ export.cancel [] ]
+    if [was eq w_calm] [ calm.abandon [] ]
+    if [was eq w_track] [
+        track.stop []
+        close []
+    ]
+    = 0
+]
+
+# The answer the way MCP wants it. The caller frees it.
+pub fn result [] str [
+    json.start []
+    json.object ''
+    json.list 'content'
+    json.object ''
+    json.text 'type', 'text'
+    json.text 'text', said
+    json.end []
+    if [picture and not failed] [
+        json.object ''
+        json.text 'type', 'image'
+        json.data 'data', picture, picture_len
+        json.text 'mimeType', 'image/png'
+        json.end []
+    ]
+    json.end []
+    json.flag 'isError', failed
+    json.end []
+    = json.finish []
+]

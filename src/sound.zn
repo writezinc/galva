@@ -1,0 +1,222 @@
+# The sound of a composition: every layer that can be heard, at its place,
+# speed, level and pan, and compositions inside it, added up.
+use './model.zn' as m
+use './value.zn' as value
+use './media.zn' as media
+extern fn exp [float x] float
+extern fn floor [float x] float
+
+int rate = 48000
+# Levels and times are worked out this often and are straight in between.
+int block = 480
+ptr float left_sum = null
+ptr float right_sum = null
+
+# From decibels to a factor. The lowest level is silence.
+fn factor [float db] float [
+    if [db le [0.0 sub 95.99]] [ = 0.0 ]
+    = exp [db mul 0.11512925464970229]
+]
+
+fn low_half [int v] int [
+    v = v band 65535
+    if [v ge 32768] [ = v sub 65536 ]
+    = v
+]
+
+# The layer's level at its own time, for one side: 0 left, 1 right.
+fn gain [int l, float own, int side] float [
+    int none = 0 sub 1
+    float g = factor [value.of l, none, 'level', own]
+    float pan = [value.of l, none, 'pan', own] div 100.0
+    if [side eq 0 and pan gt 0.0] [ = g mul [1.0 sub pan] ]
+    if [side eq 1 and pan lt 0.0] [ = g mul [1.0 add pan] ]
+    = g
+]
+
+# Seconds into what the layer plays.
+fn heard_at [int l, float own, float fps] float [
+    if [m.layers[l].remap] [ = value.of l, [0 sub 1], 'remap', own ]
+    = own div fps
+]
+
+# Adds n samples. Time goes from t0 to t1, seconds of this composition, and
+# the levels from (l0, r0) to (l1, r1).
+fn add_comp [int c, float t0, float t1, int n, float l0, float r0, float l1, float r1, int inside] bool [
+    float fps = m.comps[c].fps
+    bool solo = false
+    bool any = false
+    int k = 0
+    while [k lt m.comps[c].count] [
+        if [m.layers[m.comps[c].order[k]].solo] [ solo = true ]
+        k = k add 1
+    ]
+    k = 0
+    while [k lt m.comps[c].count] [
+        int l = m.comps[c].order[k]
+        k = k add 1
+        int kind = m.layers[l].kind
+        int a = m.layers[l].asset
+        if [kind ne m.l_audio and kind ne m.l_video and kind ne m.l_comp] [ continue ]
+        if [not m.layers[l].audible or a lt 0] [ continue ]
+        if [solo and not m.layers[l].solo] [ continue ]
+        float first = m.layers[l].first div fps
+        float last = m.layers[l].last div fps
+        if [[t0 lt first and t1 lt first] or [t0 ge last and t1 ge last]] [ continue ]
+        if [kind ne m.l_comp] [ if [not m.assets[a].sound] [ continue ] ]
+        float own0 = m.to_layer l, [t0 mul fps]
+        float own1 = m.to_layer l, [t1 mul fps]
+        float s0 = heard_at l, own0, fps
+        float s1 = heard_at l, own1, fps
+        float gl0 = l0 mul gain l, own0, 0
+        float gr0 = r0 mul gain l, own0, 1
+        float gl1 = l1 mul gain l, own1, 0
+        float gr1 = r1 mul gain l, own1, 1
+        if [gl0 le 0.0 and gr0 le 0.0 and gl1 le 0.0 and gr1 le 0.0] [ continue ]
+        # Standing still makes no sound.
+        if [s0 eq s1] [ continue ]
+        # Only the part of the block where the layer is there.
+        int from = 0
+        int end = n
+        float step = [t1 sub t0] div n
+        if [step gt 0.0] [
+            if [t0 lt first] [ from = first_at [[first sub t0] div step], n ]
+            if [t1 gt last] [ end = first_at [[last sub t0] div step], n ]
+        ]
+        if [step lt 0.0] [
+            if [t0 ge last] [ from = first_at [[last sub t0] div step], n ]
+            if [t1 lt first] [ end = first_at [[first sub t0] div step], n ]
+        ]
+        if [from ge end] [ continue ]
+        if [kind eq m.l_comp] [
+            if [inside gt 20] [ continue ]
+            if [from gt 0 or end lt n] [
+                add_part a, from, end, n, s0, s1, gl0, gr0, gl1, gr1, inside
+                any = true
+            ] else [ if [add_comp a, s0, s1, n, gl0, gr0, gl1, gr1, [inside add 1]] [ any = true ] ]
+        ] else [
+            add_samples a, from, end, n, s0, s1, gl0, gr0, gl1, gr1
+            any = true
+        ]
+    ]
+    = any
+]
+
+fn first_at [float x, int n] int [
+    float i = 0.0 sub floor [0.0 sub [x sub 0.000001]]
+    if [i lt 0.0] [ = 0 ]
+    if [i gt n] [ = n ]
+    = i as int
+]
+
+# How far the sums are shifted, for a composition that starts in a block.
+int offset = 0
+
+fn add_part [int c, int from, int end, int n, float s0, float s1, float gl0, float gr0, float gl1, float gr1, int inside] int [
+    float a = from div [n mul 1.0]
+    float b = end div [n mul 1.0]
+    offset = offset add from
+    add_comp c, [s0 add [[s1 sub s0] mul a]], [s0 add [[s1 sub s0] mul b]], [end sub from], [gl0 add [[gl1 sub gl0] mul a]], [gr0 add [[gr1 sub gr0] mul a]], [gl0 add [[gl1 sub gl0] mul b]], [gr0 add [[gr1 sub gr0] mul b]], [inside add 1]
+    offset = offset sub from
+    = 0
+]
+
+fn add_samples [int asset, int from, int end, int n, float s0, float s1, float gl0, float gr0, float gl1, float gr1] int [
+    ptr int data = media.samples asset
+    int count = media.sample_count asset
+    if [not data or count lt 2] [ = 0 ]
+    float place = s0 mul rate
+    float step = [s1 sub s0] mul rate div n
+    float gl = gl0
+    float gr = gr0
+    float dl = [gl1 sub gl0] div n
+    float dr = [gr1 sub gr0] div n
+    place = place add [step mul from]
+    gl = gl add [dl mul from]
+    gr = gr add [dr mul from]
+    ptr float left = left_sum
+    ptr float right = right_sum
+    int i = from
+    int limit = count sub 1
+    while [i lt end] [
+        # A hair forward, so that whole places stay whole.
+        float p = place add 0.0000001
+        if [p ge 0.0 and p lt limit] [
+            int at = p as int
+            float u = p sub at
+            if [u lt 0.000001] [ u = 0.0 ]
+            int one = data[at]
+            int two = data[at add 1]
+            float a = low_half one
+            float b = low_half two
+            left[offset add i] = left[offset add i] add [[a add [[b sub a] mul u]] mul gl]
+            a = one shr 16
+            b = two shr 16
+            right[offset add i] = right[offset add i] add [[a add [[b sub a] mul u]] mul gr]
+        ]
+        place = place add step
+        gl = gl add dl
+        gr = gr add dr
+        i = i add 1
+    ]
+    = 0
+]
+
+# Loud sums are bent back instead of cut off.
+fn soft [float x] int [
+    float edge = 29491.0
+    float room = 3276.0
+    if [x gt edge] [ x = edge add [room mul [1.0 sub exp [[edge sub x] div room]]] ]
+    if [x lt [0.0 sub edge]] [ x = 0.0 sub edge sub [room mul [1.0 sub exp [[edge add x] div room]]] ]
+    = [floor [x add 0.5]] as int
+]
+
+# Fills `out` with `count` samples of a composition, 48000 a second, the left
+# side in the low 16 bits and the right side in the high ones. Returns 1 when
+# something may be heard, 0 for silence.
+pub fn mix [int comp, int first_sample, int count, ptr int out] int [
+    if [not left_sum] [
+        left_sum = sys.alloc block
+        right_sum = sys.alloc block
+    ]
+    int any = 0
+    int done = 0
+    bool there = comp ge 0 and comp lt m.comp_count
+    if [there] [ there = m.comps[comp].used ]
+    value.hold []
+    while [done lt count] [
+        int n = m.low block, [count sub done]
+        int i = 0
+        while [i lt n] [
+            left_sum[i] = 0.0
+            right_sum[i] = 0.0
+            i = i add 1
+        ]
+        offset = 0
+        bool heard = false
+        if [there] [
+            float t0 = [first_sample add done] div 48000.0
+            float t1 = [first_sample add done add n] div 48000.0
+            heard = add_comp comp, t0, t1, n, 1.0, 1.0, 1.0, 1.0, 0
+        ]
+        if [heard] [
+            any = 1
+            i = 0
+            while [i lt n] [
+                int a = soft left_sum[i]
+                int b = soft right_sum[i]
+                out[done add i] = [b shl 16] bor [a band 65535]
+                i = i add 1
+            ]
+        ] else [
+            i = 0
+            while [i lt n] [
+                out[done add i] = 0
+                i = i add 1
+            ]
+        ]
+        done = done add n
+    ]
+    value.release []
+    = any
+]

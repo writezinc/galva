@@ -1,0 +1,274 @@
+# Hello Galva: a poster of letters that never stands still. Red, black and paper,
+# one heavy typeface, everything on the beat of 120 a minute. 9 seconds.
+use './model.zn' as m
+use './demo_kit.zn' as d
+extern fn cos [float x] float
+extern fn sin [float x] float
+extern fn tan [float x] float
+
+int red = 0
+int ink = 1
+int paper = 2
+fn dye [int l, int part, str key, int which] int [
+    if [which eq red] [ = d.dye l, part, key, 255, 59, 20 ]
+    if [which eq ink] [ = d.dye l, part, key, 18, 17, 16 ]
+    = d.dye l, part, key, 243, 235, 221
+]
+
+# Words that fill a box: size and place of the letters come from the box.
+# `wide` is their width in ems, Anton's capitals are 0.86 high.
+float size = 1000.0
+fn letters [str text, str name, float from, float to, int color] int [
+    int l = d.words text, name, from, to, size, 3
+    d.face l, 'Anton', 3
+    dye l, d.own, 'fill', color
+    = l
+]
+fn fit [float room, float ems] float [
+    if [room lt 1.0] [ = 0.0 ]
+    = room div [ems mul size] mul 100.0
+]
+
+# 1. Five columns share the width of the picture. On every beat another letter
+# takes what the rest gives.
+int steps = 8
+# How much everybody has, step after step: five columns or four rows.
+ptr float parts = null
+int filled = 0
+# When each step begins.
+ptr float times = null
+int timed = 0
+fn part [float x] int [
+    if [not parts] [ parts = sys.alloc 64 ]
+    parts[filled] = x
+    filled = filled add 1
+    = filled
+]
+fn at [float t] int [
+    if [not times] [ times = sys.alloc 16 ]
+    times[timed] = t
+    timed = timed add 1
+    = timed
+]
+fn five [float t, float a, float b, float x, float y, float z] int [
+    at t
+    part a
+    part b
+    part x
+    part y
+    = part z
+]
+fn four [float t, float a, float b, float x, float y] int [
+    at t
+    part a
+    part b
+    part x
+    = part y
+]
+float height = 1080.0
+fn column [int i, str letter, float ems, float off, int back, int front, float end] int [
+    int box = d.layer m.l_shape, [match i [ is 0 [ 'Column G' ] is 1 [ 'Column A' ] is 2 [ 'Column L' ] is 3 [ 'Column V' ] else [ 'Column A' ] ]], 0.0, [end add 0.7]
+    d.place box, 0.0, 0.0
+    int p = d.shape box, 'rect'
+    dye box, p, 'fill', back
+    int l = letters letter, letter, 0.0, [end add 0.7], front
+    d.hang l, box
+    d.place l, 0.0, [height mul 0.93]
+    # The middle of the letter itself, not of the room a line of text gives it.
+    d.set l, d.own, 'anchor', [off mul size], 0.0, 0.0
+    int k = 0
+    while [k add 1 lt steps] [
+        # The way of this step: from what it was to what it becomes.
+        float x0 = 0.0
+        float x1 = 0.0
+        int j = 0
+        while [j lt i] [
+            x0 = x0 add parts[k mul 5 add j]
+            x1 = x1 add parts[k mul 5 add 5 add j]
+            j = j add 1
+        ]
+        float w0 = parts[k mul 5 add i]
+        float w1 = parts[k mul 5 add 5 add i]
+        x0 = x0 add [w0 div 2.0]
+        x1 = x1 add [w1 div 2.0]
+        float t0 = times[k add 1]
+        float t1 = t0 add 0.36
+        if [w0 ne w1 or x0 ne x1 or k eq 0] [
+            # A hair wider than its place, so no gap opens between two.
+            d.go2 box, p, 'size', t0, [w0 add 2.0], height, t1, [w1 add 2.0], height, d.fast
+            d.go2 box, p, 'position', t0, x0, [height div 2.0], t1, x1, [height div 2.0], d.fast
+            d.go2 l, d.own, 'position', t0, x0, [height mul 0.93], t1, x1, [height mul 0.93], d.fast
+            float tall = height mul 0.86 div [0.86 mul size] mul 100.0
+            d.go2 l, d.own, 'scale', t0, [fit [w0 sub 36.0], ems], tall, t1, [fit [w1 sub 36.0], ems], tall, d.fast
+        ]
+        k = k add 1
+    ]
+    # Out through the roof, one after the other.
+    float away = end add [i mul 0.06]
+    d.go2 box, d.own, 'position', away, 0.0, 0.0, [away add 0.4], 0.0, [d.minus height], d.leave
+    = box
+]
+
+fn columns [] int [
+    filled = 0
+    timed = 0
+    five 0.0, 1920.0, 0.0, 0.0, 0.0, 0.0
+    five 0.1, 1000.0, 920.0, 0.0, 0.0, 0.0
+    five 0.6, 240.0, 420.0, 1260.0, 0.0, 0.0
+    five 1.1, 190.0, 200.0, 370.0, 1160.0, 0.0
+    five 1.6, 170.0, 170.0, 170.0, 290.0, 1120.0
+    five 2.1, 1160.0, 190.0, 190.0, 190.0, 190.0
+    five 2.6, 190.0, 190.0, 1160.0, 190.0, 190.0
+    five 3.1, 384.0, 384.0, 384.0, 384.0, 384.0
+    float end = 3.65
+    column 4, 'A', 0.456, 0.0005, ink, red, end
+    column 3, 'V', 0.447, 0.0, paper, ink, end
+    column 2, 'L', 0.349, 0.014, red, paper, end
+    column 1, 'A', 0.456, 0.0005, ink, paper, end
+    column 0, 'G', 0.426, 0.0015, red, ink, end
+    = 0
+]
+
+# 2. A drum of words turns in space, a step on every beat.
+int slats = 14
+fn slat [int which] int [
+    float wide = 3000.0
+    int home = d.c
+    int made = d.comp_of [match which [ is 0 [ 'Slat, paper' ] is 1 [ 'Slat, black' ] else [ 'Slat, red' ] ]], 3000, 300, 60.0, 9.0
+    dye [d.sheet 'Ground', 0.0, 9.0, 0, 0, 0], d.own, 'color', [match which [ is 0 [ paper ] is 1 [ ink ] else [ red ] ]]
+    str text = match which [
+        is 0 [ 'MOVE IT MOVE IT MOVE IT MOVE IT MOVE IT' ]
+        is 1 [ 'FRAME BY FRAME BY FRAME BY FRAME BY FRAME' ]
+        else [ 'LOUDER LOUDER LOUDER LOUDER LOUDER LOUDER' ]
+    ]
+    int l = d.words text, 'Words', 0.0, 9.0, 296.0, 3
+    d.face l, 'Anton', 3
+    dye l, d.own, 'fill', [match which [ is 0 [ ink ] is 1 [ paper ] else [ ink ] ]]
+    # The rows slide against each other.
+    float way = 260.0
+    if [which eq 1] [ way = d.minus 300.0 ]
+    d.go2 l, d.own, 'position', 3.4, [wide div 2.0 sub way], 277.0, 7.0, [wide div 2.0 add way], 277.0, d.linear
+    d.c = home
+    = made
+]
+fn drum [] int [
+    int home = d.c
+    arr int 3 kinds = [0, 0, 0]
+    int i = 0
+    while [i lt 3] [
+        kinds[i] = slat i
+        i = i add 1
+    ]
+    d.c = home
+    float from = 3.5
+    float to = 6.7
+    int cam = d.layer m.l_camera, 'Camera', from, to
+    float zoom = m.props[m.prop cam, d.own, 'zoom'].v[0]
+    d.go3 cam, d.own, 'position', from, 960.0, 540.0, [d.minus zoom add 900.0], 4.5, 960.0, 540.0, [d.minus zoom sub 60.0], d.gentle
+    d.go3 cam, d.own, 'position', 6.1, 960.0, 540.0, [d.minus zoom sub 60.0], 6.6, 960.0, 540.0, [d.minus zoom add 1060.0], d.leave
+    d.go cam, d.own, 'rotation', from, [d.minus 24.0], 4.5, 11.0, d.gentle
+    d.go cam, d.own, 'rotation', 4.5, 11.0, 6.1, [d.minus 11.0], d.easy
+    d.go cam, d.own, 'rotation', 6.1, [d.minus 11.0], 6.6, 0.0, d.leave
+
+    int lamp = d.layer m.l_light, 'Lamp', from, to
+    d.deep lamp, 960.0, [d.minus 500.0], [d.minus 1500.0]
+    d.one lamp, d.own, 'intensity', 78.0
+    d.one lamp, d.own, 'shadows', 0.0
+    int all = d.layer m.l_light, 'Everywhere', from, to
+    d.one all, d.own, 'kind', 3.0
+    d.one all, d.own, 'intensity', 42.0
+
+    float each = 360.0 div slats
+    float radius = 560.0
+    # As high as the side of a drum with so many sides.
+    float high = 2.0 mul radius mul [tan [each mul 0.0087266463]] add 1.0
+    int hub = d.layer m.l_null, 'Drum', from, to
+    d.deep hub, 960.0, 540.0, [radius sub 60.0]
+    float t = from
+    float turn = 0.0
+    while [t lt [to sub 0.3]] [
+        d.go hub, d.own, 'rotation_x', t, turn, [t add 0.42], [turn sub [each mul 3.0]], d.fast
+        turn = turn sub [each mul 3.0]
+        t = t add 0.5
+    ]
+    i = 0
+    while [i lt slats] [
+        int which = i mod 2
+        if [i mod 7 eq 3] [ which = 2 ]
+        int l = d.nested kinds[which], 'Slat', from, to
+        float a = i mul each mul 0.0174532925
+        d.hang l, hub
+        d.deep l, 0.0, [radius mul [sin a]], [d.minus radius mul [cos a]]
+        d.one l, d.own, 'rotation_x', [i mul each]
+        d.set l, d.own, 'scale', [high div 3.0], [high div 3.0], 100.0
+        d.one l, d.own, 'specular', 0.0
+        i = i add 1
+    ]
+    = 0
+]
+
+# 3. The same game with rows, until the sentence stands.
+fn row [int i, str text, str name, float ems, int count, int back, int front, float from, float to] int [
+    int box = d.layer m.l_shape, 'Row', from, to
+    d.place box, 960.0, 0.0
+    int p = d.shape box, 'rect'
+    dye box, p, 'fill', back
+    int l = letters text, name, from, to, front
+    d.hang l, box
+    int k = 0
+    while [k add 1 lt count] [
+        float y0 = 0.0
+        float y1 = 0.0
+        int j = 0
+        while [j lt i] [
+            y0 = y0 add parts[k mul 4 add j]
+            y1 = y1 add parts[k mul 4 add 4 add j]
+            j = j add 1
+        ]
+        float h0 = parts[k mul 4 add i]
+        float h1 = parts[k mul 4 add 4 add i]
+        float t0 = times[k add 1]
+        float t1 = t0 add 0.36
+        if [h0 ne h1 or y0 ne y1 or k eq 0] [
+            d.go2 box, p, 'size', t0, 1920.0, [h0 add 2.0], t1, 1920.0, [h1 add 2.0], d.fast
+            d.go2 box, p, 'position', t0, 0.0, [y0 add [h0 div 2.0]], t1, 0.0, [y1 add [h1 div 2.0]], d.fast
+            float wide = fit 1860.0, ems
+            float gap0 = 18.0
+            float gap1 = 18.0
+            if [h0 lt 40.0] [ gap0 = h0 div 2.0 ]
+            if [h1 lt 40.0] [ gap1 = h1 div 2.0 ]
+            d.go2 l, d.own, 'scale', t0, wide, [fit [h0 sub gap0 sub gap0], 0.862], t1, wide, [fit [h1 sub gap1 sub gap1], 0.862], d.fast
+            d.go2 l, d.own, 'position', t0, 0.0, [y0 add h0 sub gap0], t1, 0.0, [y1 add h1 sub gap1], d.fast
+        ]
+        k = k add 1
+    ]
+    = box
+]
+fn sentence [] int [
+    filled = 0
+    timed = 0
+    four 6.55, 1080.0, 0.0, 0.0, 0.0
+    four 6.6, 360.0, 720.0, 0.0, 0.0
+    four 7.1, 150.0, 220.0, 710.0, 0.0
+    four 7.6, 120.0, 130.0, 170.0, 660.0
+    four 8.1, 560.0, 130.0, 130.0, 260.0
+    four 8.6, 300.0, 210.0, 210.0, 360.0
+    float from = 6.55
+    float to = 10.0
+    row 3, 'KEYFRAME', 'KEYFRAME', 3.80, 6, red, ink, from, to
+    row 2, 'IS A', 'IS A', 1.37, 6, ink, paper, from, to
+    row 1, 'YOU SEE', 'YOU SEE', 2.91, 6, paper, red, from, to
+    row 0, 'EVERYTHING', 'EVERYTHING', 4.27, 6, ink, paper, from, to
+    = 0
+]
+
+pub fn build [] int [
+    int main = d.comp_of 'Hello Galva', 1920, 1080, 60.0, 10.0
+    dye [d.sheet 'Ground', 0.0, 10.0, 0, 0, 0], d.own, 'color', red
+    drum []
+    d.c = main
+    sentence []
+    columns []
+    m.main_comp = main
+    = main
+]

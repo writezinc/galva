@@ -1,0 +1,226 @@
+# Everything Galva can be told to do, with its keys. The menus, the command
+# palette, the list of shortcuts and the keyboard all read this table; main.zn
+# carries a command out by its name.
+
+pub struct Command [
+    pub str name
+    # The menu it is in, and '-' in front of the label starts a new group there.
+    pub str menu
+    pub str label
+    pub str keys
+    # Other keys for the same thing, for desktops and keyboards that lack the
+    # first ones. Not shown.
+    pub str also
+    pub bool gap
+]
+
+pub ptr Command list = null
+pub int count = 0
+str menu = ''
+bool gap = false
+
+fn add [str name, str label, str keys, str also] int [
+    list[count] = Command [name, menu, label, keys, also, gap]
+    count = count add 1
+    gap = false
+    = 0
+]
+fn group [] int [
+    gap = true
+    = 0
+]
+fn into [str label] int [
+    menu = label
+    gap = false
+    = 0
+]
+
+pub str menus = 'File,Edit,Composition,Layer,Animation,View,Help'
+
+pub fn init [] int [
+    if [count gt 0] [ = 0 ]
+    list = sys.alloc 256
+    into 'File'
+    add 'new', 'New project', 'Ctrl+Alt+N', ''
+    add 'open', 'Open…', 'Ctrl+O', ''
+    add 'recent', 'Open recent', '', ''
+    group []
+    add 'save', 'Save', 'Ctrl+S', ''
+    add 'save-as', 'Save as…', 'Ctrl+Shift+S', ''
+    group []
+    add 'import', 'Import…', 'Ctrl+I', ''
+    add 'export', 'Export…', 'Ctrl+M', 'Ctrl+E'
+    add 'export-frame', 'Export this frame…', 'Ctrl+Alt+S', ''
+    group []
+    add 'settings', 'Settings…', 'Ctrl+,', ''
+    add 'quit', 'Quit', 'Ctrl+Q', ''
+
+    into 'Edit'
+    add 'undo', 'Undo', 'Ctrl+Z', ''
+    add 'redo', 'Redo', 'Ctrl+Shift+Z', 'Ctrl+Y'
+    group []
+    add 'cut', 'Cut', 'Ctrl+X', ''
+    add 'copy', 'Copy', 'Ctrl+C', ''
+    add 'paste', 'Paste', 'Ctrl+V', ''
+    add 'duplicate', 'Duplicate', 'Ctrl+D', ''
+    add 'split', 'Split layer', 'Ctrl+Shift+D', ''
+    add 'delete', 'Delete', 'Delete', 'Backspace'
+    group []
+    add 'select-all', 'Select all', 'Ctrl+A', ''
+    add 'select-none', 'Select nothing', 'Ctrl+Shift+A', 'F2'
+    group []
+    add 'palette', 'Find a command…', 'Ctrl+Space', 'Ctrl+P'
+
+    into 'Composition'
+    add 'new-comp', 'New composition…', 'Ctrl+N', ''
+    add 'comp-settings', 'Composition settings…', 'Ctrl+K', ''
+    group []
+    add 'play', 'Play or stop', 'Space', '0'
+    add 'loop', 'Loop', 'Ctrl+L', ''
+    add 'first', 'Go to start', 'Home', ''
+    add 'last', 'Go to end', 'End', ''
+    add 'prev-frame', 'Previous frame', 'Page Up', 'Ctrl+Left'
+    add 'next-frame', 'Next frame', 'Page Down', 'Ctrl+Right'
+    add 'prev-ten', '10 frames back', 'Shift+Page Up', 'Ctrl+Shift+Left'
+    add 'next-ten', '10 frames ahead', 'Shift+Page Down', 'Ctrl+Shift+Right'
+    add 'prev-key', 'Previous keyframe or marker', 'J', ''
+    add 'next-key', 'Next keyframe or marker', 'K', ''
+    add 'go-to', 'Go to time…', 'Alt+Shift+J', ''
+    group []
+    add 'work-first', 'Work area starts here', 'B', ''
+    add 'work-last', 'Work area ends here', 'N', ''
+    add 'work-layers', 'Work area to selected layers', 'Ctrl+Alt+B', ''
+    add 'trim-comp', 'Trim composition to work area', 'Ctrl+Shift+X', ''
+    group []
+    add 'add-marker', 'Add marker', 'Shift+8', 'Num *'
+    add 'edit-marker', 'Edit marker…', 'Alt+Shift+8', 'Alt+Num *'
+    add 'clear-markers', 'Remove all markers', '', ''
+
+    into 'Layer'
+    add 'add-text', 'New text', 'Ctrl+Alt+Shift+T', 'Ctrl+T'
+    add 'add-solid', 'New solid', 'Ctrl+Shift+Y', ''
+    add 'add-rect', 'New rectangle', '', ''
+    add 'add-ellipse', 'New ellipse', '', ''
+    add 'add-null', 'New null', 'Ctrl+Alt+Shift+Y', ''
+    add 'add-adjustment', 'New adjustment layer', 'Ctrl+Alt+Y', ''
+    add 'add-camera', 'New camera', 'Ctrl+Alt+Shift+C', ''
+    add 'add-light', 'New light', 'Ctrl+Alt+Shift+L', ''
+    group []
+    add 'precompose', 'Put in a composition…', 'Ctrl+Shift+C', ''
+    add 'rename', 'Rename', 'Enter', ''
+    add 'to-start', 'Move start to playhead', '[', ''
+    add 'to-end', 'Move end to playhead', ']', ''
+    add 'trim-start', 'Trim start to playhead', 'Alt+[', ''
+    add 'trim-end', 'Trim end to playhead', 'Alt+]', ''
+    add 'stretch', 'Time stretch…', '', ''
+    add 'remap', 'Time remap', 'Ctrl+Alt+R', ''
+    add 'freeze', 'Freeze this frame', '', ''
+    add 'backwards', 'Play backwards', '', ''
+    add 'text-path', 'Put text on a path', '', ''
+    group []
+    add 'up', 'Bring forward', 'Ctrl+]', 'Ctrl+Alt+Up'
+    add 'down', 'Send backward', 'Ctrl+[', 'Ctrl+Alt+Down'
+    add 'top', 'Bring to front', 'Ctrl+Shift+]', ''
+    add 'bottom', 'Send to back', 'Ctrl+Shift+[', ''
+    add 'select-up', 'Select the layer above', 'Ctrl+Up', ''
+    add 'select-down', 'Select the layer below', 'Ctrl+Down', ''
+    group []
+    add 'toggle-visible', 'Show or hide', 'Ctrl+Alt+Shift+V', 'Ctrl+H'
+    add 'toggle-lock', 'Lock or unlock', 'Ctrl+Shift+L', ''
+    add 'toggle-solo', 'Solo', 'Ctrl+Alt+Shift+S', ''
+    add 'toggle-three', '3D layer', '', ''
+    add 'toggle-blur', 'Motion blur', '', ''
+    add 'center', 'Center in composition', 'Ctrl+Home', ''
+    add 'fit', 'Fit to composition', 'Ctrl+Alt+F', ''
+    add 'anchor', 'Center anchor point', 'Ctrl+Alt+Home', ''
+
+    into 'Animation'
+    add 'ease', 'Easy ease', 'F9', ''
+    add 'ease-in', 'Ease in', 'Shift+F9', ''
+    add 'ease-out', 'Ease out', 'Ctrl+Shift+F9', ''
+    add 'linear', 'Linear', 'Alt+F9', ''
+    add 'hold', 'Hold', 'Ctrl+Alt+H', ''
+    add 'bounce', 'Bounce', '', ''
+    add 'spring', 'Spring', '', ''
+    add 'reverse', 'Reverse keyframes', '', ''
+    group []
+    add 'key-position', 'Position keyframe', 'Alt+Shift+P', ''
+    add 'key-scale', 'Scale keyframe', 'Alt+Shift+S', ''
+    add 'key-rotation', 'Rotation keyframe', 'Alt+Shift+R', ''
+    add 'key-opacity', 'Opacity keyframe', 'Alt+Shift+T', ''
+    group []
+    add 'track-point', 'New track point', 'Ctrl+Alt+T', ''
+    add 'track-forward', 'Track to the end', '', ''
+    add 'track-back', 'Track back to the start', '', ''
+    add 'track-use', 'Use tracking…', '', ''
+    add 'track-calm', 'Steady the shot…', '', ''
+    group []
+    add 'show-position', 'Show position', 'P', ''
+    add 'show-scale', 'Show scale', 'S', ''
+    add 'show-rotation', 'Show rotation', 'R', ''
+    add 'show-opacity', 'Show opacity', 'T', ''
+    add 'show-anchor', 'Show anchor point', 'A', ''
+    add 'show-animated', 'Show what is animated', 'U', ''
+    add 'show-changed', 'Show what was changed', 'Shift+U', ''
+    add 'show-effects', 'Show effects', 'E', ''
+    add 'show-masks', 'Show masks', 'M', ''
+    add 'show-audio', 'Show audio level', 'L', ''
+    add 'show-expressions', 'Show expressions', 'X', ''
+
+    into 'View'
+    add 'zoom-in', 'Zoom in', '.', ''
+    add 'zoom-out', 'Zoom out', ',', ''
+    add 'zoom-full', 'Actual size', '/', ''
+    add 'zoom-fit', 'Fit', 'Shift+/', 'Alt+/'
+    group []
+    add 'quality-auto', 'Preview: automatic', '', ''
+    add 'quality-full', 'Preview: full', 'Ctrl+J', ''
+    add 'quality-half', 'Preview: half', 'Ctrl+Shift+J', ''
+    add 'quality-quarter', 'Preview: quarter', 'Ctrl+Alt+Shift+J', ''
+    group []
+    add 'rulers', 'Rulers', 'Ctrl+R', ''
+    add 'graph', 'Graph editor', 'Shift+F3', 'G'
+    add 'columns', 'Switches or modes', 'F4', ''
+    add 'time-in', 'Zoom into time', '=', ''
+    add 'time-out', 'Zoom out of time', '-', ''
+    add 'time-fit', 'Show all of the time', ';', ''
+    add 'find-playhead', 'Find the playhead', 'D', ''
+    group []
+    add 'bigger', 'Bigger interface', 'Ctrl+=', ''
+    add 'smaller', 'Smaller interface', 'Ctrl+-', ''
+    add 'theme', 'Light or dark', '', ''
+    add 'fullscreen', 'Full screen', 'F11', ''
+
+    into 'Help'
+    add 'shortcuts', 'Keyboard shortcuts', 'F1', 'Ctrl+/'
+    add 'examples', 'Examples…', '', ''
+    add 'about', 'About Galva', '', ''
+
+    into 'Tools'
+    add 'tool-select', 'Select', 'V', ''
+    add 'tool-hand', 'Hand', 'H', ''
+    add 'tool-zoom', 'Zoom', 'Z', ''
+    add 'tool-rotate', 'Rotate', 'W', ''
+    add 'tool-anchor', 'Anchor point', 'Y', ''
+    add 'tool-shape', 'Shapes', 'Q', ''
+    add 'tool-pen', 'Pen', 'F', ''
+    add 'tool-text', 'Text', 'Ctrl+Shift+T', ''
+    add 'tool-camera', 'Camera', 'C', ''
+    = count
+]
+
+pub fn find [str name] int [
+    int i = 0
+    while [i lt count] [
+        if [str.eq list[i].name, name] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+# The keys of a command, for tips.
+pub fn keys [str name] str [
+    int i = find name
+    if [i lt 0] [ = '' ]
+    = list[i].keys
+]

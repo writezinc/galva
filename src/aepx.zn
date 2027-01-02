@@ -1,0 +1,334 @@
+# After Effects projects written as XML (.aepx), turned into the bytes of an
+# .aep, so aep.zn reads both. The XML says the same: an element is a chunk, its
+# bytes are in "bdata" as pairs of letters, and one with elements inside is a list.
+#
+#   <tdsb bdata="00000001"/>   a chunk
+#   <Layr> ... </Layr>         a list
+#   <string>Words</string>     a chunk "Utf8"
+#   <fileReference .../>       a chunk "alas", which holds JSON
+#
+# A broken file makes a shorter one, never more than there is room for.
+
+bytes from = null
+int size = 0
+bytes made = null
+int count = 0
+int room = 0
+
+# Where the lists that are open began.
+int deepest = 400
+ptr int began = null
+int depth = 0
+
+fn at [int i] int [
+    if [i lt 0 or i ge size] [ = 0 ]
+    = [bytes.at from, i] band 255
+]
+fn put [int one] int [
+    if [count lt room] [
+        bytes.set made, count, one
+        count = count add 1
+    ]
+    = 0
+]
+fn put_words [str text] int [
+    int n = str.len text
+    int i = 0
+    while [i lt n] [
+        put [str.at text, i]
+        i = i add 1
+    ]
+    = n
+]
+fn put_four [int n] int [
+    put [[n shr 24] band 255]
+    put [[n shr 16] band 255]
+    put [[n shr 8] band 255]
+    = put [n band 255]
+]
+
+fn is_blank [int ch] bool [ = ch eq 32 or ch eq 9 or ch eq 10 or ch eq 13 ]
+fn says [int i, str text] bool [
+    int n = str.len text
+    int k = 0
+    while [k lt n] [
+        if [[at [i add k]] ne [str.at text, k]] [ = false ]
+        k = k add 1
+    ]
+    = true
+]
+# The first place from `i` on that says this, or the end.
+fn seek [int i, str text] int [
+    int first = str.at text, 0
+    while [i lt size] [
+        if [[at i] eq first] [ if [says i, text] [ = i ] ]
+        i = i add 1
+    ]
+    = size
+]
+# The name that begins at `i` is this one, whole.
+fn named [int i, str text] bool [
+    if [not says i, text] [ = false ]
+    int ch = at [i add [str.len text]]
+    = is_blank ch or ch eq 62 or ch eq 47
+]
+
+# A name of four letters. Shorter ones end with spaces.
+fn put_name [int i] int [
+    int k = 0
+    bool over = false
+    while [k lt 4] [
+        int ch = at [i add k]
+        if [is_blank ch or ch eq 62 or ch eq 47 or ch eq 0] [ over = true ]
+        if [over] [ put 32 ] else [ put ch ]
+        k = k add 1
+    ]
+    = 0
+]
+# A chunk's size is known when it ends. They begin at even places.
+fn close [int start] int [
+    int n = count sub start sub 8
+    int end = count
+    count = start add 4
+    put_four n
+    count = end
+    if [[n band 1] eq 1] [ put 0 ]
+    = n
+]
+
+fn digit [int ch] int [
+    if [ch ge 48 and ch le 57] [ = ch sub 48 ]
+    if [ch ge 97 and ch le 102] [ = ch sub 87 ]
+    if [ch ge 65 and ch le 70] [ = ch sub 55 ]
+    = -1
+]
+fn put_pairs [int i, int end] int [
+    while [i add 1 lt end] [
+        int high = digit [at i]
+        int low = digit [at [i add 1]]
+        if [high lt 0 or low lt 0] [ break ]
+        put [high mul 16 add low]
+        i = i add 2
+    ]
+    = 0
+]
+fn put_letter [int n] int [
+    if [n lt 128] [ = put n ]
+    if [n lt 2048] [
+        put [192 add [n shr 6]]
+        = put [128 add [n band 63]]
+    ]
+    if [n lt 65536] [ put [224 add [n shr 12]] ]
+    else [
+        put [240 add [[n shr 18] band 7]]
+        put [128 add [[n shr 12] band 63]]
+    ]
+    put [128 add [[n shr 6] band 63]]
+    = put [128 add [n band 63]]
+]
+# &lt; and its like, and letters by their number.
+fn letter_of [int i, int end] int [
+    if [says i, '&lt;'] [ = 60 ]
+    if [says i, '&gt;'] [ = 62 ]
+    if [says i, '&amp;'] [ = 38 ]
+    if [says i, '&quot;'] [ = 34 ]
+    if [says i, '&apos;'] [ = 39 ]
+    if [not says i, '&#'] [ = -1 ]
+    i = i add 2
+    int base = 10
+    if [[at i] eq 120] [
+        base = 16
+        i = i add 1
+    ]
+    int n = 0
+    while [i lt end and [at i] ne 59] [
+        int one = digit [at i]
+        if [one lt 0 or one ge base or n gt 69631] [ = -1 ]
+        n = n mul base add one
+        i = i add 1
+    ]
+    if [n eq 0 or n gt 1114111] [ = -1 ]
+    = n
+]
+# Text as it is meant. With `quoted` it goes between the quotes of JSON.
+fn put_text [int i, int end, bool quoted] int [
+    while [i lt end] [
+        int ch = at i
+        int next = i add 1
+        if [ch eq 38] [
+            int real = letter_of i, end
+            if [real ge 0] [
+                ch = real
+                while [next lt end and [at next] ne 59] [ next = next add 1 ]
+                next = next add 1
+            ]
+        ] else [
+            if [says i, '<!\[CDATA['] [
+                next = seek i, ']]>'
+                if [next gt end] [ next = end ]
+                i = i add 9
+                while [i lt next] [
+                    put [at i]
+                    i = i add 1
+                ]
+                i = next add 3
+                continue
+            ]
+        ]
+        if [quoted and [ch eq 34 or ch eq 92]] [ put 92 ]
+        if [ch ge 128 and next eq i add 1] [ put ch ] else [ put_letter ch ]
+        i = next
+    ]
+    = 0
+]
+
+# Where the element that begins at `i` closes its first tag. Quotes may hold >.
+fn tag_end [int i] int [
+    int quote = 0
+    while [i lt size] [
+        int ch = at i
+        if [quote gt 0] [ if [ch eq quote] [ quote = 0 ] ]
+        else [
+            if [ch eq 34 or ch eq 39] [ quote = ch ]
+            if [ch eq 62] [ = i ]
+        ]
+        i = i add 1
+    ]
+    = size
+]
+# Where an attribute's words begin, or -1. They end at `value_end`.
+int value_end = 0
+fn value_of [int i, int end, str name] int [
+    int n = str.len name
+    int quote = 0
+    while [i add n add 2 lt end] [
+        int ch = at i
+        if [quote gt 0] [ if [ch eq quote] [ quote = 0 ] ]
+        else [
+            if [ch eq 34 or ch eq 39] [ quote = ch ]
+            if [is_blank ch and [says [i add 1], name] and [at [i add 1 add n]] eq 61] [
+                int start = i add n add 3
+                value_end = start
+                while [value_end lt end and [at value_end] ne [at [start sub 1]]] [ value_end = value_end add 1 ]
+                = start
+            ]
+        ]
+        i = i add 1
+    ]
+    = -1
+]
+
+# These hold their words in themselves instead of being lists.
+fn is_plain [int i] bool [ = named i, 'tdsn' or [named i, 'fnam'] or [named i, 'pdnm'] ]
+
+# One element that begins at `i` with its name. Returns where to go on.
+fn element [int i] int [
+    int end = tag_end i
+    bool shut = [at [end sub 1]] eq 47
+    int start = count
+    if [named i, 'string'] [
+        put_words 'Utf8'
+        put_four 0
+        int to = end
+        if [not shut] [
+            to = seek end, '</string'
+            put_text [end add 1], to, false
+            to = tag_end to
+        ]
+        close start
+        = to add 1
+    ]
+    if [named i, 'fileReference'] [
+        put_words 'alas'
+        put_four 0
+        put_words '{"fullpath":"'
+        int value = value_of i, end, 'fullpath'
+        if [value ge 0] [ put_text value, value_end, true ]
+        put_words '"}'
+        close start
+        if [shut] [ = end add 1 ]
+        = [tag_end [seek end, '</fileReference']] add 1
+    ]
+    int value = value_of i, end, 'bdata'
+    # The looks of a text are bytes, but in a list.
+    bool looks = named i, 'btdk'
+    bool plain = value ge 0 and not looks or [is_plain i]
+    if [depth eq 0] [ put_words 'RIFX' ]
+    else [ if [plain] [ put_name i ] else [ put_words 'LIST' ] ]
+    put_four 0
+    if [depth eq 0] [ put_words 'Egg!' ]
+    else [ if [not plain] [ put_name i ] ]
+    if [value ge 0] [ put_pairs value, value_end ]
+    if [shut] [ close start ]
+    else [
+        if [depth lt deepest] [ began[depth] = start ]
+        depth = depth add 1
+    ]
+    = end add 1
+]
+
+pub fn is_xml [bytes file, int n] bool [
+    from = file
+    size = n
+    int i = 0
+    if [[at 0] eq 239] [ i = 3 ]
+    while [i lt n and [is_blank [at i]]] [ i = i add 1 ]
+    = [at i] eq 60
+]
+
+# The same project as an .aep, which the caller frees, or null. Its size is in
+# `length`.
+pub int length = 0
+pub fn turn [bytes file, int n] bytes [
+    from = file
+    size = n
+    # Nothing takes more than twice its room in the XML.
+    room = n mul 2 add 64
+    if [n lt 0 or n gt 1000000000] [ = null ]
+    made = bytes.alloc room
+    count = 0
+    depth = 0
+    if [not began] [ began = sys.alloc deepest ]
+    int i = seek 0, '<AfterEffectsProject'
+    while [i lt n] [
+        if [[at i] ne 60] [
+            i = i add 1
+            continue
+        ]
+        i = i add 1
+        int ch = at i
+        if [ch eq 47] [
+            if [depth eq 0] [ break ]
+            depth = depth sub 1
+            if [depth lt deepest] [ close began[depth] ]
+            if [depth eq 0] [ break ]
+            i = [tag_end i] add 1
+            continue
+        ]
+        if [ch eq 33] [
+            if [says i, '!--'] [ i = seek i, '-->' ]
+            else [ if [says i, '!\[CDATA['] [ i = seek i, ']]>' ] else [ i = tag_end i ] ]
+            continue
+        ]
+        if [ch eq 63] [
+            i = seek i, '?>'
+            continue
+        ]
+        i = element i
+        if [depth gt deepest] [ break ]
+    ]
+    # What a cut off file left open ends here.
+    while [depth gt 0] [
+        depth = depth sub 1
+        if [depth lt deepest] [ close began[depth] ]
+    ]
+    from = null
+    length = count
+    bytes result = made
+    made = null
+    if [count lt 12] [
+        bytes.free result
+        = null
+    ]
+    = result
+]

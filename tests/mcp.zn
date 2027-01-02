@@ -1,0 +1,248 @@
+# Working in Galva through `galva mcp`, from the outside: this program starts
+# itself once more as the server and talks to it, first without a window and
+# then with this process as the window.
+use '../src/model.zn' as m
+use '../src/session.zn' as s
+use '../src/render.zn' as render
+use '../src/type.zn' as type
+use '../src/shared.zn' as sh
+use '../src/wire.zn' as wire
+use '../src/json.zn' as json
+use '../src/tools.zn' as tools
+use '../src/mcp.zn' as mcp
+use '../src/guest.zn' as guest
+extern fn setenv [str name, str value, int over] int
+extern fn getenv [str name] str
+
+int bad = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+
+str me = ''
+ptr int ends = null
+int server = 0
+int out = 0
+bool window = false
+
+fn t_begin [] int [
+    sh.pipe ends
+    sh.pipe [sh.at ends, 2]
+    sh.begin me
+    sh.arg 'mcp'
+    server = sh.launch ends[0], ends[3], 2, [0 sub 1], null
+    sh.shut ends[0]
+    sh.shut ends[3]
+    = wire.open ends[2]
+]
+fn t_say [str line] int [
+    str whole = str.concat line, '
+'
+    sh.write_all ends[1], [whole as ptr int], [str.len whole]
+    = 0
+]
+# The next line, while the window goes on working.
+fn t_hear [] int [
+    int i = 0
+    while [i lt 4000] [
+        if [window] [ guest.tick true ]
+        if [wire.take out, 5] [ = json.parse_bytes wire.line, wire.line_len ]
+        if [wire.over out] [ = 0 sub 1 ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+bool wrong = false
+int content = 0
+# Calls a tool and gives what it answered.
+fn t_call [str name, str args] int [
+    str line = str.concat '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"', name
+    line = str.concat line, '","arguments":'
+    line = str.concat line, args
+    t_say [str.concat line, '}}']
+    int top = t_hear []
+    int result = json.get top, 'result'
+    wrong = json.number [json.get result, 'isError'] ne 0.0
+    content = json.count [json.get result, 'content']
+    str text = m.own [json.words [json.get [json.item [json.get result, 'content'], 0], 'text']]
+    = json.parse text
+]
+fn t_refuse [str name, str args] int [
+    t_call name, args
+    = check wrong, [str.concat name, args]
+]
+fn is_word [int node, str name, str value] bool [ = str.eq [json.words [json.get node, name]], value ]
+fn is_number [int node, str name, float value] bool [
+    float off = json.number [json.get node, name] sub value
+    = json.kind [json.get node, name] eq json.k_number and off lt 0.01 and off gt 0.0 sub 0.01
+]
+
+fn t_greeting [] int [
+    t_say '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}'
+    int top = t_hear []
+    check [is_number top, 'id', 1.0], 'the id comes back'
+    check [is_word [json.get top, 'result'], 'protocolVersion', '2025-06-18'], 'the version of the greeting'
+    t_say '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+    t_say '{"jsonrpc":"2.0","id":"two","method":"tools/list"}'
+    top = t_hear []
+    check [is_word top, 'id', 'two'], 'an id of letters, and no answer to a notification'
+    int list = json.get [json.get top, 'result'], 'tools'
+    check [json.count list eq tools.count], 'all tools'
+    int one = json.first list
+    while [one ge 0] [
+        check [tools.known [json.words [json.get one, 'name']]], 'a tool is known by its name'
+        check [is_word [json.get one, 'inputSchema'], 'type', 'object'], 'a tool says what it takes'
+        one = json.next one
+    ]
+    check [not tools.known 'get'], 'half a name is no name'
+    # The way without a greeting.
+    t_say '{"jsonrpc":"2.0","id":3,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}}'
+    top = json.get [t_hear []], 'result'
+    check [is_word top, 'resultType', 'complete'], 'a result says that it is complete'
+    check [json.count [json.get top, 'supportedVersions'] eq 5], 'the versions'
+    t_say '{"jsonrpc":"2.0","id":4,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1900-01-01"}}}'
+    check [is_number [json.get [t_hear []], 'error'], 'code', [0.0 sub 32022.0]], 'a version nobody knows'
+    t_say 'no json'
+    check [is_number [json.get [t_hear []], 'error'], 'code', [0.0 sub 32700.0]], 'no JSON'
+    t_say '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nope"}}'
+    check [is_number [json.get [t_hear []], 'error'], 'code', [0.0 sub 32602.0]], 'no such tool'
+    = 0
+]
+
+fn t_work [] int [
+    int top = t_call 'new_composition', '{"name":"One","width":320,"height":180,"fps":25,"seconds":2,"background":"#102030"}'
+    check [not wrong and is_number top, 'frames', 50.0], 'a composition'
+    top = t_call 'add_layer', '{"kind":"solid","name":"Box","values":{"width":100,"height":50,"color":"#ff0000","position":[160,90]}}'
+    check [is_word top, 'name', 'Box'], 'a layer'
+    check [json.number [json.item [json.get top, 'size'], 0] eq 100.0], 'its size'
+    # A path of keys, with easing and the right frames for a moved layer.
+    t_call 'set_layer', '{"layer":"Box","from":10,"to":40}'
+    top = t_call 'animate', '{"layer":"Box","property":"opacity","keyframes":[{"frame":10,"value":0,"ease":"Smooth"},{"frame":20,"value":100}]}'
+    top = json.get [json.get top, 'opacity'], 'keyframes'
+    check [json.count top eq 2 and is_number [json.item top, 1], 'frame', 20.0], 'keyframes'
+    check [is_word [json.item top, 0], 'ease', 'curved'], 'easing'
+    top = t_call 'set_expression', '{"layer":"Box","property":"rotation","expression":"2 * 21"}'
+    check [is_number [json.get top, 'rotation'], 'value_now', 42.0], 'an expression'
+    top = t_call 'add_part', '{"layer":"Box","key":"drop_shadow","values":{"distance":3}}'
+    check [is_number [json.get top, 'properties'], 'distance', 3.0], 'an effect'
+    top = t_call 'get_composition', '{}'
+    check [json.count [json.get top, 'layers'] eq 1], 'the layers'
+
+    top = t_call 'set_composition', '{"markers":[{"frame":30,"text":"Drop"},{"frame":5,"text":"Intro","length":10,"color":"Aqua"}]}'
+    top = json.get [t_call 'get_composition', '{}'], 'markers'
+    check [json.count top eq 2 and is_word [json.item top, 0], 'text', 'Intro'], 'markers in order'
+    check [is_number [json.item top, 0], 'length', 10.0 and is_word [json.item top, 0], 'color', 'Aqua'], 'length and color of a marker'
+    top = json.get [t_call 'set_layer', '{"layer":"Box","markers":[{"frame":12,"text":"Here"}]}'], 'markers'
+    check [is_number [json.item top, 0], 'frame', 12.0], 'a marker on a layer'
+    t_refuse 'set_composition', '{"markers":[{"text":"When?"}]}'
+    t_refuse 'set_layer', '{"layer":"Box","markers":[{"frame":3,"color":"Mud"}]}'
+    top = json.get [t_call 'get_layer', '{"layer":"Box"}'], 'markers'
+    check [json.count top eq 1], 'they stay when the new ones are wrong'
+
+    # What goes wrong changes nothing.
+    t_refuse 'set_properties', '{"layer":"Box","values":{"scale":[50,50],"nonsense":1}}'
+    top = t_call 'get_layer', '{"layer":"Box"}'
+    check [json.kind [json.get [json.get top, 'properties'], 'scale'] eq json.k_none], 'half a change is taken back'
+    t_refuse 'get_layer', '{"layer":"Nobody"}'
+    t_refuse 'get_layer', '{"layer":-1}'
+    t_refuse 'get_layer', '{"layer":99999999999}'
+    t_refuse 'get_layer', '{}'
+    t_refuse 'add_layer', '{"kind":"cheese"}'
+    t_refuse 'add_layer', '{"kind":"file","file":"/nowhere/at/all.png"}'
+    t_refuse 'set_layer', '{"layer":"Box","parent":"Box"}'
+    t_refuse 'set_layer', '{"layer":"Box","to":3}'
+    t_refuse 'animate', '{"layer":"Box","property":"opacity","keyframes":[{"frame":1}]}'
+    t_refuse 'set_expression', '{"layer":"Box","property":"opacity","expression":"1 +"}'
+    t_refuse 'see_frame', '{"frame":50}'
+    t_refuse 'export', '{"path":"nowhere.mp4"}'
+    t_refuse 'open_project', '{"new":true}'
+    t_refuse 'track_motion', '{"layer":"Box","frame":15,"points":[[1000,1000]]}'
+    t_refuse 'steady_shot', '{"layer":"Box"}'
+    t_refuse 'steady_shot', '{"layer":"Box","smooth":99}'
+
+    t_call 'see_frame', '{"frame":30,"width":160}'
+    check [content eq 2 and not wrong], 'a picture'
+
+    # One call is one step.
+    t_call 'duplicate_layer', '{"layer":"Box","name":"Copy"}'
+    top = t_call 'precompose', '{"layers":["Box","Copy"],"name":"Two"}'
+    check [is_word top, 'composition', 'Two'], 'a group'
+    t_call 'undo', '{"steps":2}'
+    top = t_call 'get_composition', '{}'
+    check [json.count [json.get top, 'layers'] eq 1], 'two steps back'
+    = 0
+]
+
+fn main [int argc, ptr str argv] int [
+    me = argv[0]
+    # Other tests look at the settings in the same home.
+    str home = getenv 'HOME'
+    str own = path.join home, 'mcp'
+    fs.mkdir own
+    setenv 'XDG_CONFIG_HOME', own, 1
+    s.init []
+    type.init '../assets'
+    render.init []
+    if [argc gt 1] [ = mcp.serve null ]
+    sh.ignore_broken_pipes []
+    ends = sys.alloc 4
+    str room = path.join own, 'run'
+    fs.mkdir room
+    setenv 'XDG_RUNTIME_DIR', room, 1
+
+    out = t_begin []
+    t_greeting []
+    t_work []
+    int added = t_call 'add_layer', '{"kind":"text","name":"Two looks","text":"One two three"}'
+    check [is_word added, 'name', 'Two looks'], 'a text'
+    t_call 'add_part', '{"layer":"Two looks","type":"style","letters":"two","values":{"size":150,"fill_on":"Own color","fill":"#ff0000"}}'
+    check [not wrong], 'a style for a word'
+    t_call 'add_part', '{"layer":"Two looks","type":"style","letters":"four"}'
+    check [wrong], 'no style for what is not there'
+    t_call 'remove', '{"layer":"Two looks"}'
+    str file = path.join home, 'mcp.galva'
+    str args = str.concat '{"replace":true,"path":"', file
+    args = str.concat args, '"}'
+    t_call 'save_project', args
+    check [not wrong and fs.exists file], 'saved'
+    sh.shut ends[1]
+    check [sh.wait server eq 0], 'the server ends by itself'
+    wire.shut out
+
+    # Now in a window.
+    s.new_project []
+    check [s.open_file file], 'the file opens'
+    window = true
+    guest.tick true
+    check [wire.listening []], 'the window listens'
+    int before = s.steps_done []
+    out = t_begin []
+    int top = t_call 'add_layer', '{"kind":"ellipse","name":"Here"}'
+    check [is_word top, 'name', 'Here'], 'a layer in the window'
+    check [m.comps[s.comp].count eq 2 and s.steps_done [] eq before add 1], 'the window has it, as one step'
+    check [str.eq guest.who, 'An assistant'], 'the window knows who it is'
+    t_call 'see_frame', '{}'
+    check [content eq 2], 'a picture from the window'
+    int here = m.comps[s.comp].order[0]
+    t_call 'show', '{"layers":["Here"],"frame":3}'
+    check [m.layers[here].picked and s.playhead eq 3], 'shows a layer at a time'
+    t_call 'show', '{"layers":[],"frame":5}'
+    check [not m.layers[here].picked and s.playhead eq 5], 'shows a time with nothing selected'
+    # When the window closes, the server goes on alone.
+    guest.stop []
+    window = false
+    top = t_call 'get_project', '{}'
+    check [json.count [json.get top, 'compositions'] eq 0], 'alone again'
+    # Nobody gets in when the person does not want it.
+    s.guests = false
+    guest.tick true
+    check [not wire.listening []], 'closed to everybody'
+    sh.shut ends[1]
+    check [sh.wait server eq 0], 'the server ends again'
+    if [bad eq 0] [ io.print 'mcp ok' ]
+    = bad
+]

@@ -1,0 +1,404 @@
+# Which layer with depth lies in front of which.
+#
+# Sorting them by how far they are is not enough: a floor reaches from behind
+# everything to in front of it. So every two of them are compared by the side of
+# the other one's plane they are on, as seen from the camera. Layers that go
+# through each other are cut in two along the line where they meet.
+use './model.zn' as m
+use './space.zn' as space
+use './expr_run.zn' as run
+use './pix.zn' as pix
+link 'm'
+extern fn sqrt [float x] float
+
+pub struct Piece [
+    pub int layer
+    # The place of its layer in the list, from the lowest.
+    pub int from
+    pub float far
+    # Its plane: the way to the camera is where the number is above zero.
+    float nx
+    float ny
+    float nz
+    float nd
+    # Corners in `spots`, three numbers each.
+    int corners
+    # Cuts in `edges`, four numbers each: only what is above zero is left.
+    pub int cuts
+    # What it covers on the screen.
+    float x0
+    float y0
+    float x1
+    float y1
+    bool all
+    int waits
+    bool placed
+]
+pub ptr Piece pieces = null
+ptr float spots = null
+ptr float edges = null
+# The pieces from the back to the front.
+pub ptr int sorted = null
+pub int piece_count = 0
+int piece_room = 0
+int most_corners = 16
+int most_cuts = 12
+int most_pieces = 400
+# As much as two planes may lie apart and still be the same one, and as deep as
+# something may stick through a plane and still count as standing on it.
+float same = 0.001
+float grace = 1.0
+
+float eye_x = 0.0
+float eye_y = 0.0
+float eye_z = 0.0
+arr float 12 cam = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+float zoom = 1.0
+
+pub fn begin [int c, float t] bool [
+    piece_count = 0
+    zoom = run.view c, t
+    cam = run.world_m
+    if [not run.turn_back []] [ = false ]
+    eye_x = run.world_m[3]
+    eye_y = run.world_m[7]
+    eye_z = run.world_m[11]
+    = true
+]
+
+fn one_more [] int [
+    if [piece_count eq piece_room] [
+        piece_room = piece_room mul 2 add 32
+        if [pieces] [
+            pieces = sys.realloc pieces, piece_room
+            spots = sys.realloc spots, [piece_room mul most_corners mul 3]
+            edges = sys.realloc edges, [piece_room mul most_cuts mul 4]
+            sorted = sys.realloc sorted, piece_room
+        ] else [
+            pieces = sys.alloc piece_room
+            spots = sys.alloc [piece_room mul most_corners mul 3]
+            edges = sys.alloc [piece_room mul most_cuts mul 4]
+            sorted = sys.alloc piece_room
+        ]
+    ]
+    piece_count = piece_count add 1
+    = piece_count sub 1
+]
+
+fn spot [int i, int k, float x, float y, float z] int [
+    int at = [i mul most_corners add k] mul 3
+    spots[at] = x
+    spots[at add 1] = y
+    spots[at add 2] = z
+    = 0
+]
+
+# A layer that reaches from (x0, y0) to (x1, y1) in its own units.
+pub fn add [int l, float far, float t, float x0, float y0, float x1, float y1] int [
+    int i = one_more []
+    run.place l, t
+    float ax = run.world_m[0]
+    float ay = run.world_m[4]
+    float az = run.world_m[8]
+    float bx = run.world_m[1]
+    float by = run.world_m[5]
+    float bz = run.world_m[9]
+    float px = run.world_m[3]
+    float py = run.world_m[7]
+    float pz = run.world_m[11]
+    float nx = [ay mul bz] sub [az mul by]
+    float ny = [az mul bx] sub [ax mul bz]
+    float nz = [ax mul by] sub [ay mul bx]
+    float long = sqrt [[nx mul nx] add [ny mul ny] add [nz mul nz]]
+    if [not [long gt 0.000000001]] [ long = 1.0 ]
+    if [[[eye_x sub px] mul nx] add [[eye_y sub py] mul ny] add [[eye_z sub pz] mul nz] lt 0.0] [ long = 0.0 sub long ]
+    nx = nx div long
+    ny = ny div long
+    nz = nz div long
+    pieces[i].layer = l
+    pieces[i].from = i
+    pieces[i].far = far
+    pieces[i].nx = nx
+    pieces[i].ny = ny
+    pieces[i].nz = nz
+    pieces[i].nd = 0.0 sub [[nx mul px] add [ny mul py] add [nz mul pz]]
+    pieces[i].corners = 4
+    pieces[i].cuts = 0
+    pieces[i].waits = 0
+    pieces[i].placed = false
+    int k = 0
+    while [k lt 4] [
+        float x = x0
+        float y = y0
+        if [k eq 1 or k eq 2] [ x = x1 ]
+        if [k ge 2] [ y = y1 ]
+        spot i, k, [[ax mul x] add [bx mul y] add px], [[ay mul x] add [by mul y] add py], [[az mul x] add [bz mul y] add pz]
+        k = k add 1
+    ]
+    outline i
+    = i
+]
+
+# What a piece covers on the screen.
+fn outline [int i] int [
+    pieces[i].all = false
+    int k = 0
+    while [k lt pieces[i].corners] [
+        int at = [i mul most_corners add k] mul 3
+        float x = spots[at]
+        float y = spots[at add 1]
+        float z = spots[at add 2]
+        float ez = [cam[8] mul x] add [cam[9] mul y] add [cam[10] mul z] add cam[11]
+        if [ez lt [zoom mul 0.001]] [
+            pieces[i].all = true
+            = 0
+        ]
+        float sx = [[cam[0] mul x] add [cam[1] mul y] add [cam[2] mul z] add cam[3]] mul zoom div ez
+        float sy = [[cam[4] mul x] add [cam[5] mul y] add [cam[6] mul z] add cam[7]] mul zoom div ez
+        if [k eq 0 or sx lt pieces[i].x0] [ pieces[i].x0 = sx ]
+        if [k eq 0 or sy lt pieces[i].y0] [ pieces[i].y0 = sy ]
+        if [k eq 0 or sx gt pieces[i].x1] [ pieces[i].x1 = sx ]
+        if [k eq 0 or sy gt pieces[i].y1] [ pieces[i].y1 = sy ]
+        k = k add 1
+    ]
+    = 0
+]
+
+fn apart [int a, int b] bool [
+    if [pieces[a].all or pieces[b].all] [ = false ]
+    if [pieces[a].x0 ge pieces[b].x1 or pieces[b].x0 ge pieces[a].x1] [ = true ]
+    = pieces[a].y0 ge pieces[b].y1 or pieces[b].y0 ge pieces[a].y1
+]
+
+fn above [int plane, int i, int k] float [
+    int at = [i mul most_corners add k] mul 3
+    = [pieces[plane].nx mul spots[at]] add [pieces[plane].ny mul spots[at add 1]] add [pieces[plane].nz mul spots[at add 2]] add pieces[plane].nd
+]
+
+# Where piece i is seen from the plane of another: 1 on the camera's side, -1
+# behind it, 0 on it, 2 on both sides.
+fn side_of [int i, int plane] int [
+    float most = 0.0
+    float least = 0.0
+    int k = 0
+    while [k lt pieces[i].corners] [
+        float d = above plane, i, k
+        if [d gt most] [ most = d ]
+        if [d lt least] [ least = d ]
+        k = k add 1
+    ]
+    float back = 0.0 sub least
+    if [most lt same and back lt same] [ = 0 ]
+    if [most ge grace and back ge grace] [ = 2 ]
+    if [most gt back] [ = 1 ]
+    = 0 sub 1
+]
+
+# 1 when a has to be drawn before b, -1 for after, 0 when it does not matter, 2
+# when they go through each other.
+fn compare [int a, int b] int [
+    if [pieces[a].layer eq pieces[b].layer or [apart a, b]] [ = 0 ]
+    int one = side_of a, b
+    int two = side_of b, a
+    if [one eq 0 or two eq 0] [
+        # On the same plane the order of the layers counts.
+        if [[m.layer_index pieces[a].layer] gt [m.layer_index pieces[b].layer]] [ = 1 ]
+        = 0 sub 1
+    ]
+    if [one eq 2 and two eq 2] [ = 2 ]
+    bool before = one eq 0 sub 1 or two eq 1
+    bool after = one eq 1 or two eq 0 sub 1
+    if [before eq after] [ = 0 ]
+    if [before] [ = 1 ]
+    = 0 sub 1
+]
+
+# Leaves the part of piece i on one side of a plane.
+arr float 48 was = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+fn keep_side [int i, float nx, float ny, float nz, float nd] int [
+    int n = pieces[i].corners
+    int k = 0
+    while [k lt n mul 3] [
+        was[k] = spots[i mul most_corners mul 3 add k]
+        k = k add 1
+    ]
+    int have = 0
+    k = 0
+    while [k lt n] [
+        int j = [k add 1] mod n
+        float ax = was[k mul 3]
+        float ay = was[k mul 3 add 1]
+        float az = was[k mul 3 add 2]
+        float bx = was[j mul 3]
+        float by = was[j mul 3 add 1]
+        float bz = was[j mul 3 add 2]
+        float a = [nx mul ax] add [ny mul ay] add [nz mul az] add nd
+        float b = [nx mul bx] add [ny mul by] add [nz mul bz] add nd
+        if [a ge 0.0 and have lt most_corners] [
+            spot i, have, ax, ay, az
+            have = have add 1
+        ]
+        if [[a ge 0.0] ne [b ge 0.0] and have lt most_corners] [
+            float u = a div [a sub b]
+            spot i, have, [ax add [[bx sub ax] mul u]], [ay add [[by sub ay] mul u]], [az add [[bz sub az] mul u]]
+            have = have add 1
+        ]
+        k = k add 1
+    ]
+    pieces[i].corners = have
+    int at = [i mul most_cuts add pieces[i].cuts] mul 4
+    edges[at] = nx
+    edges[at add 1] = ny
+    edges[at add 2] = nz
+    edges[at add 3] = nd
+    pieces[i].cuts = pieces[i].cuts add 1
+    # How far it is now: its middle.
+    float x = 0.0
+    float y = 0.0
+    float z = 0.0
+    k = 0
+    while [k lt have] [
+        int from = [i mul most_corners add k] mul 3
+        x = x add [spots[from] div have]
+        y = y add [spots[from add 1] div have]
+        z = z add [spots[from add 2] div have]
+        k = k add 1
+    ]
+    pieces[i].far = [cam[8] mul x] add [cam[9] mul y] add [cam[10] mul z] add cam[11]
+    = outline i
+]
+
+fn cut_piece [int i, int plane] int [
+    if [pieces[i].cuts ge most_cuts or piece_count ge most_pieces or pieces[i].corners ge most_corners sub 1] [ = 0 ]
+    int new = one_more []
+    pieces[new] = pieces[i]
+    int k = 0
+    while [k lt most_corners mul 3] [
+        spots[new mul most_corners mul 3 add k] = spots[i mul most_corners mul 3 add k]
+        k = k add 1
+    ]
+    k = 0
+    while [k lt most_cuts mul 4] [
+        edges[new mul most_cuts mul 4 add k] = edges[i mul most_cuts mul 4 add k]
+        k = k add 1
+    ]
+    float nx = pieces[plane].nx
+    float ny = pieces[plane].ny
+    float nz = pieces[plane].nz
+    float nd = pieces[plane].nd
+    keep_side new, nx, ny, nz, nd
+    = keep_side i, [0.0 sub nx], [0.0 sub ny], [0.0 sub nz], [0.0 sub nd]
+]
+
+# Cuts what has to be cut, and fills `sorted`.
+pub fn sort [] int [
+    int i = 0
+    while [i lt piece_count] [
+        int j = i add 1
+        while [j lt piece_count] [
+            if [compare i, j eq 2] [ cut_piece j, i ]
+            j = j add 1
+        ]
+        i = i add 1
+    ]
+    # How many have to come before each.
+    i = 0
+    while [i lt piece_count] [
+        pieces[i].waits = 0
+        pieces[i].placed = false
+        i = i add 1
+    ]
+    i = 0
+    while [i lt piece_count] [
+        int j = i add 1
+        while [j lt piece_count] [
+            int way = compare i, j
+            if [way eq 1] [ pieces[j].waits = pieces[j].waits add 1 ]
+            if [way eq 0 sub 1] [ pieces[i].waits = pieces[i].waits add 1 ]
+            j = j add 1
+        ]
+        i = i add 1
+    ]
+    int n = 0
+    while [n lt piece_count] [
+        # The farthest one that nothing has to come before. In a circle that is
+        # the farthest of all.
+        int next = 0 sub 1
+        bool free = false
+        i = 0
+        while [i lt piece_count] [
+            if [not pieces[i].placed] [
+                bool ready = pieces[i].waits le 0
+                bool better = next lt 0 or [ready and not free]
+                if [next ge 0 and ready eq free] [ if [pieces[i].far gt pieces[next].far add 0.0001] [ better = true ] ]
+                if [better] [
+                    next = i
+                    free = ready
+                ]
+            ]
+            i = i add 1
+        ]
+        sorted[n] = next
+        n = n add 1
+        pieces[next].placed = true
+        i = 0
+        while [i lt piece_count] [
+            if [not pieces[i].placed] [ if [compare next, i eq 1] [ pieces[i].waits = pieces[i].waits sub 1 ] ]
+            i = i add 1
+        ]
+    ]
+    = piece_count
+]
+
+# The cuts of a piece as numbers, for `trim`.
+pub int edge_size = 48
+pub fn edges_to [int piece, ptr float to, int at] int [
+    int k = 0
+    while [k lt pieces[piece].cuts mul 4] [
+        to[at add k] = edges[piece mul most_cuts mul 4 add k]
+        k = k add 1
+    ]
+    = 0
+]
+
+# Leaves only what belongs to a piece of the picture of its layer, which is
+# in output pixels, `s` for one unit.
+pub fn trim [int img, int l, ptr float edge, int first, int count, float t, float s] int [
+    if [not [space.surface l, t, s]] [ = 0 ]
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    ptr int d = pix.imgs[img].d
+    int i = 0
+    while [i lt count] [
+        int at = first add [i mul 4]
+        i = i add 1
+        float a = [edge[at] mul space.back[0]] add [edge[at add 1] mul space.back[3]] add [edge[at add 2] mul space.back[6]] add [edge[at add 3] mul space.back[9]]
+        float b = [edge[at] mul space.back[1]] add [edge[at add 1] mul space.back[4]] add [edge[at add 2] mul space.back[7]] add [edge[at add 3] mul space.back[10]]
+        float c = [edge[at] mul space.back[2]] add [edge[at add 1] mul space.back[5]] add [edge[at add 2] mul space.back[8]] add [edge[at add 3] mul space.back[11]]
+        float long = sqrt [[a mul a] add [b mul b]]
+        if [not [long gt 0.0]] [ continue ]
+        a = a div long
+        b = b div long
+        c = c div long
+        int y = 0
+        while [y lt h] [
+            float now = [a mul [pix.imgs[img].x add 0.5]] add [b mul [pix.imgs[img].y add y add 0.5]] add c add 0.5
+            int p = y mul w mul 4
+            int end = p add [w mul 4]
+            while [p lt end] [
+                if [now lt 1.0] [
+                    float k = now
+                    if [k lt 0.0] [ k = 0.0 ]
+                    d[p] = [d[p] mul k add 0.5] as int
+                    d[p add 1] = [d[p add 1] mul k add 0.5] as int
+                    d[p add 2] = [d[p add 2] mul k add 0.5] as int
+                    d[p add 3] = [d[p add 3] mul k add 0.5] as int
+                ]
+                now = now add a
+                p = p add 4
+            ]
+            y = y add 1
+        ]
+    ]
+    = 0
+]

@@ -1,0 +1,224 @@
+# Effects: finds the one a part names and lets it work on a picture.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './fx_base.zn' as b
+use './fx_blur.zn' as blur
+use './fx_color.zn' as color
+use './fx_light.zn' as light
+use './fx_make.zn' as make
+use './fx_distort.zn' as distort
+use './fx_style.zn' as style
+use './fx_matte.zn' as matte
+
+# The picture of the layer that a `layer` parameter names; -1 for none.
+pub int input = 0
+# How many pixels a picture may have after spreading.
+pub float most = 16000000.0
+
+ptr int numbers = null
+int known = 0
+
+str names = 'blur,box_blur,directional_blur,radial_blur,lens_blur,sharpen,unsharp,brightness,levels,curves,hue_saturation,exposure,vibrance,color_balance,temperature,tint,tritone,gradient_map,black_white,invert,posterize,threshold,change_color,channel_mixer,look,glow,drop_shadow,inner_shadow,outer_glow,stroke,bevel,long_shadow,light_sweep,light_rays,vignette,lens_flare,fill,gradient,four_colors,fractal_noise,checkerboard,grid,stripes,circle,scanlines,particles,confetti,stars,transform,corner_pin,displacement,turbulent_displace,wave_warp,ripple,twirl,bulge,spherize,polar,mirror,offset,motion_tile,kaleidoscope,lens_distortion,glitch,chromatic,magnify,mosaic,halftone,find_edges,emboss,roughen_edges,grain,dither,vhs,cartoon,chroma_key,luma_key,choker,feather,set_matte,linear_wipe,radial_wipe,iris,blinds,block_dissolve,gradient_wipe,inner_glow,satin,gradient_overlay'
+
+# The place of a key in `names`, looked up once for each entry.
+fn number_of [int entry] int [
+    if [known ne cat.entry_count] [
+        if [numbers] [ sys.free numbers ]
+        known = cat.entry_count
+        numbers = sys.alloc known
+        int e = 0
+        while [e lt known] [
+            numbers[e] = 0 sub 1
+            e = e add 1
+        ]
+        int i = 0
+        while [true] [
+            str key = cat.item names, i
+            int size = str.len key
+            e = cat.find_entry cat.in_effect, key
+            sys.free key
+            if [size eq 0] [ break ]
+            if [e ge 0] [ numbers[e] = i ]
+            i = i add 1
+        ]
+    ]
+    = numbers[entry]
+]
+
+fn blur_run [int n, int img] int [
+    = match n [
+        is 0 [ blur.gaussian img ]
+        is 1 [ blur.box img ]
+        is 2 [ blur.directional img ]
+        is 3 [ blur.radial img ]
+        is 4 [ blur.lens img ]
+        is 5 [ blur.sharpen img ]
+        else [ blur.unsharp img ]
+    ]
+]
+
+fn color_run [int n, int img] int [
+    = match n [
+        is 7 [ color.brightness img ]
+        is 8 [ color.levels img ]
+        is 9 [ color.curves img ]
+        is 10 [ color.hue_saturation img ]
+        is 11 [ color.exposure img ]
+        is 12 [ color.vibrance img ]
+        is 13 [ color.color_balance img ]
+        is 14 [ color.temperature img ]
+        is 15 [ color.tint img ]
+        is 16 [ color.tritone img ]
+        is 17 [ color.gradient_map img ]
+        is 18 [ color.black_white img ]
+        is 19 [ color.invert img ]
+        is 20 [ color.posterize img ]
+        is 21 [ color.threshold img ]
+        is 22 [ color.change_color img ]
+        is 23 [ color.channel_mixer img ]
+        else [ color.look img ]
+    ]
+]
+
+fn light_run [int n, int img] int [
+    = match n [
+        is 25 [ light.glow img ]
+        is 26 [ light.drop_shadow img ]
+        is 27 [ light.inner_shadow img ]
+        is 28 [ light.outer_glow img ]
+        is 29 [ light.outline img ]
+        is 30 [ light.bevel img ]
+        is 31 [ light.long_shadow img ]
+        is 32 [ light.light_sweep img ]
+        is 33 [ light.light_rays img ]
+        is 34 [ light.vignette img ]
+        else [ light.lens_flare img ]
+    ]
+]
+
+fn make_run [int n, int img] int [
+    = match n [
+        is 36 [ make.fill img ]
+        is 37 [ make.gradient img ]
+        is 38 [ make.four_colors img ]
+        is 39 [ make.fractal img ]
+        is 40 [ make.checkerboard img ]
+        is 41 [ make.grid img ]
+        is 42 [ make.stripes img ]
+        is 43 [ make.circle img ]
+        is 44 [ make.scanlines img ]
+        is 45 [ make.particles img ]
+        is 46 [ make.particles img ]
+        else [ make.stars img ]
+    ]
+]
+
+fn distort_run [int n, int img] int [
+    = match n [
+        is 48 [ distort.transform img ]
+        is 49 [ distort.corner_pin img ]
+        is 50 [ distort.displacement img ]
+        is 51 [ distort.turbulent img ]
+        is 52 [ distort.wave_warp img ]
+        is 53 [ distort.ripple img ]
+        is 54 [ distort.twirl img ]
+        is 55 [ distort.bulge img ]
+        is 56 [ distort.sphere img ]
+        is 57 [ distort.polar img ]
+        is 58 [ distort.mirror img ]
+        is 59 [ distort.offset img ]
+        is 60 [ distort.motion_tile img ]
+        is 61 [ distort.kaleidoscope img ]
+        is 62 [ distort.lens_distortion img ]
+        is 63 [ distort.glitch img ]
+        is 64 [ distort.chromatic img ]
+        else [ distort.magnify img ]
+    ]
+]
+
+fn style_run [int n, int img] int [
+    = match n [
+        is 66 [ style.mosaic img ]
+        is 67 [ style.halftone img ]
+        is 68 [ style.find_edges img ]
+        is 69 [ style.emboss img ]
+        is 70 [ style.roughen img ]
+        is 71 [ style.grain img ]
+        is 72 [ style.dither img ]
+        is 73 [ style.vhs img ]
+        else [ style.cartoon img ]
+    ]
+]
+
+fn matte_run [int n, int img] int [
+    = match n [
+        is 75 [ matte.chroma_key img ]
+        is 76 [ matte.luma_key img ]
+        is 77 [ matte.choker img ]
+        is 78 [ matte.feather img ]
+        is 79 [ matte.set_matte img ]
+        is 80 [ matte.linear_wipe img ]
+        is 81 [ matte.radial_wipe img ]
+        is 82 [ matte.iris img ]
+        is 83 [ matte.blinds img ]
+        is 84 [ matte.block_dissolve img ]
+        else [ matte.gradient_wipe img ]
+    ]
+]
+
+pub fn run [int img, int part, int l, float t, float s] int [
+    if [img lt 0] [ = img ]
+    int n = number_of m.parts[part].entry
+    if [n lt 0 or not [s gt 0.0]] [ = img ]
+    b.input = input
+    b.most = most
+    b.begin part, l, t, s
+    if [n le 6] [ = blur_run n, img ]
+    if [n le 24] [ = color_run n, img ]
+    if [n le 35] [ = light_run n, img ]
+    if [n le 47] [ = make_run n, img ]
+    if [n le 65] [ = distort_run n, img ]
+    if [n le 74] [ = style_run n, img ]
+    if [n le 85] [ = matte_run n, img ]
+    if [n eq 86] [ = light.inner_glow img ]
+    if [n eq 87] [ = light.satin img ]
+    if [n eq 88] [ = light.gradient_overlay img ]
+    = img
+]
+
+# How far outside its result an effect looks, or how far it spreads. Those
+# that move the picture about need all of it.
+pub fn bleed [int part, float t, float s] float [
+    int n = number_of m.parts[part].entry
+    if [n lt 0] [ = 0.0 ]
+    b.begin part, m.parts[part].layer, t, s
+    if [n eq 0] [ = b.reach_of [b.long 'amount' mul 0.3] ]
+    if [n eq 1] [ = [b.long 'radius' add 1.0] mul [b.num 'iterations' add 0.5] ]
+    if [n eq 2] [ = b.long 'length' add 2.0 ]
+    if [n eq 4] [ = b.long 'radius' mul 1.2 add 3.0 ]
+    if [n eq 5] [ = 3.3 mul s add 3.0 ]
+    if [n eq 6] [ = b.reach_of [b.long 'radius' mul 0.5] ]
+    if [n eq 25] [ = b.reach_of [b.long 'radius' mul 0.8] ]
+    if [n eq 26 or n eq 27] [ = b.long 'distance' add b.reach_of [b.long 'softness' mul 0.4] ]
+    if [n eq 28] [ = b.long 'size' mul 1.4 add 3.0 ]
+    if [n eq 29] [ = b.long 'width' add 3.0 ]
+    if [n eq 86] [ = b.long 'size' mul 1.4 add 3.0 ]
+    if [n eq 87] [ = b.long 'distance' add b.reach_of [b.long 'softness' mul 0.4] ]
+    if [n eq 30] [ = b.long 'size' mul 1.3 add [b.long 'softness' mul 3.0] add 5.0 ]
+    if [n eq 31] [ = b.long 'length' add 2.0 ]
+    if [n eq 32] [ = b.long 'edge' add 3.0 ]
+    if [n eq 50] [ = b.high [b.fabs [b.long 'max_x']], [b.fabs [b.long 'max_y']] mul 4.0 add 2.0 ]
+    if [n eq 51] [ = b.fabs [b.long 'amount'] mul 2.0 add 2.0 ]
+    if [n eq 52 or n eq 53] [ = b.fabs [b.long 'height'] mul 1.5 add 2.0 ]
+    if [n eq 64] [ = b.fabs [b.long 'amount'] mul 1.5 add 2.0 ]
+    if [n eq 66 or n eq 72] [ = b.long 'size' add 1.0 ]
+    if [n eq 67] [ = b.long 'size' mul 0.7 add 3.0 ]
+    if [n eq 68] [ = b.long 'width' mul 1.5 add 4.0 ]
+    if [n eq 69] [ = b.long 'relief' mul 2.0 add 3.0 ]
+    if [n eq 70] [ = b.long 'border' mul 2.0 add 3.0 ]
+    if [n eq 74] [ = b.long 'smooth' add [b.long 'width' mul 1.5] add 5.0 ]
+    if [n eq 77] [ = b.fabs [b.long 'amount'] mul 2.5 add 4.0 ]
+    if [n eq 78] [ = b.reach_of [b.long 'amount' mul 0.4] ]
+    if [n eq 3 or n eq 33 or n eq 35 or [n ge 45 and n le 49] or [n ge 54 and n le 63] or n eq 65 or n eq 73 or n eq 88] [ = b.whole ]
+    = 0.0
+]

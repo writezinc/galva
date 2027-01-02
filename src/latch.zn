@@ -1,0 +1,696 @@
+# What tracked points are good for: a layer goes along with them, a shaky
+# picture is held still, or a layer is pinned between four of them. All of it
+# becomes ordinary keyframes.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './value.zn' as value
+use './space.zn' as space
+use './track.zn' as track
+link 'm'
+extern fn sqrt [float x] float
+extern fn cos [float x] float
+extern fn sin [float x] float
+extern fn exp [float x] float
+extern fn log [float x] float
+extern fn atan2 [float y, float x] float
+
+pub str problem = ''
+
+# The frames for which every point is known, and the one all is measured from.
+int first = 0
+int last = 0
+int base = 0
+int source = 0
+
+# For every frame from `first` on: where the middle of the points is, and how
+# they are turned and grown since `base`. In pixels of the composition, or of
+# the layer itself.
+ptr float mid_x = null
+ptr float mid_y = null
+ptr float turn = null
+ptr float grow = null
+# The points at `base`.
+ptr float base_x = null
+ptr float base_y = null
+
+fn no [str why] bool [
+    problem = why
+    = false
+]
+fn none [] int [ = 0 sub 1 ]
+fn low [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+fn high [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+fn degrees [float x] float [ = x mul 57.29577951308232 ]
+fn radians [float x] float [ = x div 57.29577951308232 ]
+
+fn forget [] int [
+    if [not mid_x] [ = 0 ]
+    sys.free mid_x
+    sys.free mid_y
+    sys.free turn
+    sys.free grow
+    sys.free base_x
+    sys.free base_y
+    mid_x = null
+    = 0
+]
+
+# Where point i is at frame f, into got_x and got_y.
+float got_x = 0.0
+float got_y = 0.0
+fn place [int i, int f, bool in_comp] bool [
+    value.at [m.prop source, track.points[i], 'point'], [m.to_layer source, f]
+    got_x = value.r0
+    got_y = value.r1
+    if [not in_comp] [ = true ]
+    float x = got_x
+    float y = got_y
+    if [not [space.layer_matrix source, f]] [ = false ]
+    space.map x, y
+    got_x = space.px
+    got_y = space.py
+    = space.pw gt 0.0
+]
+
+# Finds the frames that all points have. False when nothing was tracked.
+fn range [int l, int at_frame, bool only_picked] bool [
+    source = l
+    track.collect l, only_picked
+    if [track.point_count eq 0] [ = no 'There are no track points on this layer.' ]
+    first = track.first_of l
+    last = track.last_of l
+    int i = 0
+    while [i lt track.point_count] [
+        int p = m.prop l, track.points[i], 'point'
+        int n = m.props[p].count
+        if [n lt 2] [ = no 'Track the points first.' ]
+        first = m.high first, [[m.to_comp l, m.props[p].keys[0].t] add 0.999] as int
+        last = m.low last, [[m.to_comp l, m.props[p].keys[n sub 1].t] add 0.001] as int
+        i = i add 1
+    ]
+    if [last le first] [ = no 'The points were not tracked over the same time.' ]
+    base = m.high first, [m.low last, at_frame]
+    = true
+]
+
+# Fills the movement for all frames.
+fn measure [bool in_comp, bool turns, bool grows] bool [
+    forget []
+    int n = last sub first add 1
+    int count = track.point_count
+    mid_x = sys.alloc n
+    mid_y = sys.alloc n
+    turn = sys.alloc n
+    grow = sys.alloc n
+    base_x = sys.alloc count
+    base_y = sys.alloc count
+    int i = 0
+    while [i lt count] [
+        if [not [place i, base, in_comp]] [ = no 'A point lies behind the camera.' ]
+        base_x[i] = got_x
+        base_y[i] = got_y
+        i = i add 1
+    ]
+    float bx = 0.0
+    float by = 0.0
+    i = 0
+    while [i lt count] [
+        bx = bx add [base_x[i] div count]
+        by = by add [base_y[i] div count]
+        i = i add 1
+    ]
+    float wide = 0.0
+    i = 0
+    while [i lt count] [
+        float ux = base_x[i] sub bx
+        float uy = base_y[i] sub by
+        wide = wide add [ux mul ux] add [uy mul uy]
+        i = i add 1
+    ]
+    ptr float x = sys.alloc count
+    ptr float y = sys.alloc count
+    int f = first
+    bool ok = true
+    while [f le last and ok] [
+        int k = f sub first
+        float mx = 0.0
+        float my = 0.0
+        i = 0
+        while [i lt count] [
+            if [not [place i, f, in_comp]] [ ok = false ]
+            x[i] = got_x
+            y[i] = got_y
+            mx = mx add [got_x div count]
+            my = my add [got_y div count]
+            i = i add 1
+        ]
+        mid_x[k] = mx
+        mid_y[k] = my
+        turn[k] = 0.0
+        grow[k] = 1.0
+        if [count gt 1 and wide gt 1.0] [
+            float a = 0.0
+            float b = 0.0
+            i = 0
+            while [i lt count] [
+                float ux = base_x[i] sub bx
+                float uy = base_y[i] sub by
+                float vx = x[i] sub mx
+                float vy = y[i] sub my
+                a = a add [ux mul vx] add [uy mul vy]
+                b = b add [ux mul vy] sub [uy mul vx]
+                i = i add 1
+            ]
+            if [turns] [ turn[k] = degrees [atan2 b, a] ]
+            if [grows] [ grow[k] = high 0.001, [[sqrt [[a mul a] add [b mul b]]] div wide] ]
+        ]
+        f = f add 1
+    ]
+    sys.free x
+    sys.free y
+    if [not ok] [ = no 'A point lies behind the camera.' ]
+    # Turning past half a round goes on instead of jumping back.
+    int k = 1
+    while [k lt n] [
+        while [turn[k] sub turn[k sub 1] gt 180.0] [ turn[k] = turn[k] sub 360.0 ]
+        while [turn[k] sub turn[k sub 1] lt 0.0 sub 180.0] [ turn[k] = turn[k] add 360.0 ]
+        k = k add 1
+    ]
+    float off = turn[base sub first]
+    k = 0
+    while [k lt n] [
+        turn[k] = turn[k] sub off
+        k = k add 1
+    ]
+    = true
+]
+
+fn prop_of [int l, str key] int [ = m.prop l, [none []], key ]
+fn clear [int l, str key, float t] int [
+    int p = prop_of l, key
+    m.clear_keys p, t
+    m.props[p].expr_on = false
+    = 0
+]
+# The property has one value from now on, or gets a keyframe.
+fn put [int l, str key, int f, float a, float b, float c] int [
+    int p = prop_of l, key
+    float t = m.to_layer l, f
+    m.add_key p, t
+    m.set p, t, a, b, c, 0.0
+    = 0
+]
+fn clear_place [int l, float t] int [
+    if [not m.layers[l].separate] [ = clear l, 'position', t ]
+    clear l, 'position_x', t
+    = clear l, 'position_y', t
+]
+fn put_place [int l, int f, float x, float y, float z] int [
+    if [not m.layers[l].separate] [ = put l, 'position', f, x, y, z ]
+    put l, 'position_x', f, x, 0.0, 0.0
+    = put l, 'position_y', f, y, 0.0, 0.0
+]
+# Its position now, into got_x, got_y and got_z.
+float got_z = 0.0
+fn read_place [int l, float t] int [
+    if [m.layers[l].separate] [
+        value.at [prop_of l, 'position_x'], t
+        got_x = value.r0
+        value.at [prop_of l, 'position_y'], t
+        got_y = value.r0
+        value.at [prop_of l, 'position_z'], t
+        got_z = value.r0
+        = 0
+    ]
+    value.at [prop_of l, 'position'], t
+    got_x = value.r0
+    got_y = value.r1
+    got_z = value.r2
+    = 0
+]
+
+fn is_below [int l, int up] bool [
+    int at = m.layers[l].parent
+    int n = 0
+    while [at ge 0 and n lt 1000] [
+        if [at eq up] [ = true ]
+        at = m.layers[at].parent
+        n = n add 1
+    ]
+    = false
+]
+
+# Lets a layer go along with the points of another one, from where it is now.
+# With `at_point` it jumps to the middle of the points first.
+pub fn attach [int l, int target, int at_frame, bool turns, bool grows, bool at_point, bool only_picked] bool [
+    if [target eq l or [is_below l, target]] [ = no 'A layer can not follow itself.' ]
+    if [not [range l, at_frame, only_picked]] [ = false ]
+    if [not [measure true, turns, grows]] [ = false ]
+    float t = m.to_layer target, base
+    read_place target, t
+    float x = got_x
+    float y = got_y
+    float z = got_z
+    if [not [space.parent_matrix target, base]] [ = no 'The parent of this layer can not be seen here.' ]
+    space.map x, y
+    float dx = space.px sub mid_x[base sub first]
+    float dy = space.py sub mid_y[base sub first]
+    if [at_point] [
+        dx = 0.0
+        dy = 0.0
+    ]
+    value.at [prop_of target, 'rotation'], t
+    float spin = value.r0
+    value.at [prop_of target, 'scale'], t
+    float sx = value.r0
+    float sy = value.r1
+    float sz = value.r2
+    clear_place target, t
+    if [turns and track.point_count gt 1] [ clear target, 'rotation', t ]
+    if [grows and track.point_count gt 1] [ clear target, 'scale', t ]
+    int f = first
+    while [f le last] [
+        int k = f sub first
+        float a = radians turn[k]
+        float to_x = mid_x[k] add [grow[k] mul [[cos a mul dx] sub [sin a mul dy]]]
+        float to_y = mid_y[k] add [grow[k] mul [[sin a mul dx] add [cos a mul dy]]]
+        if [space.parent_matrix target, f] [ if [space.inverse []] [
+            space.unmap to_x, to_y
+            put_place target, f, space.px, space.py, z
+        ] ]
+        if [turns and track.point_count gt 1] [ put target, 'rotation', f, [spin add turn[k]], 0.0, 0.0 ]
+        if [grows and track.point_count gt 1] [ put target, 'scale', f, [sx mul grow[k]], [sy mul grow[k]], [sz mul grow[k]] ]
+        f = f add 1
+    ]
+    forget []
+    = true
+]
+
+# A softer way through the same numbers: every frame becomes a mean of those
+# around it, near ones more. At the ends the way goes on as if mirrored there.
+fn soften [ptr float d, int n, float frames] ptr float [
+    ptr float to = sys.alloc n
+    int far = [frames mul 2.5] as int add 1
+    int i = 0
+    while [i lt n] [
+        float all = 0.0
+        float sum = 0.0
+        int j = 0 sub far
+        while [j le far] [
+            int at = i add j
+            float w = exp [0.0 sub [[j mul j] div [2.0 mul frames mul frames]]]
+            float v = 0.0
+            if [at lt 0] [ v = [2.0 mul d[0]] sub d[m.low [n sub 1], [0 sub at]] ]
+            else [
+                if [at ge n] [ v = [2.0 mul d[n sub 1]] sub d[m.high 0, [[n sub 1] mul 2 sub at]] ]
+                else [ v = d[at] ]
+            ]
+            all = all add w
+            sum = sum add [w mul v]
+            j = j add 1
+        ]
+        to[i] = sum div all
+        i = i add 1
+    ]
+    = to
+]
+
+# Which share of the picture is left when the edges must not show: every
+# corner of the composition has to lie on the layer. 1 is all of it.
+fn share_seen [float px, float py, float ax, float ay, float a, float sx, float sy, float share] float [
+    float w = m.layer_w source
+    float h = m.layer_h source
+    int c = m.layers[source].comp
+    float cx = m.comps[c].w div 2.0
+    float cy = m.comps[c].h div 2.0
+    # From the composition to the layer, without parents.
+    float ix = cx sub px
+    float iy = cy sub py
+    float mx = ax add [[[cos a mul ix] add [sin a mul iy]] div sx]
+    float my = ay add [[[cos a mul iy] sub [sin a mul ix]] div sy]
+    if [m.centered source] [
+        mx = mx add [w div 2.0]
+        my = my add [h div 2.0]
+    ]
+    int i = 0
+    while [i lt 4] [
+        float kx = cx
+        float ky = cy
+        if [i mod 2 eq 0] [ kx = 0.0 sub cx ]
+        if [i lt 2] [ ky = 0.0 sub cy ]
+        float ex = [[cos a mul kx] add [sin a mul ky]] div sx
+        float ey = [[cos a mul ky] sub [sin a mul kx]] div sy
+        if [ex gt 0.0] [ share = low share, [[w sub mx] div ex] ]
+        if [ex lt 0.0] [ share = low share, [mx div [0.0 sub ex]] ]
+        if [ey gt 0.0] [ share = low share, [[h sub my] div ey] ]
+        if [ey lt 0.0] [ share = low share, [my div [0.0 sub ey]] ]
+        i = i add 1
+    ]
+    = share
+]
+
+# How much it had to grow so the edges do not show, in percent.
+pub float zoomed = 100.0
+
+# Holds a layer still, so its points stay where they are now. With `smooth`
+# (seconds) above zero it only loses its shaking and keeps its way. `cover`
+# lets it grow until its edges do not show.
+pub fn steady [int l, int at_frame, bool turns, bool grows, float smooth, bool cover, bool only_picked] bool [
+    zoomed = 100.0
+    if [m.layers[l].three] [ = no 'Only flat layers can be held still. Switch 3D off first.' ]
+    if [not [range l, at_frame, only_picked]] [ = false ]
+    # All in the layer's own pixels: what the points do there is taken back.
+    if [not [measure false, turns, grows]] [ = false ]
+    way_x = null
+    = hold l, turns, grows, smooth, cover
+]
+
+# The way the layer goes instead, when it does not just stand still.
+ptr float way_x = null
+ptr float way_y = null
+ptr float way_turn = null
+ptr float way_grow = null
+fn drop_way [] int [
+    if [not way_x] [ = 0 ]
+    sys.free way_x
+    sys.free way_y
+    sys.free way_turn
+    sys.free way_grow
+    way_x = null
+    = 0
+]
+
+# Writes the keyframes that take the measured movement back.
+fn hold [int l, bool turns, bool grows, float smooth, bool cover] bool [
+    int n = last sub first add 1
+    int b = base sub first
+    float t = m.to_layer l, base
+    read_place l, t
+    float px = got_x
+    float py = got_y
+    float pz = got_z
+    value.at [prop_of l, 'anchor'], t
+    float ax = value.r0
+    float ay = value.r1
+    float az = value.r2
+    value.at [prop_of l, 'rotation'], t
+    float spin = value.r0
+    value.at [prop_of l, 'scale'], t
+    float sx = value.r0
+    float sy = value.r1
+    float sz = value.r2
+    if [sx eq 0.0 or sy eq 0.0] [
+        drop_way []
+        = no 'The layer has no size here.'
+    ]
+    bool ready = way_x ne null
+    bool soft = smooth gt 0.0 or ready
+    if [soft and not ready] [
+        float frames = high 0.5, [smooth mul m.comps[m.layers[l].comp].fps]
+        way_x = soften mid_x, n, frames
+        way_y = soften mid_y, n, frames
+        way_turn = soften turn, n, frames
+        int k = 0
+        while [k lt n] [
+            grow[k] = log grow[k]
+            k = k add 1
+        ]
+        way_grow = soften grow, n, frames
+        k = 0
+        while [k lt n] [
+            grow[k] = exp grow[k]
+            way_grow[k] = exp way_grow[k]
+            k = k add 1
+        ]
+    ]
+    float a = radians spin
+    float share = 1.0
+    int round = 0
+    clear_place l, t
+    clear l, 'anchor', t
+    if [turns] [ clear l, 'rotation', t ]
+    clear l, 'scale', t
+    # Once to see how much is missing at the edges, once to write.
+    while [round lt 2] [
+        int k = 0
+        while [k lt n] [
+            float gx = mid_x[b]
+            float gy = mid_y[b]
+            float goal_turn = 0.0
+            float goal_grow = 1.0
+            if [soft] [
+                gx = way_x[k]
+                gy = way_y[k]
+                goal_turn = way_turn[k]
+                goal_grow = way_grow[k]
+            ]
+            # Where that place of the layer was at the start.
+            float ux = [gx sub ax] mul sx div 100.0
+            float uy = [gy sub ay] mul sy div 100.0
+            float x = px add [cos a mul ux] sub [sin a mul uy]
+            float y = py add [sin a mul ux] add [cos a mul uy]
+            float r = spin add goal_turn sub turn[k]
+            float s = goal_grow div grow[k]
+            if [round eq 0] [
+                if [cover] [ share = share_seen x, y, mid_x[k], mid_y[k], [radians r], [sx mul s div 100.0], [sy mul s div 100.0], share ]
+            ] else [
+                int c = m.layers[l].comp
+                float cx = m.comps[c].w div 2.0
+                float cy = m.comps[c].h div 2.0
+                x = cx add [[x sub cx] div share]
+                y = cy add [[y sub cy] div share]
+                s = s div share
+                put l, 'anchor', [first add k], mid_x[k], mid_y[k], az
+                put_place l, [first add k], x, y, pz
+                if [turns] [ put l, 'rotation', [first add k], r, 0.0, 0.0 ]
+                put l, 'scale', [first add k], [sx mul s], [sy mul s], [sz mul s]
+            ]
+            k = k add 1
+        ]
+        # More than twice as large would spoil it more than the edges do.
+        if [not cover or m.layers[l].parent ge 0 or not [share gt 0.0]] [ share = 1.0 ]
+        if [share lt 0.5] [ share = 0.5 ]
+        round = round add 1
+    ]
+    zoomed = 100.0 div share
+    drop_way []
+    forget []
+    # What does not change needs no keyframes.
+    settle l, 'scale'
+    settle l, 'position'
+    settle l, 'anchor'
+    = true
+]
+
+# The same for what calm.zn has found: `steps` tells how the picture moved from
+# each frame to the next one, from frame `from` on, `count` times.
+pub fn calm [int l, int at_frame, int from, int count, ptr float steps, float smooth, bool cover] bool [
+    zoomed = 100.0
+    if [m.layers[l].three] [ = no 'Only flat layers can be held still. Switch 3D off first.' ]
+    source = l
+    first = from
+    last = from add count
+    base = m.high first, [m.low last, at_frame]
+    drop_way []
+    forget []
+    int n = count add 1
+    mid_x = sys.alloc n
+    mid_y = sys.alloc n
+    turn = sys.alloc n
+    grow = sys.alloc n
+    base_x = sys.alloc 1
+    base_y = sys.alloc 1
+    float cx = 0.0
+    float cy = 0.0
+    if [not m.centered l] [
+        cx = [m.layer_w l] div 2.0
+        cy = [m.layer_h l] div 2.0
+    ]
+    int k = 0
+    if [smooth gt 0.0] [
+        # How far the picture went in all, and how it would have gone calmly.
+        float x = 0.0
+        float y = 0.0
+        float a = 0.0
+        float g = 0.0
+        while [k lt n] [
+            mid_x[k] = x
+            mid_y[k] = y
+            turn[k] = degrees a
+            grow[k] = g
+            if [k lt count] [
+                x = x add steps[k mul 5 add 1]
+                y = y add steps[k mul 5 add 2]
+                a = a add steps[k mul 5 add 3]
+                g = g add steps[k mul 5 add 4]
+            ]
+            k = k add 1
+        ]
+        float frames = high 0.5, [smooth mul m.comps[m.layers[l].comp].fps]
+        way_x = soften mid_x, n, frames
+        way_y = soften mid_y, n, frames
+        way_turn = soften turn, n, frames
+        way_grow = soften grow, n, frames
+        k = 0
+        while [k lt n] [
+            way_x[k] = cx add way_x[k] sub mid_x[k]
+            way_y[k] = cy add way_y[k] sub mid_y[k]
+            way_grow[k] = exp way_grow[k]
+            grow[k] = exp grow[k]
+            mid_x[k] = cx
+            mid_y[k] = cy
+            k = k add 1
+        ]
+        = hold l, true, true, smooth, cover
+    ]
+    # What is in the middle at `base` is followed both ways.
+    int b = base sub first
+    mid_x[b] = cx
+    mid_y[b] = cy
+    turn[b] = 0.0
+    grow[b] = 1.0
+    k = b
+    while [k lt count] [
+        ptr float d = steps
+        int at = k mul 5
+        float more = exp d[at add 4]
+        float ux = [mid_x[k] sub cx] mul more
+        float uy = [mid_y[k] sub cy] mul more
+        float a = d[at add 3]
+        mid_x[k add 1] = cx add d[at add 1] add [cos a mul ux] sub [sin a mul uy]
+        mid_y[k add 1] = cy add d[at add 2] add [sin a mul ux] add [cos a mul uy]
+        turn[k add 1] = turn[k] add degrees a
+        grow[k add 1] = grow[k] mul more
+        k = k add 1
+    ]
+    k = b sub 1
+    while [k ge 0] [
+        ptr float d = steps
+        int at = k mul 5
+        float more = exp d[at add 4]
+        float ux = [mid_x[k add 1] sub cx sub d[at add 1]] div more
+        float uy = [mid_y[k add 1] sub cy sub d[at add 2]] div more
+        float a = d[at add 3]
+        mid_x[k] = cx add [cos a mul ux] add [sin a mul uy]
+        mid_y[k] = cy add [cos a mul uy] sub [sin a mul ux]
+        turn[k] = turn[k add 1] sub degrees a
+        grow[k] = grow[k add 1] div more
+        k = k sub 1
+    ]
+    = hold l, true, true, 0.0, cover
+]
+fn settle [int l, str key] int [
+    int p = prop_of l, key
+    int i = 1
+    while [i lt m.props[p].count] [
+        int d = 0
+        while [d lt 3] [
+            float off = m.props[p].keys[i].v[d] sub m.props[p].keys[0].v[d]
+            if [off gt 0.0001 or off lt 0.0 sub 0.0001] [ = 0 ]
+            d = d add 1
+        ]
+        i = i add 1
+    ]
+    if [m.props[p].count gt 0] [ m.clear_keys p, m.props[p].keys[0].t ]
+    = 0
+]
+
+arr int 4 corner = [0, 0, 0, 0]
+# Which point is which corner: around their middle, from the top left on.
+fn find_corners [] bool [
+    if [track.point_count ne 4] [ = no 'Four track points are needed, one for each corner.' ]
+    float mx = 0.0
+    float my = 0.0
+    arr float 4 x = [0.0, 0.0, 0.0, 0.0]
+    arr float 4 y = [0.0, 0.0, 0.0, 0.0]
+    int i = 0
+    while [i lt 4] [
+        if [not [place i, base, true]] [ = no 'A point lies behind the camera.' ]
+        x[i] = got_x
+        y[i] = got_y
+        mx = mx add [got_x div 4.0]
+        my = my add [got_y div 4.0]
+        corner[i] = i
+        i = i add 1
+    ]
+    # In the order of a clock.
+    i = 0
+    while [i lt 3] [
+        int j = i add 1
+        while [j lt 4] [
+            float ai = atan2 [y[corner[i]] sub my], [x[corner[i]] sub mx]
+            float aj = atan2 [y[corner[j]] sub my], [x[corner[j]] sub mx]
+            if [aj lt ai] [
+                int was = corner[i]
+                corner[i] = corner[j]
+                corner[j] = was
+            ]
+            j = j add 1
+        ]
+        i = i add 1
+    ]
+    # The top left one is nearest to that corner.
+    int best = 0
+    i = 1
+    while [i lt 4] [
+        if [x[corner[i]] add y[corner[i]] lt x[corner[best]] add y[corner[best]]] [ best = i ]
+        i = i add 1
+    ]
+    arr int 4 was = [0, 0, 0, 0]
+    was = corner
+    i = 0
+    while [i lt 4] [
+        corner[i] = was[[best add i] mod 4]
+        i = i add 1
+    ]
+    = true
+]
+
+# Fits a layer between four points, with the effect Corner pin.
+pub fn pin [int l, int target, int at_frame, bool only_picked] bool [
+    if [target eq l] [ = no 'Choose another layer to put between the points.' ]
+    int kind = m.layers[target].kind
+    if [kind eq m.l_null or kind eq m.l_audio or kind eq m.l_adjust or [m.looks_on kind]] [ = no 'This layer has no picture to put there.' ]
+    if [not [range l, at_frame, only_picked]] [ = false ]
+    if [not [find_corners []]] [ = false ]
+    int entry = cat.find_entry cat.in_effect, 'corner_pin'
+    int part = none []
+    int i = 0
+    while [i lt m.layers[target].parts] [
+        if [m.parts[m.layers[target].part[i]].entry eq entry] [ part = m.layers[target].part[i] ]
+        i = i add 1
+    ]
+    if [part lt 0] [ part = m.new_part target, entry ]
+    i = 0
+    while [i lt 4] [
+        str key = 'top_left'
+        if [i eq 1] [ key = 'top_right' ]
+        if [i eq 2] [ key = 'bottom_right' ]
+        if [i eq 3] [ key = 'bottom_left' ]
+        int p = m.prop target, part, key
+        m.clear_keys p, [m.to_layer target, base]
+        m.props[p].expr_on = false
+        int f = first
+        while [f le last] [
+            if [place corner[i], f, true] [
+                float x = got_x
+                float y = got_y
+                if [space.layer_matrix target, f] [ if [space.inverse []] [
+                    space.unmap x, y
+                    float t = m.to_layer target, f
+                    m.add_key p, t
+                    m.set p, t, space.px, space.py, 0.0, 0.0
+                ] ]
+            ]
+            f = f add 1
+        ]
+        i = i add 1
+    ]
+    = true
+]

@@ -1,0 +1,79 @@
+# Measures texts and shapes for expressions that call sourceRectAtTime.
+#
+# Drawing needs the values of expressions, and these need the size of drawn
+# things. So `expr_run` only notes what it wants to know, and whoever needs the
+# values calls `settle`, and works them out again as long as it says true.
+use './model.zn' as m
+use './value.zn' as value
+use './expr_run.zn' as run
+use './vector.zn' as vector
+use './type.zn' as type
+
+ptr int layers = null
+ptr float times = null
+
+pub fn settle [] bool [
+    int n = run.wants
+    if [n eq 0] [ = false ]
+    if [not layers] [
+        layers = sys.alloc run.want_most
+        times = sys.alloc run.want_most
+    ]
+    int i = 0
+    while [i lt n] [
+        layers[i] = run.want_layer[i]
+        times[i] = run.want_time[i]
+        i = i add 1
+    ]
+    run.wants = 0
+    i = 0
+    while [i lt n] [
+        measure layers[i], times[i]
+        i = i add 1
+    ]
+    = true
+]
+
+fn measure [int l, float t] int [
+    if [l lt 0 or l ge m.layer_count] [ = 0 ]
+    if [not m.layers[l].used] [ = 0 ]
+    float x0 = 0.0
+    float y0 = 0.0
+    float x1 = 0.0
+    float y1 = 0.0
+    int before = run.wants
+    if [m.layers[l].kind eq m.l_text] [
+        if [type.box l, t] [
+            x0 = type.bx0
+            y0 = type.by0
+            x1 = type.bx1
+            y1 = type.by1
+        ]
+    ] else [ if [m.layers[l].kind eq m.l_shape] [
+        if [vector.box l, t] [
+            x0 = vector.bx0
+            y0 = vector.by0
+            x1 = vector.bx1
+            y1 = vector.by1
+        ]
+    ] ]
+    # Its own size may depend on another box. Then it is measured again after
+    # that one.
+    bool sure = run.wants eq before
+    if [not sure] [ run.ask l, t ]
+    = run.measured l, t, x0, y0, [x1 sub x0], [y1 sub y0], sure
+]
+
+# Everything a frame needs to know. Costs next to nothing without such
+# expressions.
+pub fn prepare [int comp, float t] int [
+    if [not run.measures] [ = 0 ]
+    int round = 0
+    while [round lt 12] [
+        value.signature comp, t
+        if [not settle []] [ = round ]
+        round = round add 1
+    ]
+    run.wants = 0
+    = round
+]

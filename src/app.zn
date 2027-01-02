@@ -1,0 +1,885 @@
+# Galva: the window, where the panels are, the keys, playing, and the command
+# line.
+use 'rve' as rve
+use './kit.zn' as kit
+use './theme.zn' as theme
+use './model.zn' as m
+use './session.zn' as s
+use './lottie.zn' as lottie
+use './commands.zn' as cmd
+use './toolbar.zn' as toolbar
+use './project.zn' as project
+use './library.zn' as library
+use './controls.zn' as controls
+use './arrange.zn' as arrange
+use './viewer.zn' as viewer
+use './timeline.zn' as timeline
+use './dialogs.zn' as dialogs
+use './cards.zn' as cards
+use './demo.zn' as demo
+use './track.zn' as track
+use './calm.zn' as calm
+use './hunt.zn' as hunt
+use './engine.zn' as engine
+use './guest.zn' as guest
+use './hands.zn' as hands
+use './mcp.zn' as mcp
+use './export.zn' as export
+use './sound.zn' as sound
+use './type.zn' as type
+use './render.zn' as render
+use './rects.zn' as rects
+extern fn getenv [str name] str
+extern fn get_nprocs [] int
+extern fn floor [float x] float
+
+int me = 40
+float gap = 6.0
+# Sizes of the panels around the viewer, as the person left them.
+float left_w = 272.0
+float right_w = 316.0
+float bottom_h = 372.0
+float left_part = 0.44
+bool full = false
+float zoom = 1.0
+bool leaving = false
+int after_save = 0
+
+# Commands.
+
+fn with_picked [str what] int [
+    int i = 0
+    int on = 0 sub 1
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        if [str.eq what, 'toggle-visible'] [
+            if [on lt 0] [ on = not m.layers[l].visible ]
+            m.layers[l].visible = on eq 1
+        ]
+        if [str.eq what, 'toggle-lock'] [
+            if [on lt 0] [ on = not m.layers[l].locked ]
+            m.layers[l].locked = on eq 1
+        ]
+        if [str.eq what, 'toggle-solo'] [
+            if [on lt 0] [ on = not m.layers[l].solo ]
+            m.layers[l].solo = on eq 1
+        ]
+        if [str.eq what, 'toggle-three'] [
+            if [on lt 0] [ on = not m.layers[l].three ]
+            m.layers[l].three = on eq 1
+        ]
+        if [str.eq what, 'toggle-blur'] [
+            if [on lt 0] [ on = not m.layers[l].blur ]
+            m.layers[l].blur = on eq 1
+            if [on eq 1] [ m.comps[s.comp].blur = true ]
+        ]
+        i = i add 1
+    ]
+    if [i eq 0] [ = 0 ]
+    = s.done 'Change layer', 0
+]
+
+fn key_here [str key] int [
+    int i = 0
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        int p = m.prop l, [0 sub 1], key
+        if [p ge 0] [ m.add_key p, [s.now l] ]
+        i = i add 1
+    ]
+    if [i eq 0] [ = 0 ]
+    = s.done 'Add keyframe', 0
+]
+
+fn work_area [int first, int last] int [
+    int frames = m.comps[s.comp].frames
+    if [first lt 0] [ first = 0 ]
+    if [last gt frames] [ last = frames ]
+    if [last le first] [ = 0 ]
+    m.comps[s.comp].work_first = first
+    m.comps[s.comp].work_last = last
+    = s.done 'Change work area', 0
+]
+
+fn work_layers [] int [
+    int i = 0
+    int a = m.comps[s.comp].frames
+    int b = 0
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        a = m.low a, m.layers[l].first
+        b = m.high b, m.layers[l].last
+        i = i add 1
+    ]
+    = work_area a, b
+]
+
+fn trim_comp [] int [
+    int c = s.comp
+    int first = m.comps[c].work_first
+    int long = m.comps[c].work_last sub first
+    if [long lt 1] [ = 0 ]
+    int i = 0
+    while [i lt m.comps[c].count] [
+        s.shift m.comps[c].order[i], [0 sub first]
+        i = i add 1
+    ]
+    int k = m.marker_count sub 1
+    while [k ge 0] [
+        if [m.marker_of k, c, [0 sub 1]] [
+            m.markers[k].t = m.markers[k].t sub first
+            if [m.markers[k].t add m.markers[k].long lt 0.0 or m.markers[k].t ge long] [ m.free_marker k ]
+        ]
+        k = k sub 1
+    ]
+    m.sort_markers []
+    m.comps[c].frames = long
+    m.comps[c].work_first = 0
+    m.comps[c].work_last = long
+    s.go [s.playhead sub first]
+    = s.done 'Trim composition', 0
+]
+
+fn save_as [] int [
+    str name = 'Untitled.galva'
+    if [[str.len s.file] gt 0] [ name = kit.temp [path.basename s.file] ]
+    = kit.save_file [kit.id me, 1], 'Save project', 'Galva projects:galva', name
+]
+
+fn save [] int [
+    if [[str.len s.file] eq 0] [ = save_as [] ]
+    s.save_file s.file
+    = after_saving []
+]
+
+# What had to wait until the project was saved: 1 new, 2 open, 3 quit.
+fn after_saving [] int [
+    int next = after_save
+    after_save = 0
+    if [s.changed []] [ = 0 ]
+    = go_on next
+]
+
+fn go_on [int next] int [
+    if [next eq 1] [
+        s.new_project []
+        dialogs.open_welcome []
+    ]
+    if [next eq 2] [ kit.open_file [kit.id me, 2], 'Open project', 'Projects:galva,aep;Galva projects:galva;After Effects projects:aep', false ]
+    if [next eq 3] [ leaving = true ]
+    if [next ge 1000] [ open_recent [next sub 1000] ]
+    = 0
+]
+
+# Asks before unsaved work would be lost.
+fn careful [int next] int [
+    if [not s.changed []] [ = go_on next ]
+    after_save = next
+    = kit.ask [kit.id me, 3], 'Save your changes?', 'This project has changes that are not saved yet.', 'Save', 'Don\'t save', false
+]
+
+fn open_recent [int i] int [
+    if [i ge s.recent_count] [ = 0 ]
+    str file = m.own s.recent[i]
+    s.open_file file
+    sys.free file
+    = 0
+]
+
+fn quality [int q] int [
+    s.quality = q
+    = 0
+]
+
+fn resize_all [float to] int [
+    if [to lt 0.7] [ to = 0.7 ]
+    if [to gt 2.5] [ to = 2.5 ]
+    zoom = to
+    s.zoom = to
+    = rve.stage_zoom zoom
+]
+
+fn perform [str name] int [
+    if [str.eq name, 'new'] [ = careful 1 ]
+    if [str.eq name, 'open'] [ = careful 2 ]
+    if [str.eq name, 'save'] [ = save [] ]
+    if [str.eq name, 'save-as'] [ = save_as [] ]
+    if [str.eq name, 'import'] [ = kit.open_file [kit.id me, 4], 'Import', project.types, true ]
+    if [str.eq name, 'settings'] [ = dialogs.open_settings [] ]
+    if [str.eq name, 'quit'] [ = careful 3 ]
+    if [str.eq name, 'undo'] [ = s.undo [] ]
+    if [str.eq name, 'redo'] [ = s.redo [] ]
+    if [str.eq name, 'palette'] [ = dialogs.open_palette [] ]
+    if [str.eq name, 'new-comp'] [ = dialogs.open_comp_settings [0 sub 1] ]
+    if [str.eq name, 'theme'] [
+        s.theme = 1 sub s.theme
+        if [s.theme eq 1] [ = theme.set_light [] ]
+        = theme.set_dark []
+    ]
+    if [str.eq name, 'rulers'] [ = viewer.rulers [] ]
+    if [str.eq name, 'fullscreen'] [
+        full = not full
+        = rve.stage_fullscreen full
+    ]
+    if [str.eq name, 'bigger'] [ = resize_all [zoom add 0.1] ]
+    if [str.eq name, 'smaller'] [ = resize_all [zoom sub 0.1] ]
+    if [str.eq name, 'shortcuts'] [ = dialogs.open_shortcuts [] ]
+    if [str.eq name, 'examples'] [ = dialogs.open_welcome [] ]
+    if [str.eq name, 'about'] [ = dialogs.open_about [] ]
+    if [str.starts name, 'tool-'] [
+        s.editing = 0 sub 1
+        if [str.eq name, 'tool-select'] [ s.tool = s.tool_select ]
+        if [str.eq name, 'tool-hand'] [ s.tool = s.tool_hand ]
+        if [str.eq name, 'tool-zoom'] [ s.tool = s.tool_zoom ]
+        if [str.eq name, 'tool-rotate'] [ s.tool = s.tool_rotate ]
+        if [str.eq name, 'tool-anchor'] [ s.tool = s.tool_anchor ]
+        if [str.eq name, 'tool-shape'] [ toolbar.next_shape [] ]
+        if [str.eq name, 'tool-pen'] [ s.tool = s.tool_pen ]
+        if [str.eq name, 'tool-text'] [ s.tool = s.tool_text ]
+        if [str.eq name, 'tool-camera'] [ s.tool = s.tool_camera ]
+        = 0
+    ]
+    if [str.starts name, 'zoom-'] [
+        if [str.eq name, 'zoom-in'] [ viewer.zoom_in [] ]
+        if [str.eq name, 'zoom-out'] [ viewer.zoom_out [] ]
+        if [str.eq name, 'zoom-full'] [ viewer.zoom_full [] ]
+        if [str.eq name, 'zoom-fit'] [ viewer.zoom_fit [] ]
+        = 0
+    ]
+    if [str.starts name, 'quality-'] [
+        if [str.eq name, 'quality-auto'] [ = quality 0 ]
+        if [str.eq name, 'quality-full'] [ = quality 1 ]
+        if [str.eq name, 'quality-half'] [ = quality 2 ]
+        = quality 4
+    ]
+    if [not s.has_comp []] [ = 0 ]
+    if [str.starts name, 'show-'] [
+        if [str.eq name, 'show-position'] [ = s.show_rows s.rows_position, kit.shift ]
+        if [str.eq name, 'show-scale'] [ = s.show_rows s.rows_scale, kit.shift ]
+        if [str.eq name, 'show-rotation'] [ = s.show_rows s.rows_rotation, kit.shift ]
+        if [str.eq name, 'show-opacity'] [ = s.show_rows s.rows_opacity, kit.shift ]
+        if [str.eq name, 'show-anchor'] [ = s.show_rows s.rows_anchor, kit.shift ]
+        if [str.eq name, 'show-animated'] [ = s.show_rows s.rows_animated, false ]
+        if [str.eq name, 'show-changed'] [ = s.show_rows s.rows_changed, false ]
+        if [str.eq name, 'show-effects'] [ = s.show_rows s.rows_effects, false ]
+        if [str.eq name, 'show-masks'] [ = s.show_rows s.rows_masks, false ]
+        if [str.eq name, 'show-audio'] [ = s.show_rows s.rows_audio, false ]
+        = s.show_rows s.rows_expressions, false
+    ]
+    if [str.eq name, 'export'] [ = dialogs.open_export [] ]
+    if [str.eq name, 'export-frame'] [ = kit.save_file [kit.id me, 5], 'Export this frame', 'Pictures:png', 'Frame.png' ]
+    if [str.eq name, 'cut'] [ = shared_clip [s.cut []] ]
+    if [str.eq name, 'copy'] [ = shared_clip [s.copy []] ]
+    if [str.eq name, 'paste'] [
+        str outside = kit.temp [rve.stage_clipboard []]
+        if [outside] [ if [str.starts outside, 'galva 1'] [ s.set_clip outside ] ]
+        = s.paste []
+    ]
+    if [str.eq name, 'duplicate'] [ = s.duplicate [] ]
+    if [str.eq name, 'split'] [ = s.split [] ]
+    if [str.eq name, 'delete'] [ = s.delete [] ]
+    if [str.eq name, 'select-all'] [ = s.pick_all [] ]
+    if [str.eq name, 'select-none'] [ = s.clear_selection [] ]
+    if [str.eq name, 'comp-settings'] [ = dialogs.open_comp_settings s.comp ]
+    if [str.eq name, 'play'] [ = toggle_play [] ]
+    if [str.eq name, 'loop'] [
+        s.looping = not s.looping
+        = 0
+    ]
+    if [str.eq name, 'first'] [ = go 0 ]
+    if [str.eq name, 'last'] [ = go [m.comps[s.comp].frames sub 1] ]
+    if [str.eq name, 'prev-frame'] [ = go [s.playhead sub 1] ]
+    if [str.eq name, 'next-frame'] [ = go [s.playhead add 1] ]
+    if [str.eq name, 'prev-ten'] [ = go [s.playhead sub 10] ]
+    if [str.eq name, 'next-ten'] [ = go [s.playhead add 10] ]
+    if [str.eq name, 'prev-key'] [
+        stop []
+        = s.jump [0 sub 1]
+    ]
+    if [str.eq name, 'next-key'] [
+        stop []
+        = s.jump 1
+    ]
+    if [str.eq name, 'go-to'] [ = dialogs.open_go_to [] ]
+    if [str.eq name, 'work-first'] [ = work_area s.playhead, m.comps[s.comp].work_last ]
+    if [str.eq name, 'work-last'] [ = work_area m.comps[s.comp].work_first, [s.playhead add 1] ]
+    if [str.eq name, 'work-layers'] [ = work_layers [] ]
+    if [str.eq name, 'trim-comp'] [ = trim_comp [] ]
+    if [str.eq name, 'add-marker'] [ = s.add_markers [] ]
+    if [str.eq name, 'edit-marker'] [ = dialogs.open_marker [] ]
+    if [str.eq name, 'clear-markers'] [ = s.clear_markers [] ]
+    if [str.eq name, 'add-text'] [
+        s.editing = s.add_text 'Text'
+        = 0
+    ]
+    if [str.eq name, 'add-solid'] [ = s.add_solid 0.18, 0.40, 1.0 ]
+    if [str.eq name, 'add-rect'] [ = s.add_shape 'rect' ]
+    if [str.eq name, 'add-ellipse'] [ = s.add_shape 'ellipse' ]
+    if [str.eq name, 'add-null'] [ = s.add_null [] ]
+    if [str.eq name, 'add-adjustment'] [ = s.add_adjustment [] ]
+    if [str.eq name, 'add-camera'] [ = s.add_camera [] ]
+    if [str.eq name, 'add-light'] [ = s.add_light [] ]
+    if [str.eq name, 'precompose'] [
+        if [s.picked_count [] eq 0] [ = 0 ]
+        = dialogs.open_precompose []
+    ]
+    if [str.eq name, 'rename'] [ = timeline.rename [] ]
+    if [str.eq name, 'to-start'] [ = s.layer_to_playhead false ]
+    if [str.eq name, 'to-end'] [ = s.layer_to_playhead true ]
+    if [str.eq name, 'trim-start'] [ = s.trim_to_playhead false ]
+    if [str.eq name, 'trim-end'] [ = s.trim_to_playhead true ]
+    if [str.eq name, 'stretch'] [ = dialogs.open_stretch [] ]
+    if [str.eq name, 'up'] [ = s.reorder [0 sub 1] ]
+    if [str.eq name, 'down'] [ = s.reorder 1 ]
+    if [str.eq name, 'top'] [ = s.reorder [0 sub 2] ]
+    if [str.eq name, 'bottom'] [ = s.reorder 2 ]
+    if [str.eq name, 'select-up'] [ = s.pick_next [0 sub 1] ]
+    if [str.eq name, 'select-down'] [ = s.pick_next 1 ]
+    if [str.eq name, 'remap'] [ = arrange.remap_picked [] ]
+    if [str.eq name, 'freeze'] [ = arrange.freeze [] ]
+    if [str.eq name, 'backwards'] [ = arrange.play_backwards [] ]
+    if [str.eq name, 'text-path'] [ = arrange.text_on_path [] ]
+    if [str.eq name, 'center'] [ = arrange.center [] ]
+    if [str.eq name, 'fit'] [ = controls.fit_picked [] ]
+    if [str.eq name, 'anchor'] [ = controls.center_anchor [] ]
+    if [str.eq name, 'ease'] [ = s.set_ease m.k_bezier, 3 ]
+    if [str.eq name, 'ease-in'] [ = s.set_ease m.k_bezier, 1 ]
+    if [str.eq name, 'ease-out'] [ = s.set_ease m.k_bezier, 2 ]
+    if [str.eq name, 'linear'] [ = s.set_ease m.k_linear, 3 ]
+    if [str.eq name, 'hold'] [ = s.set_ease m.k_hold, 2 ]
+    if [str.eq name, 'bounce'] [ = s.set_ease m.k_bounce, 2 ]
+    if [str.eq name, 'spring'] [ = s.set_ease m.k_spring, 2 ]
+    if [str.eq name, 'reverse'] [ = s.reverse_keys [] ]
+    if [str.eq name, 'key-position'] [ = key_here 'position' ]
+    if [str.eq name, 'key-scale'] [ = key_here 'scale' ]
+    if [str.eq name, 'key-rotation'] [ = key_here 'rotation' ]
+    if [str.eq name, 'key-opacity'] [ = key_here 'opacity' ]
+    if [str.starts name, 'track-'] [
+        if [str.eq name, 'track-point'] [ = hunt.add [] ]
+        if [str.eq name, 'track-forward'] [ = hunt.go 1, 0 ]
+        if [str.eq name, 'track-back'] [ = hunt.go [0 sub 1], 0 ]
+        if [str.eq name, 'track-calm'] [ = dialogs.open_calm [] ]
+        = dialogs.open_tracking []
+    ]
+    if [str.eq name, 'graph'] [
+        s.graph = not s.graph
+        = 0
+    ]
+    if [str.eq name, 'columns'] [ = timeline.next_columns [] ]
+    if [str.eq name, 'time-in'] [ = timeline.zoom_in [] ]
+    if [str.eq name, 'time-out'] [ = timeline.zoom_out [] ]
+    if [str.eq name, 'time-fit'] [ = timeline.zoom_fit [] ]
+    if [str.eq name, 'find-playhead'] [ = timeline.scroll_to_playhead [] ]
+    = with_picked name
+]
+
+# The system's clipboard gets what was copied too.
+fn shared_clip [int copied] int [
+    if [copied ne 0] [ rve.stage_set_clipboard s.clip ]
+    = copied
+]
+
+fn all_keys [] int [
+    if [kit.key eq 0 or kit.typing or dialogs.busy []] [ = 0 ]
+    bool words = s.editing ge 0
+    int i = 0
+    while [i lt cmd.count and kit.key ne 0] [
+        str keys = cmd.list[i].keys
+        str also = cmd.list[i].also
+        # While text is typed in the viewer only keys with Ctrl are commands.
+        if [not words or str.starts keys, 'Ctrl'] [
+            bool hit = false
+            if [[str.len keys] gt 0] [ hit = kit.chord keys ]
+            if [not hit and [str.len also] gt 0 and not words] [ hit = kit.chord also ]
+            if [hit] [ = perform cmd.list[i].name ]
+        ]
+        i = i add 1
+    ]
+    if [words or kit.key eq 0] [ = 0 ]
+    # Shift with P, S, R, T or A adds a row to those that show.
+    if [kit.chord 'Shift+P'] [ = perform 'show-position' ]
+    if [kit.chord 'Shift+S'] [ = perform 'show-scale' ]
+    if [kit.chord 'Shift+R'] [ = perform 'show-rotation' ]
+    if [kit.chord 'Shift+T'] [ = perform 'show-opacity' ]
+    if [kit.chord 'Shift+A'] [ = perform 'show-anchor' ]
+    if [kit.chord 'Alt+Left'] [ = nudge_keys [0.0 sub 1.0] ]
+    if [kit.chord 'Alt+Right'] [ = nudge_keys 1.0 ]
+    if [kit.chord 'Alt+Shift+Left'] [ = nudge_keys [0.0 sub 10.0] ]
+    if [kit.chord 'Alt+Shift+Right'] [ = nudge_keys 10.0 ]
+    if [kit.chord 'Alt+Page Up'] [ = shift_layers [0 sub 1] ]
+    if [kit.chord 'Alt+Page Down'] [ = shift_layers 1 ]
+    if [kit.chord 'Left'] [ = viewer.nudge [0.0 sub 1.0], 0.0 ]
+    if [kit.chord 'Right'] [ = viewer.nudge 1.0, 0.0 ]
+    if [kit.chord 'Up'] [ = viewer.nudge 0.0, [0.0 sub 1.0] ]
+    if [kit.chord 'Down'] [ = viewer.nudge 0.0, 1.0 ]
+    if [kit.chord 'Shift+Left'] [ = viewer.nudge [0.0 sub 10.0], 0.0 ]
+    if [kit.chord 'Shift+Right'] [ = viewer.nudge 10.0, 0.0 ]
+    if [kit.chord 'Shift+Up'] [ = viewer.nudge 0.0, [0.0 sub 10.0] ]
+    if [kit.chord 'Shift+Down'] [ = viewer.nudge 0.0, 10.0 ]
+    = 0
+]
+
+fn nudge_keys [float by] int [
+    if [s.nudge_keys by eq 0] [ = 0 ]
+    = s.done 'Move keyframes', 91
+]
+fn shift_layers [int by] int [
+    if [s.shift_picked by eq 0] [ = 0 ]
+    = s.done 'Move layer in time', 92
+]
+
+# Playing. The sound card keeps its own pace, so sound is laid down a little
+# ahead and the picture follows the clock.
+
+int play_from = 0
+int play_since = 0
+bool was_playing = false
+bool sound_on = false
+int sound_at = 0
+ptr int chunk = null
+int chunk_size = 4096
+int rate = 48000
+
+fn go [int frame] int [
+    s.go frame
+    if [s.playing] [ start_clock [] ]
+    = 0
+]
+
+fn stop [] int [
+    s.playing = false
+    = 0
+]
+
+fn toggle_play [] int [
+    s.playing = not s.playing
+    if [not s.playing] [ = 0 ]
+    int c = s.comp
+    if [s.playhead lt m.comps[c].work_first or s.playhead ge [m.comps[c].work_last sub 1]] [ s.go m.comps[c].work_first ]
+    = 0
+]
+
+fn sample_of [int frame] int [ = [frame mul [rate div m.comps[s.comp].fps]] as int ]
+
+fn start_clock [] int [
+    play_from = s.playhead
+    play_since = s.ticks []
+    if [not chunk] [
+        chunk = sys.alloc chunk_size
+        sound_on = rve.sound_open rate
+    ]
+    if [sound_on] [
+        rve.sound_clear []
+        rve.sound_pause false
+    ]
+    sound_at = sample_of play_from
+    = 0
+]
+
+# Keeps a quarter of a second of sound waiting.
+fn feed_sound [] int [
+    if [not sound_on] [ = 0 ]
+    int end = sample_of m.comps[s.comp].work_last
+    int turns = 0
+    while [[rve.sound_queued []] lt [rate div 4] and turns lt 8] [
+        turns = turns add 1
+        int n = chunk_size
+        if [sound_at ge end] [
+            if [not s.looping] [ = 0 ]
+            sound_at = sample_of m.comps[s.comp].work_first
+        ]
+        if [sound_at add n gt end] [ n = end sub sound_at ]
+        if [n le 0] [ = 0 ]
+        sound.mix s.comp, sound_at, n, chunk
+        rve.sound_put chunk, n
+        sound_at = sound_at add n
+    ]
+    = 0
+]
+
+# Moves the playhead with the time. True when it is on another frame now.
+fn play [] bool [
+    if [not s.has_comp []] [ s.playing = false ]
+    if [not s.playing] [
+        if [was_playing] [
+            if [sound_on] [
+                rve.sound_clear []
+                rve.sound_pause true
+            ]
+            was_playing = false
+        ]
+        = false
+    ]
+    if [not was_playing] [
+        was_playing = true
+        start_clock []
+    ]
+    feed_sound []
+    int c = s.comp
+    int first = m.comps[c].work_first
+    int last = m.comps[c].work_last
+    float since = [[s.ticks []] sub play_since] div 1000.0
+    int frame = play_from add [[since mul m.comps[c].fps] as int]
+    if [frame ge last] [
+        if [not s.looping] [
+            s.go [last sub 1]
+            s.playing = false
+            = true
+        ]
+        int long = last sub first
+        frame = first add [[frame sub first] mod long]
+    ]
+    if [frame eq s.playhead] [ = false ]
+    s.playhead = frame
+    = true
+]
+
+# The gaps between the panels can be dragged.
+fn gap_drag [int id, float x, float y, float w, float h, bool upright, float now, float way, float lo, float hi] float [
+    int me_too = kit.id me, id
+    int cursor = rve.cursor_ns
+    if [upright] [ cursor = rve.cursor_ew ]
+    if [kit.over x, y, w, h or kit.held me_too] [ kit.cursor cursor ]
+    if [kit.touch me_too, x, y, w, h] [ kit.remember me_too, 0, now ]
+    if [kit.held me_too] [
+        float by = kit.move_y
+        if [upright] [ by = kit.move_x ]
+        now = [kit.memory me_too, 0] add [by mul way]
+    ]
+    if [now gt hi] [ now = hi ]
+    if [now lt lo] [ now = lo ]
+    = now
+]
+
+fn panels [] int [
+    float w = kit.w
+    float h = kit.h
+    float top = toolbar.height
+    toolbar.draw 0.0, 0.0, w
+    float low = h sub gap
+    float most = h sub top sub 240.0
+    bottom_h = gap_drag 10, 0.0, [low sub bottom_h sub gap], w, gap, false, bottom_h, [0.0 sub 1.0], 160.0, most
+    float split = low sub bottom_h sub gap
+    float side = split sub top
+    left_w = gap_drag 11, [gap add left_w], top, gap, side, true, left_w, 1.0, 200.0, [w mul 0.35]
+    right_w = gap_drag 12, [w sub right_w sub gap sub gap], top, gap, side, true, right_w, [0.0 sub 1.0], 250.0, [w mul 0.4]
+    float upper = left_part mul side
+    upper = gap_drag 13, gap, [top add upper], left_w, gap, false, upper, 1.0, 120.0, [side sub 140.0]
+    left_part = upper div side
+    project.draw gap, top, left_w, upper
+    library.draw gap, [top add upper add gap], left_w, [side sub upper sub gap]
+    float mid = gap add left_w add gap
+    controls.draw [w sub gap sub right_w], top, right_w, side
+    viewer.draw mid, top, [w sub gap sub right_w sub gap sub mid], side
+    timeline.draw gap, [split add gap], [w sub gap sub gap], bottom_h
+    = 0
+]
+
+fn answers [] int [
+    str file = kit.picked_file [kit.id me, 1]
+    if [file] [
+        s.save_file file
+        after_saving []
+    ]
+    file = kit.picked_file [kit.id me, 2]
+    if [file] [ s.open_file file ]
+    file = kit.picked_file [kit.id me, 4]
+    if [file] [ project.import_many file ]
+    file = kit.picked_file [kit.id me, 5]
+    if [file] [
+        str text = m.save_text []
+        if [export.command_frame text, s.comp, s.playhead, file] [ kit.toast 'Frame exported' ]
+        else [ kit.problem export.problem ]
+        sys.free text
+    ]
+    int said = kit.answer [kit.id me, 3]
+    if [said eq 1] [ save [] ]
+    if [said eq 2] [
+        int next = after_save
+        after_save = 0
+        go_on next
+    ]
+    if [said eq 3] [ after_save = 0 ]
+    if [s.wish eq 1] [
+        s.wish = 0
+        perform 'new-comp'
+    ]
+    said = kit.answer [kit.id me, 6]
+    if [said eq 1] [ if [not s.recover []] [ kit.problem 'The unsaved work could not be read.' ] ]
+    if [said eq 2] [ s.drop_recovery [] ]
+    if [toolbar.chosen ge 0] [
+        int c = toolbar.chosen
+        toolbar.chosen = 0 sub 1
+        if [c ge 1000] [ careful c ]
+        else [ perform cmd.list[c].name ]
+    ]
+    if [dialogs.chosen ge 0] [
+        int c = dialogs.chosen
+        dialogs.chosen = 0 sub 1
+        perform cmd.list[c].name
+    ]
+    = 0
+]
+
+int told = 0
+fn messages [] int [
+    if [s.notice_count eq told] [ = 0 ]
+    told = s.notice_count
+    if [s.notice_bad] [ = kit.problem s.notice ]
+    = kit.toast s.notice
+]
+
+str shown_title = ''
+fn window_title [] int [
+    str name = 'Untitled'
+    if [[str.len s.file] gt 0] [ name = kit.temp [path.basename s.file] ]
+    if [s.changed []] [ name = kit.join name, ' •' ]
+    str title = str.concat name, ' – Galva'
+    if [str.eq title, shown_title] [
+        sys.free title
+        = 0
+    ]
+    if [[str.len shown_title] gt 0] [ sys.free shown_title ]
+    shown_title = title
+    = rve.stage_title title
+]
+
+str home = ''
+# Where the fonts and pictures of Galva are: next to the program, or where it
+# was built.
+fn assets [str program] str [
+    str given = getenv 'GALVA_ASSETS'
+    if [given] [ = m.own given ]
+    str dir = path.dirname program
+    str near = path.join dir, 'assets'
+    if [fs.exists near] [ = near ]
+    sys.free near
+    near = path.join dir, '../share/galva'
+    if [fs.exists near] [ = near ]
+    sys.free near
+    near = path.join dir, '../assets'
+    if [fs.exists near] [ = near ]
+    = m.own 'assets'
+]
+
+fn edit [str file] int [
+    str bold = path.join home, 'fonts/InterVariable.ttf'
+    int workers = s.workers
+    if [workers eq 0] [ workers = [get_nprocs []] sub 1 ]
+    if [workers lt 1] [ workers = 1 ]
+    if [workers gt 16] [ workers = 16 ]
+    engine.start workers, s.memory
+    if [not rve.stage_open 'Galva', 1600, 980] [
+        io.print 'Galva could not open a window.'
+        io.print [rve.stage_error []]
+        engine.stop []
+        = 1
+    ]
+    rve.stage_minimum 1080, 640
+    rve.stage_font_file bold
+    rve.stage_font 'Inter'
+    kit.start []
+    toolbar.init []
+    type.families []
+    if [s.theme eq 1] [ theme.set_light [] ]
+    resize_all s.zoom
+    bool ready = false
+    if [file] [
+        ready = s.open_file file
+    ]
+    if [not ready] [
+        if [s.has_recovery []] [
+            kit.ask [kit.id me, 6], 'Restore unsaved work?', 'Galva closed before this was saved.', 'Restore', 'Throw away', false
+        ] else [ dialogs.open_welcome [] ]
+    ]
+    while [not leaving] [
+        int ms = 500
+        if [engine.busy []] [ ms = 12 ]
+        if [track.running or calm.running] [ ms = 12 ]
+        if [guest.here []] [ ms = m.low ms, 30 ]
+        if [guest.at_work []] [ ms = m.low ms, 12 ]
+        if [s.playing] [ ms = 3 ]
+        kit.wait ms
+        bool draw = play []
+        engine.belongs s.work
+        engine.sync []
+        if [engine.pump []] [ draw = true ]
+        if [guest.tick [kit.idle []]] [ draw = true ]
+        if [not [hands.tracks []]] [ if [hunt.tick []] [ draw = true ] ]
+        s.autosave []
+        if [kit.quit] [
+            kit.quit = false
+            careful 3
+            draw = true
+        ]
+        if [draw or kit.fresh] [
+            messages []
+            window_title []
+            if [s.has_comp []] [ rects.prepare s.comp, s.playhead ]
+            kit.begin []
+            panels []
+            dialogs.draw []
+            answers []
+            all_keys []
+            kit.finish []
+            if [rects.settle []] [ kit.again [] ]
+        ]
+    ]
+    guest.stop []
+    track.abandon []
+    calm.abandon []
+    s.drop_recovery []
+    kit.stop []
+    rve.stage_close []
+    engine.stop []
+    = 0
+]
+
+# The command line.
+
+fn usage [] int [
+    str help = 'Galva, motion graphics for Linux
+
+  galva PROJECT                         open the editor
+  galva render PROJECT OUT OPTIONS      make a video, a gif or pictures
+  galva frame PROJECT N OUT.png         make one frame
+  galva mcp [PROJECT]                   let Claude and other assistants work in it
+  galva example N OUT.galva             write example project N (0 to 2)
+  galva help
+
+Options for render
+  --comp NAME     which composition (the main one)
+  --from N        first frame
+  --to N          last frame
+  --size half     full, half, third or quarter
+  --quality N     0 to 100 (80)
+  --silent        no sound
+
+The kind of file follows from its name: .mp4, .webm, .mov, .gif, .png, .wav'
+    io.print help
+    = 0
+]
+
+fn option [int argc, ptr str argv, str name] str [
+    int i = 2
+    while [i lt [argc sub 1]] [
+        if [str.eq argv[i], name] [ = argv[i add 1] ]
+        i = i add 1
+    ]
+    = null
+]
+
+fn number_of [str text, int other] int [
+    if [not text] [ = other ]
+    int n = 0
+    int i = 0
+    while [i lt [str.len text]] [
+        int c = str.at text, i
+        if [c lt 48 or c gt 57] [ = other ]
+        n = n mul 10 add [c sub 48]
+        i = i add 1
+    ]
+    = n
+]
+
+fn read_project [str file] str [
+    if [lottie.is_name file] [
+        int c = lottie.load file
+        if [c lt 0] [
+            io.print lottie.problem
+            = null
+        ]
+        m.main_comp = c
+        = m.save_text []
+    ]
+    str text = fs.read_text file
+    if [not text] [
+        io.print 'This project can not be read:'
+        io.print file
+        = null
+    ]
+    if [not m.load_text text] [
+        io.print m.problem
+        sys.free text
+        = null
+    ]
+    = text
+]
+
+fn comp_named [str name] int [
+    if [not name] [ = m.main_comp ]
+    int i = 0
+    while [i lt m.comp_count] [
+        if [m.comps[i].used] [ if [str.eq m.comps[i].name, name] [ = i ] ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn command [int argc, ptr str argv] int [
+    str what = argv[1]
+    if [str.eq what, 'example' and argc ge 4] [
+        m.clear []
+        demo.build [number_of argv[2], 0]
+        str text = m.save_text []
+        bool ok = fs.write_text argv[3], text
+        if [not ok] [ io.print 'The file could not be written.' = 1 ]
+        = 0
+    ]
+    if [str.eq what, 'frame' and argc ge 5] [
+        str text = read_project argv[2]
+        if [not text] [ = 1 ]
+        int c = comp_named [option argc, argv, '--comp']
+        if [c lt 0] [ io.print 'There is no composition with that name.' = 1 ]
+        if [export.command_frame text, c, [number_of argv[3], 0], argv[4]] [ = 0 ]
+        io.print export.problem
+        = 1
+    ]
+    if [str.eq what, 'render' and argc ge 4] [
+        str text = read_project argv[2]
+        if [not text] [ = 1 ]
+        int c = comp_named [option argc, argv, '--comp']
+        if [c lt 0] [ io.print 'There is no composition with that name.' = 1 ]
+        int div = 1
+        str size = option argc, argv, '--size'
+        if [size] [
+            if [str.eq size, 'half'] [ div = 2 ]
+            if [str.eq size, 'third'] [ div = 3 ]
+            if [str.eq size, 'quarter'] [ div = 4 ]
+        ]
+        bool with_sound = true
+        int i = 4
+        while [i lt argc] [
+            if [str.eq argv[i], '--silent'] [ with_sound = false ]
+            i = i add 1
+        ]
+        int first = number_of [option argc, argv, '--from'], m.comps[c].work_first
+        int last = [number_of [option argc, argv, '--to'], [m.comps[c].work_last sub 1]] add 1
+        int q = number_of [option argc, argv, '--quality'], 80
+        if [export.command_render text, c, first, last, div, q, with_sound, argv[3]] [ = 0 ]
+        io.print export.problem
+        = 1
+    ]
+    usage []
+    if [str.eq what, 'help' or str.eq what, '--help' or str.eq what, '-h'] [ = 0 ]
+    = 2
+]
+
+pub fn run [int argc, ptr str argv] int [
+    home = assets argv[0]
+    cards.folder = home
+    s.init []
+    type.init home
+    render.init []
+    if [argc lt 2] [ = edit null ]
+    str what = argv[1]
+    if [str.eq what, 'mcp'] [
+        str file = null
+        if [argc gt 2] [ file = argv[2] ]
+        = mcp.serve file
+    ]
+    if [str.eq what, 'render' or str.eq what, 'frame' or str.eq what, 'example' or str.starts what, '-' or str.eq what, 'help'] [
+        = command argc, argv
+    ]
+    = edit what
+]

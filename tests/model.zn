@@ -1,0 +1,127 @@
+use '../src/model.zn' as m
+use '../src/catalog.zn' as cat
+int bad = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn near [float a, float b] bool [
+    float d = a sub b
+    if [d lt 0.0] [ d = 0.0 sub d ]
+    = d lt 0.0005
+]
+# Whether a line of a key ends in a zero of its own.
+fn zeros [str s] bool [
+    int i = 0
+    int start = 0
+    while [i lt str.len s] [
+        if [[str.at s, i] eq 10] [
+            if [[str.at s, start] eq 107 and [str.at s, [i sub 1]] eq 48 and [str.at s, [i sub 2]] eq 32] [ = true ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    = false
+]
+fn main [] int [
+    m.init []
+    int none = 0 sub 1
+    int c = m.new_comp 'Main', 1920, 1080, 30.0, 300
+    int a = m.new_layer c, m.l_shape, 'It\'s \\ a "shape"', none
+    int part = m.new_part a, [cat.find_entry cat.in_shape, 'star']
+    int b = m.new_layer c, m.l_text, 'Title', none
+    int fx = m.new_part b, [cat.find_entry cat.in_effect, 'blur']
+    m.layers[a].parent = b
+    check [m.comps[c].order[0] eq b], 'new layers go on top'
+    int x = m.prop b, none, 'position'
+    check [near m.props[x].v[0], 960.0], 'starts in the middle'
+    m.add_key x, 0.0
+    m.set x, 30.0, 1200.0, 100.0, 0.0, 0.0
+    m.sample x, 15.0
+    check [near m.r0, 1080.0], 'linear x'
+    check [near m.r1, 320.0], 'linear y'
+    m.ease_key x, 0, true, true
+    m.ease_key x, 1, true, true
+    m.sample x, 15.0
+    check [near m.r0, 1080.0], 'ease middle'
+    m.sample x, 3.0
+    check [m.r0 lt 975.0 and m.r0 gt 960.0], 'ease starts slowly'
+    m.props[x].keys[0].tan_out[0] = 100.0
+    m.props[x].keys[0].tan_out[1] = 100.0
+    m.sample x, 15.0
+    check [m.r0 gt 1080.0], 'curved path'
+    int s = m.prop b, none, 'source'
+    m.set_words s, 0.0, 'Hello
+it\'s \\me'
+    m.set_expr [m.prop b, none, 'rotation'], 'time * 90', true
+    m.set_words s, 0.0, 'two
+lines'
+    str one = m.save_text []
+    check [m.load_text one], 'loads'
+    str two = m.save_text []
+    check [str.eq one, two], 'saves the same again'
+    check [str.eq m.props[s].words, 'two
+lines'], 'text survives'
+    check [m.props[x].count eq 2], 'keys survive'
+    check [near m.props[x].keys[0].tan_out[0], 100.0 and near m.props[x].keys[1].v[0], 1200.0], 'their numbers too'
+    # Zeros at the end of a key are not written: ten and zero must stay apart.
+    int turn = m.prop a, none, 'rotation'
+    m.add_key turn, 0.0
+    m.set turn, 10.0, 100.0, 0.0, 0.0, 0.0
+    m.set turn, 20.0, 0.0, 0.0, 0.0, 0.0
+    str short = m.save_text []
+    check [not zeros short], 'no zeros at the end of a key'
+    check [m.load_text short], 'short keys load'
+    check [near m.props[turn].keys[1].v[0], 100.0 and near m.props[turn].keys[2].v[0], 0.0], 'and say the same'
+    m.load_text one
+    int copy = m.duplicate_layer a
+    check [copy ne a and copy ge 0], 'duplicate'
+    check [m.layers[copy].parent eq b], 'copy keeps its parent'
+    check [m.layer_index copy eq [m.layer_index a sub 1]], 'copy lies above'
+    check [m.layers[copy].parts eq 1], 'copy has its shape'
+    int moved = m.move_key x, 0, 40.0
+    check [moved eq 1 and near m.props[x].keys[0].t, 30.0], 'keys stay in order'
+    m.move_key x, 1, 30.0
+    check [m.props[x].count eq 1], 'one key replaces another'
+    m.remove_key x, 0
+    check [near m.props[x].v[0], 960.0], 'last key leaves its value'
+    m.free_layer b
+    check [m.layers[a].parent eq none], 'parent is gone'
+    m.load_text one
+    m.layers[b].picked = true
+    m.props[x].keys[0].picked = true
+    m.props[x].keys[1].picked = true
+    str some = m.copy_keys c
+    check [m.paste_keys some, c, 100.0 eq 2], 'pastes two keys'
+    check [m.props[x].count eq 4], 'four keys now'
+    m.sample x, 130.0
+    check [near m.r0, 1200.0], 'pasted key has its value'
+    m.parts[fx].picked = true
+    str effect = m.copy_parts []
+    check [m.paste_parts effect, a eq 1], 'pastes an effect'
+    check [m.layers[a].parts eq 2], 'the layer has it'
+    check [m.duplicate_part fx ge 0 and m.layers[b].parts eq 2], 'duplicates an effect'
+    # Markers stay in the order of time and go with who they belong to.
+    m.new_marker none, b, 7.5, 0.0, 3, ''
+    m.new_marker c, none, 90.0, 0.0, 2, 'Zweiter, grün'
+    m.new_marker c, none, 30.0, 12.0, 4, 'First'
+    check [m.count_markers c, none eq 2 and [m.count_markers 0, b] eq 1], 'who has which markers'
+    int early = m.nth_marker c, none, 0
+    check [m.markers[early].t eq 30.0 and m.markers[early].long eq 12.0], 'the first marker'
+    str marked = m.save_text []
+    check [m.load_text marked and m.marker_count eq 3], 'markers are saved'
+    str same = m.save_text []
+    check [str.eq marked, same], 'markers come back the same'
+    check [str.eq m.markers[m.nth_marker c, none, 1].words, 'Zweiter, grün'], 'the words of a marker'
+    m.free_layer b
+    check [m.marker_count eq 2], 'the marker of a layer goes with it'
+    check [not m.load_text 'hello'], 'refuses other files'
+    check [m.load_text one], 'loads after a failure'
+    str three = m.save_text []
+    check [str.eq one, three], 'is the same after a failure'
+    if [bad eq 0] [ io.print 'model ok' ]
+    = bad
+]

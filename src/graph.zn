@@ -1,0 +1,952 @@
+# The graph editor: values or speeds of keyframed properties along the time,
+# with keyframes and their handles to drag, and a strip of ready eases.
+use 'rve' as rve
+use './catalog.zn' as cat
+use './model.zn' as m
+use './value.zn' as value
+use './session.zn' as s
+use './kit.zn' as kit
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './presets.zn' as presets
+use './commands.zn' as cmd
+use './timeline_view.zn' as tv
+use './timeline_keys.zn' as tk
+use './timeline_menus.zn' as menus
+extern fn pow [float a, float b] float
+extern fn floor [float v] float
+extern fn log10 [float v] float
+extern fn cos [float v] float
+
+int gr = 51
+int g_point = 1
+int g_handle = 2
+int g_select = 3
+int g_move = 4
+int g_frame = 5
+
+# 0 shows values, 1 speeds.
+pub int shows_speed = 0
+pub bool auto_fit = true
+# The values at the top and the bottom.
+float high = 100.0
+# How far the middle button moved it so far.
+float pan_up = 0.0
+float low = 0.0
+
+# Where the curves are painted.
+float gx = 0.0
+float gy = 0.0
+float gw = 0.0
+float gh = 0.0
+
+# One line: a number of a property, or the pace along a curved path.
+struct Line [
+    int prop
+    int dim
+    int color
+    bool pace
+]
+int most_lines = 48
+ptr Line lines = null
+int line_count = 0
+ptr float points = null
+int most_points = 4000
+bool path_note = false
+
+fn y_of [float v] float [ = gy add [[high sub v] div [high sub low] mul gh] ]
+fn value_at [float y] float [ = high sub [[y sub gy] div gh mul [high sub low]] ]
+
+fn add_lines [int l, int p] int [
+    int kind = m.kind_of p
+    if [not [cat.blends kind] or kind eq cat.t_path or m.props[p].count eq 0] [ = 0 ]
+    if [shows_speed eq 1 and [tk.any_bent p]] [
+        if [line_count lt most_lines] [
+            lines[line_count] = Line [p, 0, [theme.label [[line_count add 6] mod 12]], true]
+            line_count = line_count add 1
+        ]
+        = 0
+    ]
+    if [shows_speed eq 0 and [tk.any_bent p]] [ path_note = true ]
+    int dims = m.dims_of p
+    # A flat layer has a depth too, but it means nothing.
+    if [dims eq 3 and not m.layers[l].three] [ dims = 2 ]
+    int d = 0
+    while [d lt dims and line_count lt most_lines] [
+        int color = theme.label [[line_count add 6] mod 12]
+        if [dims gt 1] [
+            if [d eq 0] [ color = theme.label 1 ]
+            if [d eq 1] [ color = theme.label 3 ]
+            if [d eq 2] [ color = theme.label 0 ]
+            if [d eq 3] [ color = theme.label 10 ]
+        ]
+        lines[line_count] = Line [p, d, color, false]
+        line_count = line_count add 1
+        d = d add 1
+    ]
+    = 0
+]
+
+# The chosen properties, or else all animated ones of the chosen layers.
+fn collect [] int [
+    line_count = 0
+    path_note = false
+    int pass = 0
+    while [pass lt 2 and line_count eq 0] [
+        int i = 0
+        while [i lt m.comps[s.comp].count] [
+            int l = m.comps[s.comp].order[i]
+            int k = 0
+            while [k lt m.layers[l].count] [
+                int p = m.layers[l].props[k]
+                if [m.props[p].picked and pass eq 0] [ add_lines l, p ]
+                if [m.layers[l].picked and pass eq 1] [ add_lines l, p ]
+                k = k add 1
+            ]
+            i = i add 1
+        ]
+        pass = pass add 1
+    ]
+    = line_count
+]
+
+fn number_of [int d] float [
+    if [d eq 0] [ = m.r0 ]
+    if [d eq 1] [ = m.r1 ]
+    if [d eq 2] [ = m.r2 ]
+    = m.r3
+]
+
+# The value or speed at a time that lies between keyframe k and the next one.
+fn height_at [int i, int k, float t] float [
+    int p = lines[i].prop
+    int d = lines[i].dim
+    int n = m.props[p].count
+    if [shows_speed eq 0] [
+        m.sample p, t
+        = number_of d
+    ]
+    if [k lt 0 or k add 1 ge n] [ = 0.0 ]
+    if [m.props[p].keys[k].out_kind eq m.k_hold] [ = 0.0 ]
+    float a = m.props[p].keys[k].t
+    float b = m.props[p].keys[k add 1].t
+    float step = tv.least 0.05, [[b sub a] div 50.0]
+    float t0 = tv.largest a, [t sub step]
+    float t1 = tv.least [b sub 0.0001], [t add step]
+    m.sample p, t0
+    float x = m.r0
+    float y = m.r1
+    float z = m.r2
+    float v = number_of d
+    m.sample p, t1
+    float each = [tv.fps []] div [t1 sub t0]
+    if [lines[i].pace] [
+        x = m.r0 sub x
+        y = m.r1 sub y
+        z = m.r2 sub z
+        if [[m.dims_of p] lt 3] [ z = 0.0 ]
+        = [sqrt [[x mul x] add [y mul y] add [z mul z]]] mul each
+    ]
+    = [[number_of d] sub v] mul each
+]
+
+# The speed of a keyframe on one side, a second.
+fn key_speed [int i, int k, bool leaving] float [
+    int p = lines[i].prop
+    int d = lines[i].dim
+    if [leaving] [
+        if [k add 1 ge m.props[p].count] [ = 0.0 ]
+        if [m.props[p].keys[k].out_kind eq m.k_bezier] [ = m.props[p].keys[k].out_speed[d] mul [tv.fps []] ]
+        = height_at i, k, m.props[p].keys[k].t
+    ]
+    if [k eq 0] [ = 0.0 ]
+    int before = m.props[p].keys[k sub 1].out_kind
+    if [m.props[p].keys[k].in_kind eq m.k_bezier and before le m.k_bezier] [ = m.props[p].keys[k].in_speed[d] mul [tv.fps []] ]
+    = height_at i, [k sub 1], m.props[p].keys[k].t
+]
+fn key_height [int i, int k] float [
+    int p = lines[i].prop
+    int d = lines[i].dim
+    if [shows_speed eq 0] [ = m.props[p].keys[k].v[d] ]
+    if [k add 1 lt m.props[p].count] [ = key_speed i, k, true ]
+    = key_speed i, k, false
+]
+fn key_x [int i, int k] float [
+    int p = lines[i].prop
+    = tv.x_of [m.to_comp m.props[p].layer, m.props[p].keys[k].t]
+]
+
+# Fits the height to the curves, or to the chosen keyframes only.
+float seen_low = 0.0
+float seen_high = 0.0
+bool seen_any = false
+fn see [float v] int [
+    if [not seen_any or v lt seen_low] [ seen_low = v ]
+    if [not seen_any or v gt seen_high] [ seen_high = v ]
+    seen_any = true
+    = 0
+]
+fn fit_height [bool chosen] int [
+    seen_any = false
+    int i = 0
+    while [i lt line_count] [
+        int p = lines[i].prop
+        int k = 0
+        while [k lt m.props[p].count] [
+            if [not chosen or m.props[p].keys[k].picked] [
+                see [key_height i, k]
+                if [shows_speed eq 1] [ see [key_speed i, k, false] ]
+                if [k add 1 lt m.props[p].count and not chosen] [
+                    float a = m.props[p].keys[k].t
+                    float long = m.props[p].keys[k add 1].t sub a
+                    int u = 1
+                    while [u lt 24] [
+                        see [height_at i, k, [a add [long mul u div 24.0]]]
+                        u = u add 1
+                    ]
+                ]
+            ]
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    if [not seen_any] [ = 0 ]
+    if [shows_speed eq 1] [ see 0.0 ]
+    float room = seen_high sub seen_low
+    if [room lt 0.0001] [ room = tv.largest 1.0, [[tv.size seen_high] mul 0.5] ]
+    low = seen_low sub [room mul 0.14]
+    high = seen_high add [room mul 0.14]
+    = 1
+]
+
+# Lines across at round values.
+fn axis [] int [
+    float raw = [high sub low] mul 46.0 div gh
+    float step = pow 10.0, [floor [log10 raw]]
+    if [raw div step gt 5.0] [ step = step mul 10.0 ]
+    else [ if [raw div step gt 2.0] [ step = step mul 5.0 ] else [ step = step mul 2.0 ] ]
+    int places = 0
+    if [step lt 1.0] [ places = 1 ]
+    if [step lt 0.1] [ places = 2 ]
+    if [step lt 0.01] [ places = 3 ]
+    float v = [floor [low div step]] mul step
+    rve.text_numbers true
+    while [v le high] [
+        float y = y_of v
+        if [y gt [gy add 6.0] and y lt [gy add gh sub 4.0]] [
+            int alpha = 110
+            if [[tv.size v] lt [step mul 0.01]] [
+                alpha = 255
+                v = 0.0
+            ]
+            rve.paint_fill gx, y, gw, 1.0, theme.s2, alpha
+            kit.words [gx add 6.0], [y sub 15.0], 80.0, 15.0, [kit.number_text v, places], theme.small, 400, theme.mu, 0
+        ]
+        v = v add step
+    ]
+    rve.text_numbers false
+    = 0
+]
+
+fn minus [] int [ = 0 sub 1 ]
+fn add_point [int count, float x, float v] int [
+    points[count mul 2] = x
+    points[count mul 2 add 1] = tv.between [y_of v], [gy sub 3000.0], [gy add gh add 3000.0]
+    = count add 1
+]
+fn height_of [int i, int part, float x, bool flat, int l] float [
+    int p = lines[i].prop
+    int d = lines[i].dim
+    if [flat] [
+        if [shows_speed eq 1] [ = 0.0 ]
+        int near = m.high 0, part
+        = m.props[p].keys[near].v[d]
+    ]
+    float t = m.to_layer l, [tv.frame_at x]
+    t = tv.between t, m.props[p].keys[part].t, [m.props[p].keys[part add 1].t sub 0.0001]
+    = height_at i, part, t
+]
+fn curve_line [int i] int [
+    int p = lines[i].prop
+    int l = m.props[p].layer
+    int n = m.props[p].count
+    int part = minus []
+    float ending = gx add gw
+    while [part lt n] [
+        # From keyframe `part` to the next one; before the first and after the last too.
+        bool first = part lt 0
+        bool last = part add 1 ge n
+        float a = gx
+        float b = ending
+        if [m.layers[l].stretch lt 0.0] [
+            # Played backwards: a later keyframe lies further left.
+            if [not first] [ b = key_x i, part ]
+            if [not last] [ a = key_x i, [part add 1] ]
+        ] else [
+            if [not first] [ a = key_x i, part ]
+            if [not last] [ b = key_x i, [part add 1] ]
+        ]
+        float from = tv.largest a, gx
+        float to = tv.least b, ending
+        if [to gt from] [
+            bool flat = first or last
+            if [not flat] [ flat = m.props[p].keys[part].out_kind eq m.k_hold ]
+            int count = 0
+            float x = from
+            while [x lt to and count lt [most_points sub 2]] [
+                count = add_point count, x, [height_of i, part, x, flat, l]
+                x = x add 2.0
+                if [flat] [ x = to ]
+            ]
+            float ends = height_of i, part, to, flat, l
+            count = add_point count, to, ends
+            int alpha = 255
+            if [first or last] [ alpha = 110 ]
+            rve.paint_poly points, count, false, 1.75, lines[i].color, alpha
+            # Straight up or down to the next keyframe.
+            if [not first and not last] [
+                float next = key_height i, [part add 1]
+                float x1 = key_x i, [part add 1]
+                if [x1 gt gx and x1 lt ending and [tv.size [[y_of next] sub [y_of ends]]] gt 1.0] [
+                    rve.paint_line x1, [y_of ends], x1, [y_of next], 1.75, lines[i].color, 170
+                ]
+            ]
+        ]
+        part = part add 1
+    ]
+    = 0
+]
+
+# What an expression makes of it, faint.
+fn written_line [int i] int [
+    int p = lines[i].prop
+    if [shows_speed eq 1 or not m.props[p].expr_on or not m.props[p].expr] [ = 0 ]
+    int count = 0
+    float x = gx
+    while [x lt [gx add gw]] [
+        value.at p, [m.to_layer m.props[p].layer, [tv.frame_at x]]
+        float v = value.r0
+        if [lines[i].dim eq 1] [ v = value.r1 ]
+        if [lines[i].dim eq 2] [ v = value.r2 ]
+        if [lines[i].dim eq 3] [ v = value.r3 ]
+        count = add_point count, x, v
+        x = x add 5.0
+    ]
+    = rve.paint_poly points, count, false, 1.25, lines[i].color, 100
+]
+
+# Handles. The held one is named by its line, keyframe and side.
+int held_line = 0
+int held_key = 0
+bool held_leaving = false
+bool held_joined = false
+fn has_handle [int i, int k, bool leaving] bool [
+    int p = lines[i].prop
+    # A bent path has one pace, which only the speed graph can show.
+    if [shows_speed eq 0 and [tk.any_bent p]] [ = false ]
+    if [leaving] [
+        if [k add 1 ge m.props[p].count] [ = false ]
+        = m.props[p].keys[k].out_kind le m.k_bezier
+    ]
+    if [k eq 0] [ = false ]
+    = m.props[p].keys[k sub 1].out_kind le m.k_bezier
+]
+float hand_x = 0.0
+float hand_y = 0.0
+fn long_of [int p, int k, bool leaving] float [
+    if [leaving] [ = m.props[p].keys[k add 1].t sub m.props[p].keys[k].t ]
+    = m.props[p].keys[k].t sub m.props[p].keys[k sub 1].t
+]
+fn place_handle [int i, int k, bool leaving] int [
+    int p = lines[i].prop
+    int d = lines[i].dim
+    float long = long_of p, k, leaving
+    float reach = 1.0 div 3.0
+    if [leaving and m.props[p].keys[k].out_kind eq m.k_bezier] [ reach = m.props[p].keys[k].out_ease ]
+    if [not leaving and m.props[p].keys[k].in_kind eq m.k_bezier] [ reach = m.props[p].keys[k].in_ease ]
+    float speed = key_speed i, k, leaving
+    float way = reach mul long
+    if [not leaving] [ way = 0.0 sub way ]
+    hand_x = tv.x_of [m.to_comp m.props[p].layer, [m.props[p].keys[k].t add way]]
+    if [shows_speed eq 1] [ hand_y = y_of speed ]
+    else [ hand_y = y_of [m.props[p].keys[k].v[d] add [speed div [tv.fps []] mul way]] ]
+    = 0
+]
+fn plain_speed [int p, int k, int d] float [
+    float long = m.props[p].keys[k add 1].t sub m.props[p].keys[k].t
+    if [tk.bent p, k] [
+        if [d gt 0] [ = 0.0 ]
+        = [tk.path_length p, k] div long
+    ]
+    = [m.props[p].keys[k add 1].v[d] sub m.props[p].keys[k].v[d]] div long
+]
+# Makes a side a bezier that looks the same as it did.
+fn make_bezier [int i, int k, bool leaving] int [
+    int p = lines[i].prop
+    int d = 0
+    float third = 1.0 div 3.0
+    if [leaving] [
+        if [m.props[p].keys[k].out_kind eq m.k_bezier] [ = 0 ]
+        while [d lt 4] [
+            m.props[p].keys[k].out_speed[d] = plain_speed p, k, d
+            d = d add 1
+        ]
+        m.props[p].keys[k].out_kind = m.k_bezier
+        m.props[p].keys[k].out_ease = third
+        = 1
+    ]
+    if [m.props[p].keys[k].in_kind eq m.k_bezier] [ = 0 ]
+    while [d lt 4] [
+        m.props[p].keys[k].in_speed[d] = plain_speed p, [k sub 1], d
+        d = d add 1
+    ]
+    m.props[p].keys[k].in_kind = m.k_bezier
+    m.props[p].keys[k].in_ease = third
+    = 1
+]
+
+fn handle [int i, int k, bool leaving] int [
+    if [not [has_handle i, k, leaving]] [ = 0 ]
+    int p = lines[i].prop
+    place_handle i, k, leaving
+    float x = hand_x
+    float y = hand_y
+    float kx = key_x i, k
+    float ky = y_of [key_height i, k]
+    if [shows_speed eq 1] [ ky = y ]
+    rve.paint_line kx, ky, x, y, 1.25, lines[i].color, 200
+    bool mine = [kit.held [kit.id gr, g_handle]] and held_line eq i and held_key eq k and held_leaving eq leaving
+    float size = 3.5
+    if [mine or [kit.over [x sub 7.0], [y sub 7.0], 14.0, 14.0]] [ size = 5.0 ]
+    rve.paint_dot x, y, size, lines[i].color, 255
+    rve.paint_dot x, y, [size sub 1.5], theme.s1, 255
+    if [m.layers[m.props[p].layer].locked] [ = 0 ]
+    if [kit.touch [kit.id gr, g_handle], [x sub 7.0], [y sub 7.0], 14.0, 14.0] [
+        held_line = i
+        held_key = k
+        held_leaving = leaving
+        held_joined = false
+        if [has_handle i, k, [not leaving]] [
+            float other = key_speed i, k, [not leaving]
+            float here = key_speed i, k, leaving
+            held_joined = [tv.size [other sub here]] le [0.0001 add [[tv.size here] mul 0.001]]
+            if [kit.ctrl] [ held_joined = not held_joined ]
+        ]
+    ]
+    = 0
+]
+
+# Small numbers beside the mouse while dragging.
+fn say_number [float a, str unit, float b] int [
+    str text = kit.join3 [kit.number_text a, 1], unit, '   '
+    text = kit.join text, [kit.number_text b, 1]
+    float wide = [kit.width text, theme.small, 500] add 18.0
+    float x = tv.least [kit.mx add 14.0], [gx add gw sub wide sub 4.0]
+    float y = tv.largest gy, [kit.my sub 32.0]
+    kit.box x, y, wide, 22.0, 7.0, theme.s3
+    kit.words [x add 9.0], y, wide, 22.0, text, theme.small, 500, theme.tx, 0
+    = 0
+]
+bool said = false
+float said_a = 0.0
+float said_b = 0.0
+str said_unit = ''
+fn say_later [float a, str unit, float b] int [
+    said = true
+    said_a = a
+    said_b = b
+    said_unit = unit
+    = 0
+]
+
+fn drag_handle [] int [
+    int id = kit.id gr, g_handle
+    if [not [kit.held id]] [ = 0 ]
+    int i = held_line
+    int k = held_key
+    if [i ge line_count] [ = 0 ]
+    int p = lines[i].prop
+    int d = lines[i].dim
+    if [k ge m.props[p].count or not kit.moved] [ = 0 ]
+    make_bezier i, k, held_leaving
+    float long = long_of p, k, held_leaving
+    float away = m.to_layer m.props[p].layer, [tv.frame_at kit.mx]
+    away = away sub m.props[p].keys[k].t
+    if [not held_leaving] [ away = 0.0 sub away ]
+    float reach = tv.between [away div long], 0.001, 1.0
+    float speed = 0.0
+    if [not kit.shift] [
+        if [shows_speed eq 1] [ speed = [value_at kit.my] div [tv.fps []] ]
+        else [
+            speed = [[value_at kit.my] sub m.props[p].keys[k].v[d]] div [reach mul long]
+            if [not held_leaving] [ speed = 0.0 sub speed ]
+        ]
+    ]
+    if [lines[i].pace] [ speed = tv.largest 0.0, speed ]
+    if [held_leaving] [
+        m.props[p].keys[k].out_ease = reach
+        m.props[p].keys[k].out_speed[d] = speed
+    ] else [
+        m.props[p].keys[k].in_ease = reach
+        m.props[p].keys[k].in_speed[d] = speed
+    ]
+    if [held_joined] [
+        make_bezier i, k, [not held_leaving]
+        if [held_leaving] [ m.props[p].keys[k].in_speed[d] = speed ] else [ m.props[p].keys[k].out_speed[d] = speed ]
+    ]
+    s.live []
+    if [kit.let_go id] [ s.done 'Change easing', 0 ]
+    = say_later [reach mul 100.0], '%', [speed mul [tv.fps []]]
+]
+
+# Keyframes.
+float from_t = 0.0
+float from_v = 0.0
+float grab_t = 0.0
+int from_dim = 0
+bool from_picked = false
+int from_prop = 0
+int from_key = 0
+
+fn snaps [] int [
+    tv.snap_start []
+    tv.snap_add s.playhead
+    tv.snap_add m.comps[s.comp].work_first
+    tv.snap_add m.comps[s.comp].work_last
+    int i = 0
+    while [i lt line_count] [
+        int p = lines[i].prop
+        int k = 0
+        while [k lt m.props[p].count] [
+            if [not m.props[p].keys[k].picked] [ tv.snap_add [m.to_comp m.props[p].layer, m.props[p].keys[k].t] ]
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn point [int i, int k] int [
+    int p = lines[i].prop
+    float x = key_x i, k
+    if [x lt [gx sub 8.0] or x gt [gx add gw add 8.0]] [ = 0 ]
+    float y = y_of [key_height i, k]
+    bool on = m.props[p].keys[k].picked
+    float size = 7.0
+    if [kit.over [x sub 7.0], [y sub 7.0], 14.0, 14.0] [ size = 9.0 ]
+    int color = lines[i].color
+    if [on] [ color = theme.ac ]
+    rve.paint_round [x sub [size div 2.0]], [y sub [size div 2.0]], size, size, 2.5, color, 255
+    if [not on] [ rve.paint_round [x sub [size div 2.0] add 1.5], [y sub [size div 2.0] add 1.5], [size sub 3.0], [size sub 3.0], 1.5, theme.s1, 255 ]
+    if [m.layers[m.props[p].layer].locked] [ = 0 ]
+    if [kit.right_click [x sub 7.0], [y sub 7.0], 14.0, 14.0] [
+        if [not on] [
+            s.clear_keys []
+            tk.pick p, k, true
+        ]
+        = menus.key_menu p
+    ]
+    if [not [kit.touch [kit.id gr, g_point], [x sub 7.0], [y sub 7.0], 14.0, 14.0]] [ = 0 ]
+    if [on and kit.shift] [
+        tk.pick p, k, false
+        kit.drop_hold []
+        = 0
+    ]
+    if [not on] [
+        if [not kit.shift] [ s.clear_keys [] ]
+        tk.pick p, k, true
+    ]
+    from_picked = on
+    from_prop = p
+    from_key = k
+    from_dim = lines[i].dim
+    from_t = m.to_comp m.props[p].layer, m.props[p].keys[k].t
+    from_v = value_at kit.my
+    grab_t = tv.frame_at kit.mx
+    snaps []
+    = tk.hold []
+]
+
+fn drag_point [] int [
+    int id = kit.id gr, g_point
+    if [not [kit.held id]] [ = 0 ]
+    if [not kit.moved] [
+        if [kit.let_go id] [
+            tk.settle []
+            if [from_picked and not kit.shift] [
+                s.clear_keys []
+                tk.pick from_prop, from_key, true
+            ]
+        ]
+        = 0
+    ]
+    if [kit.key eq kit.key_escape] [
+        kit.use_key []
+        kit.drop_hold []
+        = tk.cancel []
+    ]
+    tv.push kit.mx
+    float to = tv.round [from_t add [tv.frame_at kit.mx] sub grab_t]
+    if [tv.snapping []] [ to = tv.round [tv.snap to] ]
+    float up = [value_at kit.my] sub from_v
+    # Shift keeps to one direction.
+    if [kit.shift] [ if [[tv.size kit.move_x] gt [tv.size kit.move_y]] [ up = 0.0 ] else [ to = from_t ] ]
+    if [shows_speed eq 1] [ tk.shift [to sub from_t], 0.0, 9 ] else [ tk.shift [to sub from_t], up, from_dim ]
+    s.live []
+    say_later to, ' f', [value_at kit.my]
+    if [not [kit.let_go id]] [ = 0 ]
+    tk.settle []
+    = s.done 'Move keyframes', 0
+]
+
+# A frame around several chosen keyframes, whose sides scale them.
+float fx0 = 0.0
+float fx1 = 0.0
+float fy0 = 0.0
+float fy1 = 0.0
+int frame_side = 0
+float f_pivot = 0.0
+float f_from = 0.0
+float f_middle = 0.0
+float f_height = 0.0
+fn drag_frame [] int [
+    int id = kit.id gr, g_frame
+    if [not kit.moved] [
+        if [kit.let_go id] [ tk.settle [] ]
+        = 0
+    ]
+    if [kit.key eq kit.key_escape] [
+        kit.use_key []
+        kit.drop_hold []
+        = tk.cancel []
+    ]
+    if [frame_side le 2] [
+        float to = f_from add [kit.move_x div tv.px]
+        tk.scale f_pivot, [tv.largest 0.02, [[to sub f_pivot] div [f_from sub f_pivot]]], 0.0, 1.0
+    ] else [
+        float up = f_height sub [kit.move_y div gh mul [high sub low]]
+        tk.scale 0.0, 1.0, f_middle, [[up sub f_middle] div [f_height sub f_middle]]
+    ]
+    s.live []
+    if [not [kit.let_go id]] [ = 0 ]
+    tk.settle []
+    = s.done 'Scale keyframes', 0
+]
+fn side [int which, float x, float y] int [
+    bool hot = kit.over [x sub 7.0], [y sub 7.0], 14.0, 14.0
+    if [hot] [ if [which le 2] [ kit.cursor rve.cursor_ew ] else [ kit.cursor rve.cursor_ns ] ]
+    int color = theme.mu
+    if [hot] [ color = theme.tx ]
+    rve.paint_dot x, y, 4.0, color, 255
+    if [not [kit.touch [kit.id gr, g_frame], [x sub 7.0], [y sub 7.0], 14.0, 14.0]] [ = 0 ]
+    frame_side = which
+    f_pivot = tv.frame_at fx1
+    f_from = tv.frame_at fx0
+    if [which eq 2] [
+        f_pivot = tv.frame_at fx0
+        f_from = tv.frame_at fx1
+    ]
+    f_middle = value_at fy1
+    f_height = value_at fy0
+    if [which eq 4] [
+        f_middle = value_at fy0
+        f_height = value_at fy1
+    ]
+    = tk.hold []
+]
+fn frame_box [] int [
+    if [kit.held [kit.id gr, g_frame]] [ = 0 ]
+    if [shows_speed eq 1 or [kit.held [kit.id gr, g_select]]] [ = 0 ]
+    int found = 0
+    int i = 0
+    while [i lt line_count] [
+        int p = lines[i].prop
+        int k = 0
+        while [k lt m.props[p].count] [
+            if [m.props[p].keys[k].picked] [
+                float x = key_x i, k
+                float y = y_of [key_height i, k]
+                if [found eq 0 or x lt fx0] [ fx0 = x ]
+                if [found eq 0 or x gt fx1] [ fx1 = x ]
+                if [found eq 0 or y lt fy0] [ fy0 = y ]
+                if [found eq 0 or y gt fy1] [ fy1 = y ]
+                found = found add 1
+            ]
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    if [found lt 2 or [fx1 sub fx0] lt 4.0] [ = 0 ]
+    float x0 = fx0 sub 12.0
+    float y0 = fy0 sub 12.0
+    float w = fx1 sub fx0 add 24.0
+    float h = fy1 sub fy0 add 24.0
+    rve.paint_ring x0, y0, w, h, 5.0, 1.0, theme.mu, 130
+    side 1, x0, [y0 add [h div 2.0]]
+    side 2, [x0 add w], [y0 add [h div 2.0]]
+    if [[fy1 sub fy0] gt 4.0] [
+        side 3, [x0 add [w div 2.0]], y0
+        side 4, [x0 add [w div 2.0]], [y0 add h]
+    ]
+    = 0
+]
+
+# Selecting with a box.
+fn select_box [] int [
+    int id = kit.id gr, g_select
+    if [not [kit.held id]] [ = 0 ]
+    if [not kit.moved] [
+        if [[kit.let_go id] and not kit.shift] [ s.clear_keys [] ]
+        = 0
+    ]
+    if [not kit.shift] [ s.clear_keys [] ]
+    float x0 = tv.least kit.grab_x, kit.mx
+    float x1 = tv.largest kit.grab_x, kit.mx
+    float y0 = tv.least kit.grab_y, kit.my
+    float y1 = tv.largest kit.grab_y, kit.my
+    int i = 0
+    while [i lt line_count] [
+        int p = lines[i].prop
+        int k = 0
+        while [k lt m.props[p].count and not m.layers[m.props[p].layer].locked] [
+            float x = key_x i, k
+            float y = y_of [key_height i, k]
+            if [x ge x0 and x le x1 and y ge y0 and y le y1] [ tk.pick p, k, true ]
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    rve.paint_round x0, y0, [x1 sub x0], [y1 sub y0], 3.0, theme.ac, 36
+    = rve.paint_ring x0, y0, [x1 sub x0], [y1 sub y0], 3.0, 1.0, theme.ac, 220
+]
+
+# Ctrl and a click on a curve adds a keyframe there.
+fn add_on_curve [] bool [
+    if [shows_speed eq 1] [ = false ]
+    int i = 0
+    while [i lt line_count] [
+        int p = lines[i].prop
+        int l = m.props[p].layer
+        float t = m.to_layer l, [tv.round [tv.frame_at kit.mx]]
+        m.sample p, [m.to_layer l, [tv.frame_at kit.mx]]
+        float off = tv.size [[y_of [number_of lines[i].dim]] sub kit.my]
+        if [off lt 7.0 and not m.layers[l].locked] [
+            if [[m.key_at p, t] lt 0] [
+                int k = m.add_key p, t
+                s.clear_keys []
+                tk.pick p, k, true
+                s.done 'Add keyframe', 0
+            ]
+            = true
+        ]
+        i = i add 1
+    ]
+    = false
+]
+
+fn wheel_here [] int [
+    if [not [kit.over gx, gy, gw, gh]] [ = 0 ]
+    if [kit.wheel_x ne 0.0] [ tv.scroll_by [kit.wheel_x mul 60.0] ]
+    float by = kit.wheel_y
+    if [by eq 0.0] [ = 0 ]
+    kit.wheel_y = 0.0
+    float times = 1.0 add [[tv.size by] mul 0.2]
+    if [by lt 0.0] [ times = 1.0 div times ]
+    if [kit.ctrl] [ = tv.zoom_at kit.mx, times ]
+    if [kit.shift] [ = tv.scroll_by [0.0 sub [by mul 70.0]] ]
+    auto_fit = false
+    if [kit.alt] [
+        # Zooms the values around the mouse.
+        float here = value_at kit.my
+        high = here add [[high sub here] div times]
+        low = here sub [[here sub low] div times]
+        = 0
+    ]
+    float step = [high sub low] mul by mul 0.1
+    high = high add step
+    low = low add step
+    = 0
+]
+
+# The tools below the curves.
+
+# A small picture of an ease.
+fn ease_picture [int which, float x, float y, float w, float h, int color] int [
+    int count = 25
+    int i = 0
+    bool curved = presets.ease_shape which
+    float x1 = presets.ease_curve[0]
+    float y1 = presets.ease_curve[1]
+    float x2 = presets.ease_curve[2]
+    float y2 = presets.ease_curve[3]
+    while [i lt count] [
+        float u = i div 24.0
+        float v = 1.0 sub u
+        float a = u
+        float b = u
+        if [curved] [
+            a = [3.0 mul v mul v mul u mul x1] add [3.0 mul v mul u mul u mul x2] add [u mul u mul u]
+            b = [3.0 mul v mul v mul u mul y1] add [3.0 mul v mul u mul u mul y2] add [u mul u mul u]
+        ] else [
+            if [which eq 12] [ b = 1.0 sub [[tv.size [cos [u mul 7.85]]] mul v] ]
+            if [which eq 13] [ b = 1.0 sub [[cos [u mul 15.0]] mul v mul v] ]
+            if [which eq 14 and i lt 24] [ b = 0.0 ]
+        ]
+        points[i mul 2] = x add [a mul w]
+        points[i mul 2 add 1] = y add h sub [b mul h]
+        i = i add 1
+    ]
+    = rve.paint_poly points, count, false, 1.5, color, 255
+]
+
+fn use_ease [int which] int [
+    int done = 0
+    int i = 0
+    while [tk.way i] [
+        int p = tk.way_prop
+        int k = tk.way_key
+        if [not m.layers[m.props[p].layer].locked] [ if [presets.ease_apply p, k, [k add 1], which] [ done = done add 1 ] ]
+        i = i add 1
+    ]
+    if [done eq 0] [ = s.say 'Select keyframes first.', true ]
+    = s.done 'Change easing', 0
+]
+
+fn tools [float x, float y, float w] int [
+    float at = x add 8.0
+    int now = kit.segments [kit.id gr, 10], at, y, 116.0, shows_speed, 'Value,Speed'
+    if [now ne shows_speed] [
+        shows_speed = now
+        collect []
+        fit_height false
+    ]
+    at = at add 124.0
+    if [kit.icon_toggle [kit.id gr, 11], at, y, 28.0, icons.graph, auto_fit, 'Always fit the height', ''] [ auto_fit = not auto_fit ]
+    at = at add 30.0
+    if [kit.icon_button [kit.id gr, 12], at, y, 28.0, icons.fit, 'Fit all curves', ''] [
+        fit_height false
+        tv.zoom_fit []
+    ]
+    at = at add 38.0
+    if [kit.icon_button [kit.id gr, 13], at, y, 28.0, icons.key_ease, 'Easy ease', [cmd.keys 'ease']] [ menus.send 'ease' ]
+    if [kit.icon_button [kit.id gr, 14], [at add 28.0], y, 28.0, icons.key_in, 'Ease in', [cmd.keys 'ease-in']] [ menus.send 'ease-in' ]
+    if [kit.icon_button [kit.id gr, 15], [at add 56.0], y, 28.0, icons.key_out, 'Ease out', [cmd.keys 'ease-out']] [ menus.send 'ease-out' ]
+    at = at add 92.0
+    if [kit.icon_button [kit.id gr, 16], at, y, 28.0, icons.duplicate, 'Copy ease', ''] [
+        if [not [tk.copy_ease []]] [ s.say 'Select keyframes first.', true ]
+    ]
+    kit.off = not tk.have_ease
+    if [kit.icon_button [kit.id gr, 17], [at add 28.0], y, 28.0, icons.paste, 'Paste ease', ''] [ tk.paste_ease [] ]
+    kit.off = false
+    at = at add 66.0
+    # The ready ones; the wheel moves them when there is no room for all.
+    float room = x add w sub at sub 6.0
+    if [room lt 40.0] [ = 0 ]
+    # Closer together when that is enough to show them all.
+    float each = floor [room div presets.ease_count]
+    if [each gt 36.0] [ each = 36.0 ]
+    if [each lt 28.0] [ each = 32.0 ]
+    int strip = kit.id gr, 18
+    float along = kit.memory strip, 0
+    if [kit.wheel_y ne 0.0] [
+        if [kit.over at, y, room, 28.0] [
+            along = along sub [kit.wheel_y mul 60.0]
+            kit.wheel_y = 0.0
+        ]
+    ]
+    along = tv.between along, 0.0, [tv.largest 0.0, [presets.ease_count mul each sub room]]
+    kit.remember strip, 0, along
+    kit.clip at, [y sub 3.0], room, 34.0
+    int i = 0
+    float wide = each sub 2.0
+    while [i lt presets.ease_count] [
+        float ex = at sub along add [i mul each]
+        bool hot = kit.over ex, y, wide, 28.0
+        int color = theme.mu
+        if [hot] [
+            kit.box ex, y, wide, 28.0, 7.0, theme.s3
+            color = theme.tx
+        ]
+        ease_picture i, [ex add [wide sub 16.0] div 2.0], [y add 9.0], 16.0, 11.0, color
+        kit.tip_on ex, y, wide, 28.0, [presets.ease_name i], ''
+        if [kit.click [kit.id 5110, i], ex, y, wide, 28.0] [ use_ease i ]
+        i = i add 1
+    ]
+    = kit.unclip []
+]
+
+pub fn draw [float x, float y, float w, float h] int [
+    if [not lines] [
+        lines = sys.alloc most_lines
+        points = sys.alloc [most_points mul 2]
+    ]
+    gx = x
+    gy = y
+    gw = w
+    gh = tv.largest 40.0, [h sub 38.0]
+    said = false
+    collect []
+    if [line_count eq 0] [
+        kit.empty x, y, w, gh, icons.graph, 'No curve to show', 'Select a layer or a property that has keyframes.'
+        = tools x, [y add h sub 32.0], w
+    ]
+    bool busy_now = [kit.held [kit.id gr, g_point]] or [kit.held [kit.id gr, g_handle]] or [kit.held [kit.id gr, g_frame]]
+    if [auto_fit and not busy_now] [ fit_height false ]
+    if [[high sub low] lt 0.000001] [ high = low add 1.0 ]
+    if [kit.held [kit.id gr, g_frame]] [ drag_frame [] ]
+    drag_handle []
+    drag_point []
+    collect []
+    kit.clip gx, gy, gw, gh
+    axis []
+    if [kit.touch [kit.id gr, g_select], gx, gy, gw, gh] [ if [kit.ctrl] [ if [add_on_curve []] [ kit.drop_hold [] ] ] ]
+    if [kit.pressed eq 2 and [kit.over gx, gy, gw, gh]] [
+        kit.hold [kit.id gr, g_move]
+        pan_up = 0.0
+    ]
+    if [kit.held [kit.id gr, g_move]] [
+        kit.cursor rve.cursor_grab
+        tv.scroll_by [0.0 sub kit.dx]
+        pan_up = pan_up add kit.dy
+        if [kit.dy ne 0.0 and [not auto_fit or [tv.size pan_up] gt 12.0]] [
+            auto_fit = false
+            float step = kit.dy div gh mul [high sub low]
+            high = high add step
+            low = low add step
+        ]
+    ]
+    wheel_here []
+    int i = 0
+    while [i lt line_count] [
+        written_line i
+        curve_line i
+        i = i add 1
+    ]
+    frame_box []
+    i = 0
+    while [i lt line_count] [
+        int p = lines[i].prop
+        int k = 0
+        while [k lt m.props[p].count] [
+            if [m.props[p].keys[k].picked] [
+                handle i, k, false
+                handle i, k, true
+            ]
+            k = k add 1
+        ]
+        k = 0
+        while [k lt m.props[p].count] [
+            point i, k
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    select_box []
+    str note = null
+    if [path_note] [ note = 'This path is curved. Shape its easing in the speed graph.' ]
+    if [shows_speed eq 1] [ note = 'Units a second' ]
+    if [note] [ kit.words [gx add 60.0], [gy add 4.0], [gw sub 72.0], 20.0, note, theme.small, 400, theme.mu, 2 ]
+    if [said] [ say_number said_a, said_unit, said_b ]
+    kit.unclip []
+    = tools x, [y add h sub 32.0], w
+]

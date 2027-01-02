@@ -1,0 +1,223 @@
+# The camera shakes in a known way in front of many marks while something moves
+# by itself. calm.zn has to find the movement, and latch.zn to take it back.
+use '../src/model.zn' as m
+use '../src/space.zn' as space
+use '../src/value.zn' as value
+use '../src/calm.zn' as calm
+use '../src/latch.zn' as latch
+use '../src/render.zn' as render
+link 'm'
+extern fn sin [float x] float
+extern fn cos [float x] float
+extern fn sqrt [float x] float
+
+int bad = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn no_one [] int [ = 0 sub 1 ]
+fn t_put [int l, str key, float a, float b, float c] int [ = m.set [m.prop l, [no_one []], key], 0.0, a, b, c, 1.0 ]
+fn t_key [int l, str key, float t, float a, float b, float c] int [
+    int p = m.prop l, [no_one []], key
+    m.add_key p, t
+    = m.set p, t, a, b, c, 1.0
+]
+fn low [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+fn high [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+
+int shot = 0
+int rig = 0
+int frames = 30
+int marks = 60
+arr int 60 mark = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+fn shake_x [int f] float [ = [7.0 mul [sin [f mul 2.1]]] add [3.0 mul [sin [f mul 0.9 add 1.0]]] ]
+fn shake_y [int f] float [ = 6.0 mul [sin [f mul 1.7 add 0.4]] ]
+
+# With `plain` there is nothing to see at all. `pan` goes that far each frame.
+fn t_scene [bool plain, float pan] int [
+    m.clear []
+    int inner = m.new_comp 'Shot', 480, 270, 24.0, frames
+    int ground = m.new_layer inner, m.l_solid, 'Ground', [no_one []]
+    t_put ground, 'width', 480.0, 0.0, 0.0
+    t_put ground, 'height', 270.0, 0.0, 0.0
+    t_put ground, 'color', 0.2, 0.3, 0.4
+    rig = m.new_layer inner, m.l_null, 'Rig', [no_one []]
+    t_put rig, 'anchor', 0.0, 0.0, 0.0
+    int f = 0
+    while [f lt frames] [
+        t_key rig, 'position', f, [240.0 add shake_x f sub [pan mul f]], [135.0 add shake_y f], 0.0
+        t_key rig, 'rotation', f, [1.5 mul [sin [f mul 1.3]]], 0.0, 0.0
+        float g = 100.0 add [0.4 mul f]
+        t_key rig, 'scale', f, g, g, 100.0
+        f = f add 1
+    ]
+    int i = 0
+    while [i lt marks and not plain] [
+        int l = m.new_layer inner, m.l_solid, 'Mark', [no_one []]
+        t_put l, 'width', [9.0 add [i mod 5 mul 3]], 0.0, 0.0
+        t_put l, 'height', [8.0 add [i mod 7 mul 2]], 0.0, 0.0
+        t_put l, 'anchor', 0.0, 0.0, 0.0
+        t_put l, 'position', [[[i mul 137] mod 620] sub 300.0], [[[i mul 89] mod 330] sub 160.0], 0.0
+        t_put l, 'color', [0.4 add [i mod 4 mul 0.2]], [0.9 sub [i mod 3 mul 0.3]], 0.7
+        m.layers[l].parent = rig
+        mark[i] = l
+        i = i add 1
+    ]
+    # Someone walks through.
+    int one = m.new_layer inner, m.l_solid, 'Walker', [no_one []]
+    if [not plain] [
+        t_put one, 'width', 60.0, 0.0, 0.0
+        t_put one, 'height', 110.0, 0.0, 0.0
+        t_put one, 'color', 0.9, 0.2, 0.1
+        t_key one, 'position', 0.0, 60.0, 160.0, 0.0
+        t_key one, 'position', 29.0, 420.0, 150.0, 0.0
+    ]
+    int main_comp = m.new_comp 'Main', 480, 270, 24.0, frames
+    shot = m.new_layer main_comp, m.l_comp, 'Shot', inner
+    = 0
+]
+
+float at_x = 0.0
+float at_y = 0.0
+fn t_seen [int i, float f] int [
+    space.layer_matrix mark[i], f
+    space.map 0.0, 0.0
+    float x = space.px
+    float y = space.py
+    space.layer_matrix shot, f
+    space.map x, y
+    at_x = space.px
+    at_y = space.py
+    = 0
+]
+fn t_say [str what, float worst, float most] int [
+    int w = [worst mul 1000.0] as int
+    if [worst gt most] [
+        io.print 'FAIL [what]: off by [w] thousandths'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn t_run [] bool [
+    if [not [calm.start shot]] [
+        io.print calm.problem
+        = false
+    ]
+    calm.finish []
+    = [str.len calm.problem] eq 0
+]
+
+# How far marks move from where they are at frame `base`, at most.
+fn t_moves [int base] float [
+    float worst = 0.0
+    int i = 0
+    while [i lt marks] [
+        t_seen i, base
+        float x = at_x
+        float y = at_y
+        int f = 0
+        while [f lt frames and x gt 0.0 and x lt 480.0 and y gt 0.0 and y lt 270.0] [
+            t_seen i, f
+            float dx = at_x sub x
+            float dy = at_y sub y
+            worst = high worst, [sqrt [[dx mul dx] add [dy mul dy]]]
+            f = f add 1
+        ]
+        i = i add 1
+    ]
+    = worst
+]
+
+# How much a mark is shaken: how far its place is from between its neighbours.
+fn t_shaking [] float [
+    float all = 0.0
+    int f = 1
+    while [f lt frames sub 1] [
+        t_seen 7, [f sub 1]
+        float x = at_x
+        float y = at_y
+        t_seen 7, [f add 1]
+        x = [x add at_x] div 2.0
+        y = [y add at_y] div 2.0
+        t_seen 7, f
+        float dx = at_x sub x
+        float dy = at_y sub y
+        all = all add sqrt [[dx mul dx] add [dy mul dy]]
+        f = f add 1
+    ]
+    = all div [frames sub 2]
+]
+
+fn still [] int [
+    t_scene false, 0.0
+    check [t_moves 12 gt 8.0], 'the scene does not shake'
+    check [t_run []], 'the shot was not measured'
+    int k = 0
+    bool all = true
+    while [k lt calm.total] [
+        if [calm.steps[k mul 5] lt 0.5] [ all = false ]
+        k = k add 1
+    ]
+    check all, 'some steps were not found'
+    check [latch.calm shot, 12, calm.first, calm.total, calm.steps, 0.0, false], 'the shot could not be held'
+    = t_say 'held still', [t_moves 12], 1.0
+]
+
+fn smooth [] int [
+    t_scene false, 2.0
+    float was = t_shaking []
+    check [t_run []], 'the pan was not measured'
+    check [latch.calm shot, 0, calm.first, calm.total, calm.steps, 0.4, true], 'the pan could not be calmed'
+    check [t_shaking [] lt was mul 0.12], 'the pan still shakes'
+    check [latch.zoomed gt 101.0 and latch.zoomed lt 135.0], 'the edges were not hidden'
+    # No corner of the frame may see past the picture.
+    float worst = 0.0
+    int f = 0
+    while [f lt frames] [
+        int i = 0
+        while [i lt 4] [
+            space.layer_matrix shot, f
+            space.inverse []
+            space.unmap [[i mod 2] mul 480.0], [[i div 2] mul 270.0]
+            worst = high worst, [high [0.0 sub space.px], [space.px sub 480.0]]
+            worst = high worst, [high [0.0 sub space.py], [space.py sub 270.0]]
+            i = i add 1
+        ]
+        f = f add 1
+    ]
+    = t_say 'an edge shows', worst, 0.01
+]
+
+fn nothing [] int [
+    t_scene true, 0.0
+    check [not [t_run []]], 'found a movement in an empty picture'
+    int text = m.new_layer m.layers[shot].comp, m.l_text, 'Words', [no_one []]
+    check [not [calm.start text]], 'words can not be calmed'
+    t_scene false, 0.0
+    check [calm.start shot], 'did not start'
+    calm.abandon []
+    check [not calm.running and calm.pump [] eq 0], 'it goes on'
+    = 0
+]
+
+fn main [] int [
+    m.init []
+    render.init []
+    still []
+    smooth []
+    nothing []
+    if [bad gt 0] [ = 1 ]
+    io.print 'calm ok'
+    = 0
+]

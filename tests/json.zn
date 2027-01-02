@@ -1,0 +1,70 @@
+# Reading and writing JSON.
+use '../src/json.zn' as json
+int bad = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn refuse [str text] int [ = check [[json.parse text] lt 0], text ]
+fn main [] int [
+    int top = json.parse ' {"a": [1, -2.5, 3e2, 25E-2], "b":{"c":"x\\n\\"\\u00e9\\ud83d\\ude00\\\\/"},"d":true,"e":null, "f":[] ,"g":{}} '
+    check [json.kind top eq json.k_object], 'an object'
+    check [json.count top eq 6], 'six members'
+    int a = json.get top, 'a'
+    check [json.count a eq 4], 'four numbers'
+    check [json.number [json.item a, 1] eq 0.0 sub 2.5], 'minus'
+    check [json.number [json.item a, 2] eq 300.0], 'times ten'
+    check [json.number [json.item a, 3] eq 0.25], 'by ten'
+    check [str.eq [json.words [json.get [json.get top, 'b'], 'c']], 'x
+"é😀\\/'], 'letters'
+    check [json.number [json.get top, 'd'] eq 1.0], 'true'
+    check [json.kind [json.get top, 'e'] eq json.k_null], 'null'
+    check [json.kind [json.get top, 'nope'] eq json.k_none], 'not there'
+    check [json.kind [json.get [json.get top, 'nope'], 'x'] eq json.k_none], 'nothing in nothing'
+    check [str.eq [json.words [json.get top, 'a']], ''], 'no words'
+    refuse ''
+    refuse '{'
+    refuse '[1,]'
+    refuse '{"a" 1}'
+    refuse '{a:1}'
+    refuse '[1] x'
+    refuse '"open'
+    refuse '"\\x"'
+    refuse 'tru'
+    refuse '01a'
+    refuse '-'
+    refuse '1.'
+    # Too deep is refused, not a crash.
+    str deep = '['
+    int i = 0
+    while [i lt 10] [
+        deep = str.concat deep, deep
+        i = i add 1
+    ]
+    refuse deep
+
+    json.start []
+    json.object ''
+    json.text 'name', 'a "b"
+c\\'
+    json.whole 'n', [0 sub 12]
+    json.list 'l'
+    json.real '', 0.5
+    json.real '', [0.0 sub 1.25]
+    json.real '', 2.9999
+    json.flag '', false
+    json.nothing ''
+    json.object ''
+    json.end []
+    json.end []
+    json.flag 'ok', true
+    json.end []
+    str out = json.finish []
+    check [str.eq out, '{"name":"a \\"b\\"\\nc\\\\","n":-12,"l":[0.5,-1.25,3,false,null,{}],"ok":true}'], out
+    check [json.parse out ge 0], 'reads what it wrote'
+    if [bad eq 0] [ io.print 'json ok' ]
+    = bad
+]

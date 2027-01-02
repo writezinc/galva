@@ -1,0 +1,673 @@
+# Menus, lists to pick from, and the menu bar. Their lines are kept here from
+# the moment they open, so `draw` can paint them above everything at the end of
+# the frame. See kit.zn.
+use 'rve' as rve
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './kit_core.zn' as core
+use './kit_basic.zn' as basic
+use './kit_text.zn' as field
+
+# Kinds of lines: 0 can be picked, 1 a gap, 2 a heading, 3 opens another menu.
+struct Line [
+    int kind
+    int parent
+    int action
+    str icon
+    str label
+    str keys
+    bool off
+    int check
+]
+ptr Line lines = null
+int room = 0
+int count = 0
+int parent = 0
+
+int owner = 0
+bool open = false
+bool closing = false
+int opened_at = 0
+int closed_at = 0
+int picked_owner = 0
+int picked = 0
+int most_deep = 6
+int deep = 0
+arr int 8 level_sub = [0, 0, 0, 0, 0, 0, 0, 0]
+arr float 8 level_x = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+arr float 8 level_y = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+arr int 8 level_at = [0, 0, 0, 0, 0, 0, 0, 0]
+float from_h = 0.0
+int waiting = 0
+int waiting_since = 0
+int bar_id = 0
+# Its line and one, after it was closed by a key: it stays closed until the mouse moves again.
+int left_sub = 0
+int bar_open = 0
+float bar_x = 0.0
+float bar_y = 0.0
+float bar_w = 0.0
+float bar_h = 0.0
+
+fn forget [] int [
+    int i = 0
+    while [i lt count] [
+        sys.free lines[i].icon
+        sys.free lines[i].label
+        sys.free lines[i].keys
+        i = i add 1
+    ]
+    count = 0
+    = 0
+]
+pub fn menu_start [] int [
+    forget []
+    open = false
+    closing = false
+    parent = 0 sub 1
+    = 0
+]
+fn add [int kind, int action, str icon, str label, str keys] int [
+    if [count eq room] [
+        room = room mul 2 add 64
+        if [lines] [ lines = sys.realloc lines, room ]
+        else [ lines = sys.alloc room ]
+    ]
+    int none = 0 sub 1
+    lines[count] = Line [kind, parent, action, [core.copy icon], [core.copy label], [core.copy keys], false, none]
+    count = count add 1
+    = 0
+]
+pub fn menu_item [int action, str icon, str label, str keys] int [ = add 0, action, icon, label, keys ]
+pub fn menu_gap [] int [ = add 1, 0, null, null, null ]
+pub fn menu_title [str label] int [ = add 2, 0, null, label, null ]
+pub fn menu_off [] int [
+    if [count gt 0] [ lines[count sub 1].off = true ]
+    = 0
+]
+pub fn menu_check [bool on] int [
+    if [count gt 0] [
+        lines[count sub 1].check = 0
+        if [on] [ lines[count sub 1].check = 1 ]
+    ]
+    = 0
+]
+pub fn menu_sub [str icon, str label] int [
+    add 3, 0, icon, label, null
+    parent = count sub 1
+    = 0
+]
+pub fn menu_sub_end [] int [
+    if [parent ge 0] [ parent = lines[parent].parent ]
+    = 0
+]
+
+fn show [int id, float x, float y, float h] int [
+    owner = id
+    open = count gt 0
+    closing = false
+    opened_at = core.now
+    picked = 0
+    picked_owner = 0
+    deep = 1
+    left_sub = 0
+    level_sub[0] = 0 sub 1
+    level_at[0] = 0 sub 1
+    level_x[0] = x
+    level_y[0] = y
+    from_h = h
+    waiting = 0 sub 1
+    core.again []
+    = 0
+]
+pub fn menu_open [int id, float x, float y] int [
+    bar_id = 0
+    = show id, x, y, 0.0
+]
+pub fn menu_under [int id, float x, float y, float w, float h] int [
+    bar_id = 0
+    = show id, x, [y add h add 4.0], h
+]
+pub fn menu_picked [int id] int [
+    if [picked_owner ne id or picked eq 0] [ = 0 ]
+    int p = picked
+    picked = 0
+    picked_owner = 0
+    = p
+]
+pub fn menu_shown [int id] bool [ = open and owner eq id ]
+
+fn shut [] int [
+    if [open] [
+        closed_at = core.now
+        closing = true
+    ]
+    open = false
+    core.again []
+    = 0
+]
+
+# Names in a row. Returns the menu that has to be filled now.
+pub fn menu_bar [int id, float x, float y, float h, str names] int [
+    int n = core.entries names
+    int want = 0 sub 1
+    int i = 0
+    float round = theme.round h
+    bool mine = open and owner eq id and bar_id eq id
+    float start = x
+    while [i lt n] [
+        str name = core.entry names, i
+        float w = 18.0 add core.width_of name, theme.text, 500
+        bool inside = core.mx ge x and core.my ge y and core.mx lt x add w and core.my lt y add h
+        bool now = mine and bar_open eq i
+        if [now or [core.over x, y, w, h]] [ core.box x, y, w, h, round, theme.s2 ]
+        core.words_at [x add 9.0], y, [w sub 10.0], h, name, theme.text, 500, theme.tx, 0
+        bool hit = core.touch [core.id id, i], x, y, w, h
+        if [hit or mine and inside and not now] [ want = i ]
+        if [mine and core.key_here core.key_left and deep eq 1 and bar_open eq [i add 1] mod n] [ want = i ]
+        if [want eq i] [
+            bar_x = x
+            bar_y = y
+            bar_w = w
+            bar_h = h
+        ]
+        x = x add w
+        i = i add 1
+    ]
+    core.done_at start, y, [x sub start], h
+    if [want ge 0] [
+        bar_open = want
+        bar_id = id
+    ]
+    = want
+]
+pub fn menu_bar_show [] int [
+    int id = bar_id
+    show id, bar_x, [bar_y add bar_h add 4.0], bar_h
+    bar_id = id
+    = 0
+]
+
+fn line_height [int i] float [
+    if [lines[i].kind eq 1] [ = 9.0 ]
+    = theme.row
+]
+fn any_icons [int sub_of] bool [
+    int i = 0
+    while [i lt count] [
+        if [lines[i].parent eq sub_of and [lines[i].check ge 0 or [str.len lines[i].icon] gt 0]] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+fn choose [int i] int [
+    if [lines[i].off] [ = 0 ]
+    if [lines[i].kind eq 0] [
+        picked_owner = owner
+        picked = lines[i].action
+        = shut []
+    ]
+    = 0
+]
+
+fn next_line [int level, int step] int [
+    int at = level_at[level]
+    int tries = 0
+    if [at lt 0 and step lt 0] [ at = count ]
+    while [tries le count] [
+        at = at add step
+        if [at lt 0] [ at = count sub 1 ]
+        if [at ge count] [ at = 0 ]
+        if [lines[at].parent eq level_sub[level] and not lines[at].off and [lines[at].kind eq 0 or lines[at].kind eq 3]] [
+            level_at[level] = at
+            = 0
+        ]
+        tries = tries add 1
+    ]
+    = 0
+]
+
+fn open_sub [int level, int i, float x, float y] int [
+    if [level add 1 ge most_deep] [ = 0 ]
+    level_sub[level add 1] = i
+    level_at[level add 1] = 0 sub 1
+    level_x[level add 1] = x
+    level_y[level add 1] = y
+    deep = level add 2
+    core.again []
+    = 0
+]
+
+fn paint_level [int level, bool live] int [
+    int sub_of = level_sub[level]
+    bool icon_room = any_icons sub_of
+    float words = 0.0
+    float keys = 0.0
+    float all = 12.0
+    int i = 0
+    while [i lt count] [
+        if [lines[i].parent eq sub_of] [
+            words = core.high words, [core.width_of lines[i].label, theme.text, 400]
+            float k = core.width_of lines[i].keys, theme.small, 400
+            if [lines[i].kind eq 3] [ k = 14.0 ]
+            keys = core.high keys, k
+            all = all add line_height i
+        ]
+        i = i add 1
+    ]
+    float w = 12.0 add 20.0 add words
+    if [icon_room] [ w = w add 24.0 ]
+    if [keys gt 0.0] [ w = w add 24.0 add keys ]
+    w = core.floor [[core.high w, 160.0] add 0.99]
+    float h = core.low all, [core.h sub 12.0]
+    float x = level_x[level]
+    float y = level_y[level]
+    if [level eq 0] [
+        if [x add w gt core.w sub 6.0] [ x = core.w sub 6.0 sub w ]
+        if [y add h gt core.h sub 6.0] [
+            float above = y sub h
+            if [from_h gt 0.0] [ above = y sub from_h sub 8.0 sub h ]
+            if [above ge 6.0] [ y = above ]
+            else [ y = core.h sub 6.0 sub h ]
+        ]
+    ] else [
+        # Beside its parent, on the other side when there is no room.
+        if [x add w gt core.w sub 6.0] [ x = level_x[level sub 1] sub w add 2.0 ]
+        if [y add h gt core.h sub 6.0] [ y = core.h sub 6.0 sub h ]
+    ]
+    x = core.high 6.0, x
+    y = core.high 6.0, y
+    level_x[level] = x
+    int me = core.id 90210, level
+    core.layer_begin me, x, y, w, h, false
+    rve.paint_shadow x, [y add 10.0], w, h, theme.round_menu, 32.0, 0, [core.part_of 0.4]
+    core.box x, y, w, h, theme.round_menu, theme.s2
+    float top = y add 6.0 sub basic.scroll me, x, y, w, h, all
+    i = 0
+    while [i lt count] [
+        if [lines[i].parent eq sub_of] [
+            float lh = line_height i
+            float lx = x add 6.0
+            float lw = w sub 12.0
+            if [lines[i].kind eq 2] [ core.words_at [lx add 10.0], [top add 2.0], [lw sub 16.0], lh, lines[i].label, theme.small, 500, theme.mu, 0 ]
+            if [lines[i].kind eq 0 or lines[i].kind eq 3] [
+                bool here = live and core.over lx, top, lw, lh
+                if [here and [core.dx ne 0.0 or core.dy ne 0.0 or core.pressed ne 0]] [ level_at[level] = i ]
+                bool lit = level_at[level] eq i and not lines[i].off
+                if [level add 1 lt deep] [ if [level_sub[level add 1] eq i] [ lit = true ] ]
+                if [lit] [ core.box lx, top, lw, lh, 7.0, theme.s3 ]
+                bool was_off = core.off
+                core.off = lines[i].off
+                float tx = lx add 10.0
+                if [icon_room] [
+                    str data = lines[i].icon
+                    if [lines[i].check eq 1] [ data = icons.check ]
+                    if [[str.len data] gt 0] [ core.icon data, [lx add 8.0], [top add [lh sub 16.0] div 2.0], 16.0, theme.mu ]
+                    tx = lx add 32.0
+                ]
+                core.words_at tx, top, [lx add lw sub tx sub 8.0], lh, lines[i].label, theme.text, 400, theme.tx, 0
+                if [lines[i].kind eq 3] [ core.icon icons.right, [lx add lw sub 18.0], [top add [lh sub 12.0] div 2.0], 12.0, theme.mu ]
+                else [ core.words_at [lx add 8.0], top, [lw sub 18.0], lh, lines[i].keys, theme.small, 400, theme.mu, 2 ]
+                core.off = was_off
+                if [here] [
+                    bool shown = false
+                    if [level add 1 lt deep] [ shown = level_sub[level add 1] eq i ]
+                    if [core.dx ne 0.0 or core.dy ne 0.0 or core.pressed ne 0] [ left_sub = 0 ]
+                    if [not shown and left_sub ne [i add 1] and [lines[i].kind eq 3 or level add 1 lt deep]] [
+                        # A little patience, so the way into a menu may cross other lines.
+                        if [waiting ne i] [
+                            waiting = i
+                            waiting_since = core.now
+                        ]
+                        int left = 180 sub [core.now sub waiting_since]
+                        if [left le 0 or core.pressed ne 0] [
+                            if [lines[i].kind eq 3 and not lines[i].off] [ open_sub level, i, [x add w sub 2.0], [top sub 6.0] ]
+                            else [ deep = level add 1 ]
+                        ] else [ core.later left ]
+                    ]
+                    if [core.released ne 0 and core.now sub opened_at gt 250] [ choose i ]
+                ]
+                # From the keyboard.
+                if [live and level add 1 eq deep and lit] [
+                    if [lines[i].kind eq 3 and [core.key eq core.key_right or core.key eq 13]] [
+                        core.use_key []
+                        open_sub level, i, [x add w sub 2.0], [top sub 6.0]
+                        next_line [level add 1], 1
+                    ]
+                    if [core.key eq 13 or core.key eq core.key_num_enter or core.key eq 32] [
+                        core.use_key []
+                        choose i
+                    ]
+                ]
+            ]
+            top = top add lh
+        ]
+        i = i add 1
+    ]
+    basic.scroll_end []
+    core.layer_end []
+    = 0
+]
+
+# --- One of a list
+
+int pick_owner = 0
+bool pick_open = false
+bool pick_closing = false
+int pick_since = 0
+int pick_closed = 0
+str pick_list = null
+int pick_now = 0
+int pick_lit = 0
+str pick_find = null
+float pick_x = 0.0
+float pick_y = 0.0
+float pick_w = 0.0
+float pick_h = 0.0
+bool pick_show = false
+int done_owner = 0
+int done_index = 0
+
+fn pick_shut [] int [
+    if [pick_open] [
+        pick_closing = true
+        pick_closed = core.now
+    ]
+    pick_open = false
+    core.again []
+    = 0
+]
+
+fn chooser [int id, float x, float y, float w, int now, str list, str shown] int [
+    float h = core.tall
+    int result = 0 sub 1
+    if [core.hidden x, y, w, h and pick_owner ne id] [
+        core.done_at x, y, w, h
+        = result
+    ]
+    bool hit = core.click id, x, y, w, h
+    bool has = core.focusable id
+    bool mine = pick_open and pick_owner eq id
+    if [has and not mine and core.key_here core.key_down] [
+        core.use_key []
+        hit = true
+    ]
+    float goal = 0.0
+    if [core.over x, y, w, h and not core.off or mine or core.active eq id] [ goal = 1.0 ]
+    float part = core.ease id, goal, 160.0
+    float round = core.low 9.0, [theme.round h]
+    float pad = core.floor [h mul 0.32]
+    if [core.bare] [
+        pad = 6.0
+        if [part gt 0.01] [ rve.paint_round x, y, w, h, round, theme.s3, [core.part_of part] ]
+    ] else [ core.box x, y, w, h, round, [core.mix theme.s2, theme.s3, part] ]
+    core.words_at [x add pad], y, [w sub pad sub 22.0], h, shown, theme.text, 400, theme.tx, 0
+    core.icon icons.down, [x add w sub 19.0], [y add [h sub 11.0] div 2.0], 11.0, theme.mu
+    if [has and core.focus_by_key] [ core.ring x, y, w, h, round ]
+    if [hit] [
+        pick_owner = id
+        pick_open = true
+        pick_closing = false
+        pick_since = core.now
+        if [pick_list] [ sys.free pick_list ]
+        pick_list = core.copy list
+        if [pick_find] [ sys.free pick_find ]
+        pick_find = core.copy ''
+        pick_now = now
+        pick_lit = now
+        pick_x = x
+        pick_y = y
+        pick_w = w
+        pick_h = h
+        pick_show = true
+        done_owner = 0
+        core.again []
+    ]
+    if [done_owner eq id] [
+        result = done_index
+        done_owner = 0
+    ]
+    core.done_at x, y, w, h
+    = result
+]
+pub fn choice [int id, float x, float y, float w, int now, str list] int [
+    int to = chooser id, x, y, w, now, list, [core.entry list, now]
+    core.changed = to ge 0 and to ne now
+    core.settled = core.changed
+    if [to ge 0] [ = to ]
+    = now
+]
+pub fn choice_text [int id, float x, float y, float w, str now, str list] bool [
+    int at = 0 sub 1
+    # Looking the words up is only needed when the list opens.
+    if [core.active eq id or core.focused id] [
+        int n = core.entries list
+        int i = 0
+        while [i lt n and at lt 0] [
+            if [str.eq [core.entry list, i], now] [ at = i ]
+            i = i add 1
+        ]
+    ]
+    int to = chooser id, x, y, w, at, list, now
+    core.changed = false
+    core.text = now
+    if [to ge 0] [
+        core.text = core.entry list, to
+        core.changed = not str.eq core.text, now
+    ]
+    core.settled = core.changed
+    = core.changed
+]
+
+fn paint_pick [bool live] int [
+    int mark = core.list_mark pick_list
+    int all = str.len pick_list
+    int n = core.entries pick_list
+    bool long = n gt 12
+    int find_id = core.id pick_owner, 61
+    float w = core.high pick_w, 120.0
+    # The widest name, but never look at thousands of them.
+    int at = 0
+    int seen = 0
+    int rows = 0
+    while [at le all] [
+        int to = core.entry_end pick_list, mark, at
+        str name = core.part pick_list, at, to
+        bool fits = not long or [str.len pick_find] eq 0
+        bool head = [str.at name, 0] eq 45
+        if [not fits and not head] [ fits = core.has_words name, pick_find ]
+        if [fits] [ rows = rows add 1 ]
+        if [seen lt 60] [ w = core.high w, [58.0 add core.width_of name, theme.text, 400] ]
+        seen = seen add 1
+        at = to add 1
+    ]
+    w = core.floor [core.low w, 340.0]
+    float extra = 12.0
+    if [long] [ extra = 12.0 add theme.control add 6.0 ]
+    float h = core.low [rows mul theme.row add extra], [core.low 420.0, [core.h sub 12.0]]
+    if [long] [ h = core.high h, 120.0 ]
+    float x = core.clamp pick_x, 6.0, [core.w sub w sub 6.0]
+    float y = pick_y add pick_h add 4.0
+    if [y add h gt core.h sub 6.0] [
+        float above = pick_y sub 4.0 sub h
+        if [above ge 6.0] [ y = above ]
+        else [ y = core.high 6.0, [core.h sub 6.0 sub h] ]
+    ]
+    int me = core.id 90211, 0
+    core.layer_begin me, x, y, w, h, false
+    rve.paint_shadow x, [y add 10.0], w, h, theme.round_menu, 32.0, 0, [core.part_of 0.4]
+    core.box x, y, w, h, theme.round_menu, theme.s2
+    float top = y add 6.0
+    int step = 0
+    bool take = false
+    if [live] [
+        if [core.key eq core.key_down] [ step = 1 ]
+        if [core.key eq core.key_up] [ step = 0 sub 1 ]
+        take = core.key eq 13 or core.key eq core.key_num_enter
+        if [step ne 0 or take] [ core.use_key [] ]
+    ]
+    if [long] [
+        if [pick_show] [ core.focus_on find_id ]
+        bool was = core.bare
+        if [field.search find_id, [x add 6.0], top, [w sub 12.0], pick_find, 'Search' and live] [
+            sys.free pick_find
+            pick_find = core.copy core.text
+            pick_lit = 0 sub 1
+            basic.scroll_to me, 0.0
+        ]
+        core.bare = was
+        top = top add theme.control add 6.0
+    ]
+    float view = y add h sub 6.0 sub top
+    float inner = rows mul theme.row
+    float off = basic.scroll me, x, top, w, view, inner
+    float line = top sub off
+    at = 0
+    int index = 0
+    int before = 0 sub 1
+    int after = 0 sub 1
+    int first = 0 sub 1
+    bool past = false
+    while [at le all] [
+        int to = core.entry_end pick_list, mark, at
+        str name = core.part pick_list, at, to
+        bool head = [str.at name, 0] eq 45
+        bool fits = head
+        if [not head] [ fits = [str.len pick_find] eq 0 or core.has_words name, pick_find ]
+        if [fits and rows gt 0] [
+            if [head] [ core.words_at [x add 16.0], [line add 2.0], [w sub 24.0], theme.row, [core.part name, 1, [str.len name]], theme.small, 500, theme.mu, 0 ]
+            else [
+                if [first lt 0] [ first = index ]
+                if [past and after lt 0] [ after = index ]
+                if [index eq pick_lit] [ past = true ]
+                if [not past] [ before = index ]
+                bool here = live and core.over [x add 6.0], line, [w sub 12.0], theme.row
+                if [here and [core.dx ne 0.0 or core.dy ne 0.0]] [ pick_lit = index ]
+                if [index eq pick_lit] [ core.box [x add 6.0], line, [w sub 12.0], theme.row, 7.0, theme.s3 ]
+                core.words_at [x add 16.0], line, [w sub 48.0], theme.row, name, theme.text, 400, theme.tx, 0
+                if [index eq pick_now] [ core.icon icons.check, [x add w sub 28.0], [line add 7.0], 14.0, theme.tx ]
+                if [pick_show and index eq pick_now] [ basic.scroll_to me, [line add off sub top sub [view sub theme.row] div 2.0] ]
+                if [here and core.released eq 1 and core.now sub pick_since gt 200] [
+                    done_owner = pick_owner
+                    done_index = index
+                    pick_shut []
+                ]
+            ]
+            line = line add theme.row
+        ]
+        if [not head] [ index = index add 1 ]
+        at = to add 1
+    ]
+    if [first lt 0] [ core.words_at x, top, w, theme.row, 'Nothing found', theme.text, 400, theme.mu, 1 ]
+    basic.scroll_end []
+    core.layer_end []
+    pick_show = false
+    if [step ne 0] [
+        int to = after
+        if [step lt 0] [ to = before ]
+        if [not past] [ to = first ]
+        if [to ge 0] [
+            pick_lit = to
+            if [not long] [ basic.scroll_show me, [to mul theme.row], theme.row ]
+            else [ basic.scroll_show me, [to mul theme.row], [theme.row mul 2.0] ]
+        ]
+        core.again []
+    ]
+    if [take and live] [
+        if [not past] [ pick_lit = first ]
+        if [pick_lit ge 0] [
+            done_owner = pick_owner
+            done_index = pick_lit
+        ]
+        pick_shut []
+    ]
+    = 0
+]
+
+fn come [int since] float [
+    if [core.still] [ = 1.0 ]
+    float t = [core.now sub since add 16] div 120.0
+    if [t ge 1.0] [ = 1.0 ]
+    core.again []
+    = 1.0 sub [1.0 sub t] mul [1.0 sub t]
+]
+fn go [int since] float [
+    if [core.still] [ = 0.0 ]
+    float t = 1.0 sub [core.now sub since] div 90.0
+    if [t gt 0.0] [ core.again [] ]
+    = core.high t, 0.0
+]
+
+# Painted last by kit.finish.
+pub fn draw [] int [
+    core.off = false
+    core.bare = false
+    if [pick_open or pick_closing] [
+        if [pick_open] [ core.fade = come pick_since ]
+        else [ core.fade = go pick_closed ]
+        if [core.fade le 0.0] [ pick_closing = false ]
+        else [
+            bool live = pick_open
+            if [live] [
+                core.layer_begin [core.id 90212, 0], 0.0, 0.0, core.w, core.h, true
+                if [core.pressed ne 0 and not core.on pick_x, pick_y, 0.0, 0.0 and core.now sub pick_since gt 0] [
+                    # Presses inside belong to the list, which lies above this.
+                    if [core.over 0.0, 0.0, core.w, core.h] [
+                        core.pressed = 0
+                        pick_shut []
+                    ]
+                ]
+                core.layer_end []
+            ]
+            # The first Escape empties the search, the next one closes.
+            if [live and core.key eq core.key_escape and [str.len pick_find] eq 0] [
+                core.use_key []
+                pick_shut []
+            ]
+            paint_pick [live and pick_open]
+        ]
+        core.fade = 1.0
+    ]
+    if [open or closing] [
+        if [open] [ core.fade = come opened_at ]
+        else [ core.fade = go closed_at ]
+        if [core.fade le 0.0] [ closing = false ]
+        else [
+            bool live = open
+            if [live] [
+                core.layer_begin [core.id 90212, 1], 0.0, 0.0, core.w, core.h, true
+                if [core.pressed ne 0 and core.over 0.0, 0.0, core.w, core.h] [
+                    core.pressed = 0
+                    shut []
+                ]
+                core.layer_end []
+                int level = deep sub 1
+                if [core.key eq core.key_down] [
+                    core.use_key []
+                    next_line level, 1
+                ]
+                if [core.key eq core.key_up] [
+                    core.use_key []
+                    next_line level, [0 sub 1]
+                ]
+                if [core.key eq core.key_escape or core.key eq core.key_left and deep gt 1] [
+                    if [deep gt 1] [
+                        deep = deep sub 1
+                        left_sub = level_sub[deep] add 1
+                    ]
+                    else [ shut [] ]
+                    core.use_key []
+                    core.again []
+                ]
+            ]
+            int i = 0
+            while [i lt deep] [
+                paint_level i, [live and open]
+                i = i add 1
+            ]
+        ]
+        core.fade = 1.0
+    ]
+    = 0
+]

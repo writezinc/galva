@@ -1,0 +1,152 @@
+# Reading files: odd names, broken files, colours, every frame of a video from
+# several sides, and sound. The files are made with ffmpeg first.
+use '../src/model.zn' as m
+use '../src/pix.zn' as pix
+use '../src/media.zn' as media
+use '../src/warp.zn' as warp
+use '../src/shared.zn' as sh
+extern fn getpid [] int
+extern fn mkdir [str path, int mode] int
+int bad = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+str place = ''
+fn test_make [str source, str options, str name] str [
+    str path = str.concat place, name
+    # The shell only sees words from this file, the path is an argument.
+    str line = str.concat 'ffmpeg -nostdin -v error -y -f lavfi -i "$0" ', options
+    str all = str.concat line, ' "$1"'
+    sh.begin 'sh'
+    sh.arg2 '-c', all
+    sh.arg2 source, path
+    if [not [sh.run 60000, 1000]] [ io.print sh.complaint ]
+    = path
+]
+fn test_asset [str path] int [
+    if [not [media.probe path]] [
+        io.print path
+        io.print media.problem
+        = 0 sub 1
+    ]
+    = m.new_asset media.kind, path, 'x', media.w, media.h, media.fps, media.frames, media.sound
+]
+# The number that is written in twelve bars.
+fn test_number [int s] int [
+    int n = 0
+    int b = 0
+    int w = pix.imgs[s].w
+    while [b lt 12] [
+        int x = [b mul 2 add 1] mul w div 24
+        if [pix.imgs[s].d[[pix.imgs[s].h div 2 mul w add x] mul 4] gt 4096] [ n = n add [1 shl b] ]
+        b = b add 1
+    ]
+    = n
+]
+fn test_video [str path, int frames] int [
+    int a = test_asset path
+    if [a lt 0] [ = check false, path ]
+    check [m.assets[a].frames eq frames], path
+    int wrong = 0
+    int k = 0
+    int seed = 7
+    while [k lt 60] [
+        int f = k
+        if [k ge 20] [
+            seed = [seed mul 1103515245 add 12345] band 1073741823
+            f = [seed shr 8] mod frames
+        ]
+        if [k ge 45] [ f = frames sub 1 sub [k sub 45] ]
+        float s = 1.0
+        if [[k mod 3] eq 1] [ s = 0.5 ]
+        if [[k mod 3] eq 2] [ s = 0.2 ]
+        int p = media.video a, f, s
+        if [p lt 0] [ wrong = wrong add 1 ]
+        else [ if [[test_number p] ne f] [ wrong = wrong add 1 ] ]
+        media.tidy []
+        k = k add 1
+    ]
+    if [wrong gt 0] [ io.print 'wrong frames: [wrong]' ]
+    = check [wrong eq 0], path
+]
+fn main [] int [
+    m.init []
+    str pid = int.str [getpid []]
+    place = str.concat '/tmp/galva-media-', pid
+    mkdir place, 448
+    place = str.concat place, '/'
+
+    str odd = test_make 'color=c=0xff8000:s=64x48', '-frames:v 1', 'plain.png'
+    str strange = str.concat place, '-we ird \'q"%03d*
+[1].png'
+    sh.begin 'mv'
+    sh.arg2 odd, strange
+    sh.run 5000, 100
+    odd = strange
+    int a = test_asset odd
+    int p = media.image a
+    check [p ge 0], 'odd name'
+    if [p ge 0] [
+        ptr int d = pix.imgs[p].d
+        int g = d[1] sub 4112
+        check [d[0] gt 8150 and g gt [0 sub 70] and g lt 70 and d[2] lt 40 and d[3] eq 8192], 'colour'
+    ]
+    check [not [media.probe '/nowhere/at all.png']], 'missing file'
+    check [not [media.probe place]], 'folder'
+    str junk = str.concat place, 'junk.mp4'
+    int done = io.write_text junk, 'this is no video'
+    check [not [media.probe junk]], 'junk'
+    int lost = m.new_asset m.a_video, '/nowhere/x.mp4', 'x', 10, 10, 25.0, 10, true
+    check [[media.video lost, 3, 1.0] lt 0], 'missing video'
+    check [m.assets[lost].missing], 'says it is missing'
+
+    # A photo shown small is halved until it fits, and is the same as halving it
+    # here.
+    a = test_asset [test_make 'testsrc=s=1501x1003', '-frames:v 1', 'photo.png']
+    p = media.image_for a, 1.0
+    check [p ge 0 and pix.imgs[p].w eq 1501], 'the photo itself'
+    int once = warp.halve [media.image a], true
+    int twice = warp.halve once, true
+    int q = media.image_for a, 0.15
+    check [q ge 0 and pix.imgs[q].w eq 376 and pix.imgs[q].h eq 251], 'a quarter'
+    check [media.exact_w gt 375.24 and media.exact_w lt 375.26], 'its exact size'
+    int wrong = 0
+    int i = 0
+    while [q ge 0 and i lt [376 mul 251 mul 4]] [
+        if [pix.imgs[q].d[i] ne pix.imgs[twice].d[i]] [ wrong = wrong add 1 ]
+        i = i add 1
+    ]
+    check [wrong eq 0], 'the pixels of the quarter'
+    check [[media.image_for a, 0.15] eq q and [media.image_for a, 0.3] ne q], 'found again'
+
+    str bars = 'nullsrc=s=192x108:r=30:d=8,geq=lum=\'if(mod(floor(N/pow(2,floor(X/16))),2),235,16)\':cb=128:cr=128,setparams=range=tv'
+    test_video [test_make bars, '-c:v libx264 -g 250 -bf 3 -pix_fmt yuv420p', 'long.mp4'], 240
+    test_video [test_make bars, '-c:v libx264 -g 30 -pix_fmt yuv420p', 'a.ts'], 240
+    test_video [test_make bars, '-c:v libvpx-vp9 -cpu-used 8 -pix_fmt yuv420p', 'a.webm'], 240
+    test_video [test_make bars, '-frames:v 50 -c:v prores_ks', 'a.mov'], 50
+    # A GIF counts in hundredths of a second, so 30 a second does not fit.
+    test_video [test_make bars, '-frames:v 60 -vf setpts=N/20/TB -r 20', 'a.gif'], 60
+
+    a = test_asset [test_make 'aevalsrc=\'if(gte(t,1),0.5,0)\':d=2:s=44100', '-ac 1', 'a.wav']
+    ptr int d = media.samples a
+    int n = media.sample_count a
+    check [d and n gt 95900 and n lt 96100], 'length of the sound'
+    if [d] [
+        int right = d[72000] shr 16
+        int l = d[24000]
+        if [l ne 0 or right lt 16000] [ io.print '[l] [right]' ]
+        check [d[24000] eq 0 and right gt 16000 and right lt 16800], 'loudness'
+    ]
+    ptr int high = media.peaks a
+    check [[media.peak_count a] ge 200 and high[50] eq 0 and high[150] gt 480 and high[150] lt 520], 'peaks'
+
+    sh.begin 'rm'
+    sh.arg2 '-r', place
+    sh.run 5000, 100
+    if [bad eq 0] [ io.print 'media ok' ]
+    = bad
+]

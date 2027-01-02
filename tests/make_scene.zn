@@ -1,0 +1,112 @@
+# Pictures to try effects on: `photo` fills its layer, `letters` has gaps.
+use '../src/pix.zn' as pix
+use '../src/fx_base.zn' as b
+
+fn put [int img, int i, float r, float g, float u, float a] int [
+    pix.imgs[img].d[i] = [r mul a mul 8192.0] as int
+    pix.imgs[img].d[i add 1] = [g mul a mul 8192.0] as int
+    pix.imgs[img].d[i add 2] = [u mul a mul 8192.0] as int
+    pix.imgs[img].d[i add 3] = [a mul 8192.0] as int
+    = 0
+]
+
+# `s` output pixels for one of 800 by 450 layer pixels, the part x0 .. y1.
+pub fn photo [float s, int x0, int y0, int x1, int y1] int [
+    int img = pix.take x0, y0, [x1 sub x0], [y1 sub y0]
+    int y = y0
+    while [y lt y1] [
+        int x = x0
+        while [x lt x1] [
+            float px = [x add 0.5] div s
+            float py = [y add 0.5] div s
+            float v = py div 450.0
+            float r = 0.25 add [v mul 0.75]
+            float g = 0.45 add [v mul 0.25]
+            float u = 0.92 sub [v mul 0.4]
+            float dx = px sub 590.0
+            float dy = py sub 130.0
+            float k = b.clamp [[52.0 sub b.sqrt [dx mul dx add [dy mul dy]]] mul s add 0.5], 0.0, 1.0
+            r = b.mix r, 1.0, k
+            g = b.mix g, 0.96, k
+            u = b.mix u, 0.75, k
+            float far = 290.0 add [40.0 mul b.sin [px mul 0.012]] add [12.0 mul b.sin [px mul 0.05]]
+            k = b.clamp [[py sub far] mul s add 0.5], 0.0, 1.0
+            r = b.mix r, 0.16, k
+            g = b.mix g, 0.34, k
+            u = b.mix u, 0.40, k
+            float near = 360.0 sub [36.0 mul b.sin [px mul 0.009 add 1.0]] add [5.0 mul b.sin [px mul 0.11]]
+            k = b.clamp [[py sub near] mul s add 0.5], 0.0, 1.0
+            r = b.mix r, 0.10, k
+            g = b.mix g, [0.42 sub [v mul 0.15]], k
+            u = b.mix u, 0.16, k
+            # three balloons and a green one
+            int i = 0
+            while [i lt 4] [
+                dx = px sub [120.0 add [i mul 105.0]]
+                dy = py sub [120.0 add [[i band 1] mul 60.0]]
+                k = b.clamp [[34.0 sub b.sqrt [dx mul dx add [dy mul dy mul 0.75]]] mul s add 0.5], 0.0, 1.0
+                float shine = 0.75 sub [dx mul 0.006] sub [dy mul 0.006]
+                float br = 0.15
+                float bg = 0.35
+                float bu = 1.0
+                if [i eq 0] [
+                    br = 1.0
+                    bg = 0.2
+                    bu = 0.2
+                ]
+                if [i eq 1] [
+                    br = 1.0
+                    bg = 0.8
+                    bu = 0.1
+                ]
+                if [i eq 3] [
+                    br = 0.1
+                    bg = 0.85
+                    bu = 0.25
+                ]
+                r = b.mix r, [br mul shine add 0.08], k
+                g = b.mix g, [bg mul shine add 0.08], k
+                u = b.mix u, [bu mul shine add 0.08], k
+                i = i add 1
+            ]
+            put img, [[[y sub y0] mul [x1 sub x0] add x sub x0] mul 4], r, g, u, 1.0
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = img
+]
+
+fn bar [float px, float py, float x0, float y0, float x1, float y1, float s] float [
+    float in = b.low [b.low [px sub x0], [x1 sub px]], [b.low [py sub y0], [y1 sub py]]
+    = b.clamp [in mul s add 0.5], 0.0, 1.0
+]
+
+pub fn letters [float s, int x0, int y0, int x1, int y1] int [
+    int img = pix.take x0, y0, [x1 sub x0], [y1 sub y0]
+    int y = y0
+    while [y lt y1] [
+        int x = x0
+        while [x lt x1] [
+            float px = [x add 0.5] div s
+            float py = [y add 0.5] div s
+            # F X O
+            float k = bar px, py, 130.0, 120.0, 165.0, 330.0, s
+            k = b.high k, [bar px, py, 130.0, 120.0, 260.0, 155.0, s]
+            k = b.high k, [bar px, py, 130.0, 205.0, 235.0, 240.0, s]
+            float dx = b.fabs [px sub 365.0]
+            float dy = b.fabs [py sub 225.0]
+            float leg = b.clamp [[16.0 sub b.fabs [dx mul 0.82 sub [dy mul 0.57]]] mul s add 0.5], 0.0, 1.0
+            k = b.high k, [b.low leg, [b.clamp [[105.0 sub dy] mul s add 0.5], 0.0, 1.0]]
+            dx = px sub 570.0
+            dy = py sub 225.0
+            float q = b.fabs [b.sqrt [dx mul dx add [dy mul dy]] sub 87.0]
+            k = b.high k, [b.clamp [[18.0 sub q] mul s add 0.5], 0.0, 1.0]
+            float v = [px sub 130.0] div 540.0
+            put img, [[[y sub y0] mul [x1 sub x0] add x sub x0] mul 4], [b.clamp [1.0 sub [v mul 0.7]], 0.0, 1.0], [0.35 add [0.3 mul v]], [b.clamp [0.3 add [v mul 0.7]], 0.0, 1.0], k
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = img
+]

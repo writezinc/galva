@@ -1,0 +1,219 @@
+# A layer that gets or loses a parent has to stay where it is.
+use '../src/model.zn' as m
+use '../src/session.zn' as s
+use '../src/expr_run.zn' as run
+use '../src/arrange.zn' as arrange
+int bad = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn give [int l, str key, float a, float b, float c] int [
+    int p = m.prop l, [0 sub 1], key
+    m.props[p].v[0] = a
+    m.props[p].v[1] = b
+    m.props[p].v[2] = c
+    = p
+]
+# Compares where the layer is now with the place kept in `was`.
+arr float 12 was = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+fn same [int l, float t, str what] int [
+    run.place l, t
+    bool ok = true
+    int i = 0
+    while [i lt 12] [
+        float now = run.world_m[i]
+        float then = was[i]
+        float by = now sub then
+        if [by lt [0.0 sub 0.001] or by gt 0.001] [
+            io.print '  [i]: [now] instead of [then]'
+            ok = false
+        ]
+        i = i add 1
+    ]
+    = check ok, what
+]
+fn keep [int l, float t] int [
+    run.place l, t
+    was = run.world_m
+    = 0
+]
+fn round [int l, int up, str what] int [
+    keep l, 0.0
+    arrange.give_parent l, up
+    check [m.layers[l].parent eq up], what
+    same l, 0.0, what
+    arrange.give_parent l, [0 sub 1]
+    = same l, 0.0, what
+]
+# Every frame shows what its mirror image showed, whatever the keyframes are.
+fn backwards [] int [
+    s.clear_selection []
+    int l = s.add_shape 'rect'
+    int c = m.layers[l].comp
+    m.layers[l].first = 10
+    m.layers[l].last = 90
+    m.layers[l].start = 4.0
+    m.layers[l].stretch = 200.0
+    int none = 0 sub 1
+    int turn = m.prop l, none, 'rotation'
+    int place = m.prop l, none, 'position'
+    int fade = m.prop l, none, 'opacity'
+    m.add_key turn, 5.0
+    m.set turn, 15.0, 90.0, 0.0, 0.0, 0.0
+    m.set turn, 30.0, 40.0, 0.0, 0.0, 0.0
+    m.ease_key turn, 0, false, true
+    m.ease_key turn, 1, true, true
+    m.add_key place, 6.0
+    m.set place, 20.0, 500.0, 90.0, 0.0, 0.0
+    m.props[place].keys[0].tan_out[1] = 80.0
+    # Jumps at 10, 20 and 25, then goes down evenly.
+    m.add_key fade, 5.0
+    m.set fade, 10.0, 20.0, 0.0, 0.0, 0.0
+    m.set fade, 20.0, 70.0, 0.0, 0.0, 0.0
+    m.set fade, 25.0, 50.0, 0.0, 0.0, 0.0
+    m.set fade, 35.0, 10.0, 0.0, 0.0, 0.0
+    int i = 0
+    while [i lt 3] [
+        m.props[fade].keys[i].out_kind = m.k_hold
+        i = i add 1
+    ]
+    m.new_marker none, l, 8.0, 3.0, 0, 'Hit'
+    ptr float seen = sys.alloc 400
+    i = 0
+    while [i lt 80] [
+        float t = m.to_layer l, [10 add i]
+        m.sample turn, t
+        seen[i mul 4] = m.r0
+        m.sample place, t
+        seen[i mul 4 add 1] = m.r0
+        seen[i mul 4 add 2] = m.r1
+        m.sample fade, t
+        seen[i mul 4 add 3] = m.r0
+        i = i add 1
+    ]
+    int turns = 0
+    while [turns lt 2] [
+        s.clear_selection []
+        m.layers[l].picked = true
+        arrange.play_backwards []
+        int wrong = 0
+        i = 0
+        while [i lt 80] [
+            float t = m.to_layer l, [10 add i]
+            int k = [79 sub i] mul 4
+            if [turns eq 1] [ k = i mul 4 ]
+            m.sample turn, t
+            if [not like m.r0, seen[k]] [ wrong = wrong add 1 ]
+            m.sample place, t
+            if [not like m.r0, seen[k add 1] or not like m.r1, seen[k add 2]] [ wrong = wrong add 1 ]
+            m.sample fade, t
+            if [not like m.r0, seen[k add 3]] [ wrong = wrong add 1 ]
+            i = i add 1
+        ]
+        check [wrong eq 0], 'the frames in the other order'
+        turns = turns add 1
+    ]
+    check [m.markers[m.nth_marker 0, l, 0].t eq 8.0], 'the marker is back'
+    check [m.props[fade].count eq 5], 'no keyframes too many'
+    # A composition turns around through its time remapping.
+    int inner = s.new_comp 100, 100, 30.0, 40
+    s.open_comp c
+    int shown = m.new_layer c, m.l_comp, 'Inner', inner
+    m.layers[shown].last = 40
+    s.clear_selection []
+    m.layers[shown].picked = true
+    arrange.play_backwards []
+    int remap = m.prop shown, none, 'remap'
+    m.sample remap, 0.0
+    check [m.layers[shown].remap and like [m.r0 mul 30.0], 39.0], 'the last frame first'
+    m.sample remap, 39.0
+    = check [like m.r0, 0.0], 'and the first one last'
+]
+fn like [float a, float b] bool [
+    float off = a sub b
+    = off lt 0.02 and off gt -0.02
+]
+
+# Styles of a text stay with their letters.
+fn moves [int l, str before, str after, int from, int to, str what] int [
+    int none = 0 sub 1
+    while [m.layers[l].parts gt 0] [ m.free_part m.layers[l].part[0] ]
+    int part = arrange.style_letters l, 3, 6
+    check [arrange.style_letters l, 3, 6 eq part], 'the same letters, the same style'
+    arrange.move_styles l, before, after
+    if [m.layers[l].parts eq 0] [ = check [to eq 0], what ]
+    float a = m.props[m.prop l, part, 'from'].v[0] sub 1.0
+    float b = m.props[m.prop l, part, 'to'].v[0]
+    if [a ne from mul 1.0 or b ne to mul 1.0] [ io.print '[what]: [a] [b]' ]
+    = check [a eq from mul 1.0 and b eq to mul 1.0], what
+]
+fn styled [] int [
+    int l = s.add_text 'abcdefghi'
+    # The style is on d, e and f.
+    moves l, 'abcdefghi', 'xabcdefghi', 4, 7, 'letters before it'
+    moves l, 'abcdefghi', 'abcdefghiz', 3, 6, 'letters after it'
+    moves l, 'abcdefghi', 'abcdXYefghi', 3, 8, 'letters in it'
+    moves l, 'abcdefghi', 'abcXdefghi', 4, 7, 'right before it'
+    moves l, 'abcdefghi', 'abcdefXghi', 3, 7, 'right after its last'
+    moves l, 'abcdefghi', 'abcfghi', 3, 4, 'some of it gone'
+    moves l, 'abcdefghi', 'abghi', 0, 0, 'all of it gone'
+    moves l, 'abcdefghi', 'abcNEWghi', 3, 6, 'put in its place'
+    moves l, 'abcdefghi', 'aefghi', 1, 3, 'its start gone'
+    moves l, 'ab\ncdefghi', 'ab\n\ncdefghi', 3, 6, 'ends of lines do not count'
+    moves l, 'abcdefghi', 'äbcdefghi', 3, 6, 'letters of two bytes'
+    = 0
+]
+
+fn main [] int [
+    s.init []
+    s.new_comp 1920, 1080, 30.0, 300
+    s.done 'New composition', 0
+    int up = s.add_shape 'rect'
+    int l = s.add_text 'Hello'
+    give up, 'position', 700.0, 300.0, 0.0
+    give up, 'rotation', 180.0, 0.0, 0.0
+    give l, 'rotation', 750.0, 0.0, 0.0
+    give l, 'scale', 80.0, 140.0, 100.0
+    round l, up, 'turned parent'
+    int p = m.prop l, [0 sub 1], 'rotation'
+    check [m.props[p].v[0] gt 749.99 and m.props[p].v[0] lt 750.01], 'keeps its turns'
+    give up, 'scale', [0.0 sub 50.0], 50.0, 100.0
+    give up, 'rotation', 33.0, 0.0, 0.0
+    round l, up, 'mirrored parent'
+    # Keyframes: the whole way stays.
+    p = m.prop l, [0 sub 1], 'position'
+    s.toggle_animation p
+    m.set p, 0.0, 100.0, 200.0, 0.0, 0.0
+    m.set p, 60.0, 900.0, 500.0, 0.0, 0.0
+    round l, up, 'with keyframes'
+    keep l, 60.0
+    arrange.give_parent l, up
+    same l, 60.0, 'the last keyframe'
+    keep l, 25.0
+    arrange.give_parent l, [0 sub 1]
+    same l, 25.0, 'between keyframes'
+    m.layers[l].three = true
+    m.layers[up].three = true
+    give up, 'scale', 70.0, 70.0, 70.0
+    give up, 'position', 300.0, 200.0, 150.0
+    give up, 'rotation_y', 40.0, 0.0, 0.0
+    give l, 'rotation_x', 25.0, 0.0, 0.0
+    round l, up, 'in space'
+    give l, 'orientation', 20.0, 50.0, [0.0 sub 35.0]
+    give up, 'orientation', 5.0, 0.0, 15.0
+    round l, up, 'with an orientation'
+    # A parent of no size changes nothing.
+    give up, 'scale', 0.0, 0.0, 0.0
+    arrange.give_parent l, up
+    check [m.layers[l].parent eq up], 'a parent of no size'
+    arrange.give_parent up, l
+    check [m.layers[up].parent ne l], 'no circles'
+    backwards []
+    styled []
+    if [bad eq 0] [ io.print 'arrange ok' ]
+    = bad
+]

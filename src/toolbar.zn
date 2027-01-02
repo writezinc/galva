@@ -1,0 +1,196 @@
+# The bar at the top: the menus, the tools and the one main button.
+use './kit.zn' as kit
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './commands.zn' as cmd
+use './session.zn' as s
+
+int me = 41
+# The command that was picked in a menu or with a button, or -1. main.zn
+# carries it out and sets it back.
+pub int chosen = 0
+# The shape the shapes tool draws, as a tool number of session.zn.
+pub int shape = 5
+pub float height = 44.0
+
+fn choose [str name] int [
+    chosen = cmd.find name
+    = chosen
+]
+
+fn fill_menu [int which] int [
+    str title = kit.temp [item cmd.menus, which]
+    kit.menu_start []
+    int i = 0
+    while [i lt cmd.count] [
+        if [str.eq cmd.list[i].menu, title] [
+            if [cmd.list[i].gap] [ kit.menu_gap [] ]
+            if [str.eq cmd.list[i].name, 'recent'] [ recent_menu [] ]
+            else [
+                str label = cmd.list[i].label
+                if [str.eq cmd.list[i].name, 'undo'] [ label = kit.join 'Undo ', [small [s.undo_label []]] ]
+                if [str.eq cmd.list[i].name, 'redo'] [ label = kit.join 'Redo ', [small [s.redo_label []]] ]
+                kit.menu_item [i add 1], '', label, cmd.list[i].keys
+                if [not possible cmd.list[i].name] [ kit.menu_off [] ]
+                if [str.eq cmd.list[i].name, 'loop'] [ kit.menu_check s.looping ]
+                if [str.eq cmd.list[i].name, 'graph'] [ kit.menu_check s.graph ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# 'Move layer' as 'move layer', to go after another word.
+fn small [str words] str [
+    if [[str.len words] eq 0] [ = '' ]
+    int c = str.at words, 0
+    if [c lt 65 or c gt 90] [ = words ]
+    str first = kit.temp [str.chr [c add 32]]
+    str rest = kit.temp [str.slice words, 1, [str.len words]]
+    = kit.join first, rest
+]
+
+fn recent_menu [] int [
+    if [s.recent_count eq 0] [ = 0 ]
+    kit.menu_sub '', 'Open recent'
+    int i = 0
+    while [i lt s.recent_count] [
+        str name = kit.temp [path.basename s.recent[i]]
+        kit.menu_item [1000 add i], '', name, ''
+        i = i add 1
+    ]
+    = kit.menu_sub_end []
+]
+
+fn item [str list, int index] str [
+    int start = 0
+    int i = 0
+    int n = str.len list
+    while [i lt n] [
+        if [[str.at list, i] eq 44] [
+            if [index eq 0] [ = str.slice list, start, i ]
+            index = index sub 1
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    if [index eq 0] [ = str.slice list, start, n ]
+    = str.slice list, 0, 0
+]
+
+# Can this be done right now? Menus show the rest faintly.
+pub fn possible [str name] bool [
+    if [str.eq name, 'undo'] [ = s.can_undo [] ]
+    if [str.eq name, 'redo'] [ = s.can_redo [] ]
+    if [str.eq name, 'paste'] [ = [str.len s.clip] gt 0 ]
+    if [s.has_comp []] [ = true ]
+    = str.eq name, 'new' or str.eq name, 'open' or str.eq name, 'import' or str.eq name, 'settings' or str.eq name, 'quit' or str.eq name, 'new-comp' or str.eq name, 'shortcuts' or str.eq name, 'examples' or str.eq name, 'about' or str.eq name, 'palette' or str.eq name, 'theme' or str.eq name, 'fullscreen' or str.eq name, 'bigger' or str.eq name, 'smaller' or str.eq name, 'save' or str.eq name, 'save-as'
+]
+
+fn tool [int id, float x, float y, str icon, int number, str tip, str keys] int [
+    if [kit.icon_toggle [kit.id me, id], x, y, 34.0, [icons.named icon], [s.tool eq number], tip, keys] [
+        s.tool = number
+        s.editing = 0 sub 1
+    ]
+    = 0
+]
+
+fn shape_icon [int number] str [
+    if [number eq s.tool_ellipse] [ = 'ellipse' ]
+    if [number eq s.tool_star] [ = 'star' ]
+    if [number eq s.tool_polygon] [ = 'polygon' ]
+    = 'rect'
+]
+fn shape_name [int number] str [
+    if [number eq s.tool_ellipse] [ = 'Ellipse' ]
+    if [number eq s.tool_star] [ = 'Star' ]
+    if [number eq s.tool_polygon] [ = 'Polygon' ]
+    = 'Rectangle'
+]
+
+# Q goes through the shapes.
+pub fn next_shape [] int [
+    if [s.tool ge s.tool_rect and s.tool le s.tool_polygon] [
+        shape = s.tool add 1
+        if [shape gt s.tool_polygon] [ shape = s.tool_rect ]
+    ]
+    s.tool = shape
+    = 0
+]
+
+pub fn draw [float x, float y, float w] int [
+    kit.icon icons.mark, [x add 10.0], [y add 9.0], 26.0, theme.tx
+    int id = kit.id me, 1
+    int open = kit.menu_bar id, [x add 44.0], y, height, cmd.menus
+    if [open ge 0] [
+        fill_menu open
+        kit.menu_bar_show []
+    ]
+    int got = kit.menu_picked id
+    if [got ge 1000] [ chosen = got ]
+    else [ if [got gt 0] [ chosen = got sub 1 ] ]
+
+    float step = 36.0
+    float at = x add [[w sub [step mul 9.0 add 28.0]] div 2.0]
+    float least = x add 44.0 add kit.last_w add 16.0
+    if [at lt least] [ at = least ]
+    float top = y add 5.0
+    tool 10, at, top, 'select', s.tool_select, 'Select', 'V'
+    tool 11, [at add step], top, 'hand', s.tool_hand, 'Hand', 'H'
+    tool 12, [at add [2.0 mul step]], top, 'zoom', s.tool_zoom, 'Zoom', 'Z'
+    at = at add [3.0 mul step] add 14.0
+    tool 13, at, top, 'rotate', s.tool_rotate, 'Rotate', 'W'
+    tool 14, [at add step], top, 'anchor', s.tool_anchor, 'Anchor point', 'Y'
+    at = at add [2.0 mul step] add 14.0
+    shape_tool at, top
+    tool 16, [at add step], top, 'pen', s.tool_pen, 'Pen', 'F'
+    tool 17, [at add [2.0 mul step]], top, 'text', s.tool_text, 'Text', 'Ctrl+Shift+T'
+    tool 18, [at add [3.0 mul step]], top, 'camera', s.tool_camera, 'Camera', 'C'
+
+    float right = x add w sub 8.0
+    kit.tall = 34.0
+    float wide = kit.width 'Export', 13.0, 600
+    kit.off = not s.has_comp []
+    if [kit.main_button [kit.id me, 20], [right sub wide sub 32.0], top, [wide add 32.0], 'Export'] [ choose 'export' ]
+    kit.off = false
+    kit.tall = 28.0
+    right = right sub wide sub 32.0 sub 8.0
+    if [kit.icon_button [kit.id me, 21], [right sub 34.0], top, 34.0, [icons.named 'search'], 'Find a command', 'Ctrl+Space'] [ choose 'palette' ]
+    = 0
+]
+
+# Holding the shapes tool, or pressing it with the right button, shows them all.
+fn shape_tool [float x, float y] int [
+    int id = kit.id me, 15
+    int menu = kit.id me, 30
+    if [s.tool ge s.tool_rect and s.tool le s.tool_polygon] [ shape = s.tool ]
+    bool more = kit.right_click x, y, 34.0, 34.0
+    bool on = s.tool eq shape
+    if [kit.icon_toggle id, x, y, 34.0, [icons.named [shape_icon shape]], on, [shape_name shape], 'Q'] [
+        if [on] [ more = true ]
+        s.tool = shape
+        s.editing = 0 sub 1
+    ]
+    if [more] [
+        kit.menu_start []
+        int i = s.tool_rect
+        while [i le s.tool_polygon] [
+            kit.menu_item i, [icons.named [shape_icon i]], [shape_name i], ''
+            i = i add 1
+        ]
+        kit.menu_under menu, x, y, 34.0, 34.0
+    ]
+    int got = kit.menu_picked menu
+    if [got gt 0] [
+        shape = got
+        s.tool = got
+    ]
+    = 0
+]
+
+pub fn init [] int [
+    cmd.init []
+    chosen = 0 sub 1
+    = 0
+]

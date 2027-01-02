@@ -1,0 +1,187 @@
+# The viewer alone in a window, to try it by hand or with a script. It prints
+# the numbers of all layers after every change. Keys: V H Z W Y R E S G P T C
+# for the tools, arrows to nudge, Delete, Ctrl+Z, Ctrl+A, F9 for a picture in
+# the file named by GALVA_SHOT, F8 changes the theme.
+use io
+use 'rve' as rve
+use '../src/model.zn' as m
+use '../src/catalog.zn' as cat
+use '../src/session.zn' as s
+use '../src/kit.zn' as kit
+use '../src/theme.zn' as look
+use '../src/engine.zn' as engine
+use '../src/render.zn' as render
+use '../src/type.zn' as type
+use '../src/viewer.zn' as viewer
+use '../src/viewer_eye.zn' as eye
+extern fn getenv [str name] str
+
+fn v_set [int l, str key, float a, float b, float c] int [
+    int p = m.prop l, [0 sub 1], key
+    m.props[p].v[0] = a
+    m.props[p].v[1] = b
+    m.props[p].v[2] = c
+    = p
+]
+
+fn v_scene [] int [
+    s.new_comp 1920, 1080, 30.0, 150
+    int back = s.add_solid 0.09, 0.10, 0.14
+    m.layers[back].locked = true
+    int box = s.add_solid 0.95, 0.55, 0.30
+    v_set box, 'width', 400.0, 0.0, 0.0
+    v_set box, 'height', 240.0, 0.0, 0.0
+    v_set box, 'anchor', 200.0, 120.0, 0.0
+    v_set box, 'position', 500.0, 300.0, 0.0
+    int turned = s.add_shape 'rect'
+    v_set turned, 'position', 1350.0, 320.0, 0.0
+    v_set turned, 'rotation', 30.0, 0.0, 0.0
+    int words = s.add_text 'Galva'
+    v_set words, 'position', 960.0, 860.0, 0.0
+    int star = s.add_shape 'star'
+    int p = v_set star, 'position', 400.0, 800.0, 0.0
+    m.set p, 0.0, 300.0, 850.0, 0.0, 0.0
+    m.add_key p, 0.0
+    m.add_key p, 60.0
+    m.set p, 60.0, 700.0, 700.0, 0.0, 0.0
+    s.clear_selection []
+    s.done 'Start', 0
+    s.go 0
+    = 0
+]
+
+str v_line = ''
+fn v_put [str words] int [
+    v_line = kit.join v_line, words
+    = 0
+]
+fn v_print [str words] int [
+    io.print [kit.join v_line, words]
+    v_line = ''
+    = 0
+]
+
+fn v_three [str label, int l, str key, int dims] int [
+    m.sample [m.prop l, [0 sub 1], key], [s.now l]
+    v_put label
+    v_put [kit.number_text m.r0, 3]
+    if [dims gt 1] [
+        v_put ','
+        v_put [kit.number_text m.r1, 3]
+    ]
+    if [dims gt 2] [
+        v_put ','
+        v_put [kit.number_text m.r2, 3]
+    ]
+    = 0
+]
+
+fn v_say [] int [
+    v_put '-- '
+    v_put [s.undo_label []]
+    v_put ' tool '
+    v_put [kit.number_text s.tool, 0]
+    v_put ' zoom '
+    v_put [kit.number_text eye.eye_zoom, 5]
+    v_put ' at '
+    v_put [kit.number_text eye.eye_left, 2]
+    v_put ','
+    v_print [kit.number_text eye.eye_top, 2]
+    if [not s.has_comp []] [ = 0 ]
+    int i = 0
+    while [i lt m.comps[s.comp].count] [
+        int l = m.comps[s.comp].order[i]
+        i = i add 1
+        if [m.layers[l].picked] [ v_put '* ' ] else [ v_put '  ' ]
+        v_put m.layers[l].name
+        v_three ' p ', l, 'position', 3
+        v_three ' s ', l, 'scale', 2
+        v_three ' r ', l, 'rotation', 1
+        v_three ' a ', l, 'anchor', 2
+        v_put ' parts '
+        v_print [kit.number_text m.layers[l].parts, 0]
+    ]
+    = 0
+]
+
+fn v_keys [] int [
+    if [kit.key eq 0 or kit.typing] [ = 0 ]
+    if [kit.chord 'V'] [ s.tool = s.tool_select ]
+    if [kit.chord 'H'] [ s.tool = s.tool_hand ]
+    if [kit.chord 'Z'] [ s.tool = s.tool_zoom ]
+    if [kit.chord 'W'] [ s.tool = s.tool_rotate ]
+    if [kit.chord 'Y'] [ s.tool = s.tool_anchor ]
+    if [kit.chord 'R'] [ s.tool = s.tool_rect ]
+    if [kit.chord 'E'] [ s.tool = s.tool_ellipse ]
+    if [kit.chord 'S'] [ s.tool = s.tool_star ]
+    if [kit.chord 'G'] [ s.tool = s.tool_polygon ]
+    if [kit.chord 'P'] [ s.tool = s.tool_pen ]
+    if [kit.chord 'T'] [ s.tool = s.tool_text ]
+    if [kit.chord 'C'] [ s.tool = s.tool_camera ]
+    if [kit.chord 'Left'] [ viewer.nudge [0.0 sub 1.0], 0.0 ]
+    if [kit.chord 'Right'] [ viewer.nudge 1.0, 0.0 ]
+    if [kit.chord 'Shift+Down'] [ viewer.nudge 0.0, 10.0 ]
+    if [kit.chord 'Delete'] [ s.delete [] ]
+    if [kit.chord 'Ctrl+Z'] [ s.undo [] ]
+    if [kit.chord 'Ctrl+A'] [ s.pick_all [] ]
+    if [kit.chord 'Shift+/'] [ viewer.zoom_fit [] ]
+    if [kit.chord '/'] [ viewer.zoom_full [] ]
+    if [kit.chord 'D'] [ if [s.picked_count [] gt 0] [
+        m.layers[s.first_picked []].three = true
+        s.done 'Depth', 0
+    ] ]
+    if [kit.chord 'F8'] [
+        if [look.dark] [ look.set_light [] ] else [ look.set_dark [] ]
+        kit.again []
+    ]
+    = 0
+]
+
+int v_told = 0
+int v_undo = 0
+fn main [] int [
+    s.init []
+    type.init 'assets/fonts'
+    render.init []
+    int workers = 2
+    if [getenv 'GALVA_ALONE'] [ workers = 0 ]
+    engine.start workers, 512
+    if [not rve.stage_open 'Viewer', 1100, 700] [ = 1 ]
+    kit.start []
+    look.set_dark []
+    if [not getenv 'GALVA_EMPTY'] [ v_scene [] ]
+    bool more = true
+    while [not kit.quit] [
+        int ms = 500
+        if [engine.busy [] or kit.busy] [ ms = 12 ]
+        kit.wait ms
+        if [engine.pump []] [ more = true ]
+        if [kit.fresh or kit.busy or more] [
+            more = false
+            bool shot = false
+            kit.begin []
+            viewer.draw 8.0, 8.0, [kit.w sub 16.0], [kit.h sub 16.0]
+            if [kit.chord 'F9'] [ shot = true ]
+            if [kit.chord 'F10'] [ v_say [] ]
+            v_keys []
+            if [s.wish eq 1] [
+                s.wish = 0
+                s.new_comp 1280, 720, 25.0, 100
+                kit.again []
+            ]
+            int undo_now = s.steps_done []
+            if [undo_now ne v_undo or [m.revision ne v_told and kit.down eq 0]] [ v_say [] ]
+            v_undo = undo_now
+            v_told = m.revision
+            kit.finish []
+            if [shot] [
+                str to = getenv 'GALVA_SHOT'
+                if [to] [ rve.stage_shot to ]
+            ]
+        ]
+    ]
+    kit.stop []
+    rve.stage_close []
+    engine.stop []
+    = 0
+]

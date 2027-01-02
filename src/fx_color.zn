@@ -1,0 +1,959 @@
+# Colour corrections. They work on straight colour a row at a time, so soft
+# edges keep their colour and the loops stay simple enough to be fast.
+use './pix.zn' as pix
+use './fx_base.zn' as b
+
+# Tables: what becomes of a value from 0 to 4, and straight on after that.
+
+int steps = 4096
+ptr float table_r = null
+ptr float table_g = null
+ptr float table_b = null
+
+fn tables [] int [
+    if [table_r] [ = 0 ]
+    table_r = sys.alloc [steps add 2]
+    table_g = sys.alloc [steps add 2]
+    table_b = sys.alloc [steps add 2]
+    = 0
+]
+
+fn look_up [ptr float v, ptr float t, int w] int [
+    float end = steps
+    float rise = t[steps] sub t[steps sub 1]
+    int x = 0
+    while [x lt w] [
+        float at = v[x] mul 1024.0
+        if [at lt 0.0] [ at = 0.0 ]
+        float more = at sub end
+        if [more lt 0.0] [ more = 0.0 ]
+        if [at gt end] [ at = end ]
+        int i = at as int
+        float f = at sub i
+        v[x] = t[i] add [[t[i add 1] sub t[i]] mul f] add [more mul rise]
+        x = x add 1
+    ]
+    = 0
+]
+
+fn use_tables [int img] int [
+    table_r[steps add 1] = 2.0 mul table_r[steps] sub table_r[steps sub 1]
+    table_g[steps add 1] = 2.0 mul table_g[steps] sub table_g[steps sub 1]
+    table_b[steps add 1] = 2.0 mul table_b[steps] sub table_b[steps sub 1]
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        look_up b.r, table_r, w
+        look_up b.g, table_g, w
+        look_up b.b, table_b, w
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+fn one_table [int img] int [
+    int i = 0
+    while [i le steps] [
+        table_g[i] = table_r[i]
+        table_b[i] = table_r[i]
+        i = i add 1
+    ]
+    = use_tables img
+]
+
+pub fn brightness [int img] int [
+    float add_up = b.part_of 'brightness'
+    float contrast = b.part_of 'contrast'
+    float k = 1.0 add contrast
+    if [contrast gt 0.0] [ k = b.pow 4.0, contrast ]
+    tables []
+    int i = 0
+    while [i le steps] [
+        table_r[i] = [i div 1024.0 sub 0.5] mul k add 0.5 add add_up
+        i = i add 1
+    ]
+    = one_table img
+]
+
+float level_black = 0.0
+float level_scale = 1.0
+float level_power = 1.0
+
+fn read_level [str black, str white, str gamma] int [
+    level_black = b.num black div 255.0
+    float gap = b.num white div 255.0 sub level_black
+    if [gap ge 0.0 and gap lt 0.0005] [ gap = 0.0005 ]
+    if [gap lt 0.0 and gap gt [0.0 sub 0.0005]] [ gap = 0.0 sub 0.0005 ]
+    level_scale = 1.0 div gap
+    level_power = 1.0 div b.high [b.num gamma], 0.01
+    = 0
+]
+
+fn level [float v] float [
+    v = [v sub level_black] mul level_scale
+    if [v le 0.0] [ = 0.0 ]
+    if [level_power eq 1.0] [ = v ]
+    = b.pow v, level_power
+]
+
+fn level_table [ptr float t] int [
+    int i = 0
+    while [i le steps] [
+        t[i] = level t[i]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn levels [int img] int [
+    tables []
+    read_level 'in_black', 'in_white', 'gamma'
+    float out_black = b.num 'out_black' div 255.0
+    float out_white = b.num 'out_white' div 255.0
+    float black = level_black
+    float scale = level_scale
+    float power = level_power
+    int i = 0
+    while [i le steps] [
+        table_r[i] = i div 1024.0
+        table_g[i] = table_r[i]
+        table_b[i] = table_r[i]
+        i = i add 1
+    ]
+    read_level 'r_black', 'r_white', 'r_gamma'
+    level_table table_r
+    read_level 'g_black', 'g_white', 'g_gamma'
+    level_table table_g
+    read_level 'b_black', 'b_white', 'b_gamma'
+    level_table table_b
+    level_black = black
+    level_scale = scale
+    level_power = power
+    level_table table_r
+    level_table table_g
+    level_table table_b
+    i = 0
+    while [i le steps] [
+        table_r[i] = b.mix out_black, out_white, table_r[i]
+        table_g[i] = b.mix out_black, out_white, table_g[i]
+        table_b[i] = b.mix out_black, out_white, table_b[i]
+        i = i add 1
+    ]
+    = use_tables img
+]
+
+# A smooth curve through five places a quarter apart. It never swings beyond
+# them.
+arr float 5 bend_y = [0.0, 0.25, 0.5, 0.75, 1.0]
+arr float 5 bend_slope = [1.0, 1.0, 1.0, 1.0, 1.0]
+
+fn bend_from [str a, str c, str d, str e, str f] int [
+    bend_y[0] = b.num a mul 0.004
+    bend_y[1] = 0.25 add [b.num c mul 0.004]
+    bend_y[2] = 0.5 add [b.num d mul 0.004]
+    bend_y[3] = 0.75 add [b.num e mul 0.004]
+    bend_y[4] = 1.0 add [b.num f mul 0.004]
+    int i = 0
+    while [i lt 5] [
+        float before = 0.0
+        float after = 0.0
+        if [i gt 0] [ before = [bend_y[i] sub bend_y[i sub 1]] mul 4.0 ]
+        if [i lt 4] [ after = [bend_y[i add 1] sub bend_y[i]] mul 4.0 ]
+        if [i eq 0] [ before = after ]
+        if [i eq 4] [ after = before ]
+        bend_slope[i] = 0.0
+        if [before mul after gt 0.0] [ bend_slope[i] = 2.0 mul before mul after div [before add after] ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn bend [float x] float [
+    if [x ge 1.0] [ = bend_y[4] add [[x sub 1.0] mul bend_slope[4]] ]
+    if [x le 0.0] [ = bend_y[0] ]
+    int i = [x mul 4.0] as int
+    float u = x mul 4.0 sub i
+    float v = 1.0 sub u
+    float a = bend_y[i] mul v mul v mul [1.0 add [2.0 mul u]]
+    float c = bend_y[i add 1] mul u mul u mul [3.0 sub [2.0 mul u]]
+    float d = bend_slope[i] mul u mul v mul v
+    float e = bend_slope[i add 1] mul u mul u mul v
+    = a add c add [[d sub e] mul 0.25]
+]
+
+fn bend_table [ptr float t] int [
+    int i = 0
+    while [i le steps] [
+        t[i] = bend t[i]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn curves [int img] int [
+    tables []
+    bend_from 'shadows', 'darks', 'mids', 'lights', 'highlights'
+    int i = 0
+    while [i le steps] [
+        table_r[i] = bend [i div 1024.0]
+        table_g[i] = table_r[i]
+        table_b[i] = table_r[i]
+        i = i add 1
+    ]
+    bend_from 'r_shadows', 'r_darks', 'r_mids', 'r_lights', 'r_highlights'
+    bend_table table_r
+    bend_from 'g_shadows', 'g_darks', 'g_mids', 'g_lights', 'g_highlights'
+    bend_table table_g
+    bend_from 'b_shadows', 'b_darks', 'b_mids', 'b_lights', 'b_highlights'
+    bend_table table_b
+    = use_tables img
+]
+
+# Light is added in proportion to what the eye sees as even steps.
+pub fn exposure [int img] int [
+    float gain = b.pow 2.0, [b.clamp [b.num 'stops'], [0.0 sub 40.0], 40.0]
+    float offset = b.num 'offset'
+    float power = 1.0 div [2.2 mul b.high [b.num 'gamma'], 0.01]
+    tables []
+    int i = 0
+    while [i le steps] [
+        float v = b.pow [i div 1024.0], 2.2 mul gain add offset
+        if [v lt 0.0] [ v = 0.0 ]
+        table_r[i] = b.low [b.pow v, power], b.top
+        i = i add 1
+    ]
+    = one_table img
+]
+
+pub fn posterize [int img] int [
+    float n = b.high [b.num 'levels'], 1.01
+    float last = 1.0 div [n sub 1.0]
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            float vr = b.floor [r[x] mul n] mul last
+            float vg = b.floor [g[x] mul n] mul last
+            float vu = b.floor [u[x] mul n] mul last
+            if [vr gt 1.0] [ vr = 1.0 ]
+            if [vg gt 1.0] [ vg = 1.0 ]
+            if [vu gt 1.0] [ vu = 1.0 ]
+            r[x] = vr
+            g[x] = vg
+            u[x] = vu
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn hue_saturation [int img] int [
+    float turn = b.num 'hue' div 360.0
+    float sat = 1.0 add b.part_of 'saturation'
+    float light = b.part_of 'lightness'
+    bool colorize = b.on 'colorize'
+    float tone = b.num 'tone_hue' div 360.0
+    float tone_sat = b.part_of 'tone_saturation'
+    float tone_light = b.part_of 'tone_lightness'
+    turn = turn sub b.floor turn
+    tone = tone sub b.floor tone
+    if [sat gt 1.0] [ sat = 1.0 add [[sat sub 1.0] mul 2.0] ]
+    if [colorize] [ light = tone_light ]
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        int x = 0
+        if [colorize] [
+            while [x lt w] [
+                float l = b.luma r[x], g[x], u[x]
+                b.from_hsl tone, tone_sat, l
+                r[x] = b.cr
+                g[x] = b.cg
+                u[x] = b.cb
+                x = x add 1
+            ]
+        ] else [
+            if [turn gt 0.0002 and turn lt 0.9998] [ turn_row w, turn ]
+            x = 0
+            while [x lt w] [
+                float most = r[x]
+                float least = r[x]
+                if [g[x] gt most] [ most = g[x] ]
+                if [u[x] gt most] [ most = u[x] ]
+                if [g[x] lt least] [ least = g[x] ]
+                if [u[x] lt least] [ least = u[x] ]
+                float middle = [most add least] mul 0.5
+                # no further than fully saturated
+                float gap = most sub least
+                float edge = middle
+                if [1.0 sub middle lt middle] [ edge = 1.0 sub middle ]
+                edge = edge mul 2.0
+                if [gap lt 0.000001] [ gap = 0.000001 ]
+                float limit = edge div gap
+                if [limit lt 1.0] [ limit = 1.0 ]
+                float k = sat
+                if [k gt limit] [ k = limit ]
+                r[x] = middle add [[r[x] sub middle] mul k]
+                g[x] = middle add [[g[x] sub middle] mul k]
+                u[x] = middle add [[u[x] sub middle] mul k]
+                x = x add 1
+            ]
+        ]
+        if [light gt 0.0] [
+            x = 0
+            while [x lt w] [
+                r[x] = r[x] add [[[b.high 1.0, r[x]] sub r[x]] mul light]
+                g[x] = g[x] add [[[b.high 1.0, g[x]] sub g[x]] mul light]
+                u[x] = u[x] add [[[b.high 1.0, u[x]] sub u[x]] mul light]
+                x = x add 1
+            ]
+        ]
+        if [light lt 0.0] [
+            float k = 1.0 add light
+            x = 0
+            while [x lt w] [
+                r[x] = r[x] mul k
+                g[x] = g[x] mul k
+                u[x] = u[x] mul k
+                x = x add 1
+            ]
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+# Turns the hue of a row. Colours brighter than white keep their brightness.
+fn turn_row [int w, float turn] int [
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    int x = 0
+    while [x lt w] [
+        float most = b.high r[x], [b.high g[x], u[x]]
+        float scale = b.high 1.0, most
+        float back = 1.0 div scale
+        b.to_hsl [r[x] mul back], [g[x] mul back], [u[x] mul back]
+        if [b.sat gt 0.00001] [
+            b.from_hsl [b.hue add turn], b.sat, b.light
+            r[x] = b.cr mul scale
+            g[x] = b.cg mul scale
+            u[x] = b.cb mul scale
+        ]
+        x = x add 1
+    ]
+    = 0
+]
+
+pub fn vibrance [int img] int [
+    float vibrance = b.part_of 'vibrance'
+    float all = 1.0 add b.part_of 'saturation'
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            float most = r[x]
+            float least = r[x]
+            if [g[x] gt most] [ most = g[x] ]
+            if [u[x] gt most] [ most = u[x] ]
+            if [g[x] lt least] [ least = g[x] ]
+            if [u[x] lt least] [ least = u[x] ]
+            float l = 0.299 mul r[x] add [0.587 mul g[x]] add [0.114 mul u[x]]
+            float safe = most
+            if [safe lt 0.0001] [ safe = 0.0001 ]
+            float dull = 1.0 sub [[most sub least] div safe]
+            # skin is reddish and already warm: leave more of it alone
+            float warm = [r[x] sub u[x]] div safe
+            if [warm lt 0.0] [ warm = 0.0 ]
+            float k = all mul [1.0 add [vibrance mul 1.4 mul dull mul [1.0 sub [0.4 mul warm]]]]
+            r[x] = l add [[r[x] sub l] mul k]
+            g[x] = l add [[g[x] sub l] mul k]
+            u[x] = l add [[u[x] sub l] mul k]
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn color_balance [int img] int [
+    float sr = b.part_of 's_red' mul 0.4
+    float sg = b.part_of 's_green' mul 0.4
+    float su = b.part_of 's_blue' mul 0.4
+    float mr = b.part_of 'm_red' mul 0.4
+    float mg = b.part_of 'm_green' mul 0.4
+    float mu = b.part_of 'm_blue' mul 0.4
+    float hr = b.part_of 'h_red' mul 0.4
+    float hg = b.part_of 'h_green' mul 0.4
+    float hu = b.part_of 'h_blue' mul 0.4
+    float keep = 0.0
+    if [b.on 'keep'] [ keep = 1.0 ]
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            float l = 0.299 mul r[x] add [0.587 mul g[x]] add [0.114 mul u[x]]
+            float t = l
+            if [t gt 1.0] [ t = 1.0 ]
+            float ks = [1.0 sub t] mul [1.0 sub t]
+            float kh = t mul t
+            float km = 1.0 sub ks sub kh
+            # black stays black and white stays white
+            ks = ks mul [t mul 4.0 div [t mul 4.0 add 0.15]]
+            float vr = r[x] add [sr mul ks] add [mr mul km] add [hr mul kh]
+            float vg = g[x] add [sg mul ks] add [mg mul km] add [hg mul kh]
+            float vu = u[x] add [su mul ks] add [mu mul km] add [hu mul kh]
+            float off = [l sub [0.299 mul vr add [0.587 mul vg] add [0.114 mul vu]]] mul keep
+            r[x] = vr add off
+            g[x] = vg add off
+            u[x] = vu add off
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+fn gains [int img, float kr, float kg, float ku] int [
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            r[x] = r[x] mul kr
+            g[x] = g[x] mul kg
+            u[x] = u[x] mul ku
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn temperature [int img] int [
+    float warm = b.part_of 'temperature'
+    float tint = b.part_of 'tint'
+    float kr = b.exp [0.42 mul warm add [0.12 mul tint]]
+    float kg = b.exp [0.05 mul warm sub [0.30 mul tint]]
+    float ku = b.exp [0.12 mul tint sub [0.55 mul warm]]
+    float all = 1.0 div b.luma kr, kg, ku
+    = gains img, [kr mul all], [kg mul all], [ku mul all]
+]
+
+# From dark to light through a list of colours, by luminance.
+
+arr float 12 stops = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+fn stop [int i, str key] int [
+    b.color key
+    stops[i mul 3] = b.cr
+    stops[i mul 3 add 1] = b.cg
+    stops[i mul 3 add 2] = b.cb
+    = 0
+]
+
+fn ramp [int img, float middle, float cycles, float shift, float amount] int [
+    tables []
+    float fast = 1.0 div b.high middle, 0.001
+    float slow = 1.0 div b.high [1.0 sub middle], 0.001
+    bool plain = cycles eq 1.0 and shift eq 0.0
+    int i = 0
+    while [i le steps] [
+        float x = i div 1024.0
+        float over = 1.0
+        if [plain] [
+            # brighter than white stays brighter than white
+            if [x gt 1.0] [
+                over = x
+                x = 1.0
+            ]
+        ] else [
+            x = x mul cycles add shift
+            x = x sub [2.0 mul b.floor [x mul 0.5]]
+            if [x gt 1.0] [ x = 2.0 sub x ]
+        ]
+        int from = 0
+        float f = x mul fast
+        if [x gt middle] [
+            from = 3
+            f = [x sub middle] mul slow
+        ]
+        if [f gt 1.0] [ f = 1.0 ]
+        table_r[i] = [b.mix stops[from], stops[from add 3], f] mul over
+        table_g[i] = [b.mix stops[from add 1], stops[from add 4], f] mul over
+        table_b[i] = [b.mix stops[from add 2], stops[from add 5], f] mul over
+        i = i add 1
+    ]
+    table_r[steps add 1] = table_r[steps]
+    table_g[steps add 1] = table_g[steps]
+    table_b[steps add 1] = table_b[steps]
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    ptr float tr = table_r
+    ptr float tg = table_g
+    ptr float tb = table_b
+    float end = steps
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            float at = [0.299 mul r[x] add [0.587 mul g[x]] add [0.114 mul u[x]]] mul 1024.0
+            if [at gt end] [ at = end ]
+            int j = at as int
+            float f = at sub j
+            float vr = tr[j] add [[tr[j add 1] sub tr[j]] mul f]
+            float vg = tg[j] add [[tg[j add 1] sub tg[j]] mul f]
+            float vu = tb[j] add [[tb[j add 1] sub tb[j]] mul f]
+            r[x] = r[x] add [[vr sub r[x]] mul amount]
+            g[x] = g[x] add [[vg sub g[x]] mul amount]
+            u[x] = u[x] add [[vu sub u[x]] mul amount]
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn tint [int img] int [
+    stop 0, 'black'
+    stop 2, 'white'
+    int c = 0
+    while [c lt 3] [
+        stops[3 add c] = [stops[c] add stops[6 add c]] mul 0.5
+        c = c add 1
+    ]
+    = ramp img, 0.5, 1.0, 0.0, [b.part_of 'amount']
+]
+
+pub fn tritone [int img] int [
+    stop 2, 'highlights'
+    stop 1, 'midtones'
+    stop 0, 'shadows'
+    = ramp img, 0.5, 1.0, 0.0, [b.part_of 'amount']
+]
+
+pub fn gradient_map [int img] int [
+    stop 0, 'start'
+    stop 1, 'middle'
+    stop 2, 'end'
+    float middle = b.part_of 'position'
+    float cycles = b.num 'cycles'
+    float shift = b.part_of 'shift'
+    = ramp img, middle, cycles, shift, [b.part_of 'amount']
+]
+
+pub fn black_white [int img] int [
+    float reds = b.part_of 'reds'
+    float yellows = b.part_of 'yellows'
+    float greens = b.part_of 'greens'
+    float cyans = b.part_of 'cyans'
+    float blues = b.part_of 'blues'
+    float magentas = b.part_of 'magentas'
+    bool tinted = b.on 'tint_on'
+    b.color 'tint'
+    float l = b.high [b.luma b.cr, b.cg, b.cb], 0.05
+    float tr = b.cr div l
+    float tg = b.cg div l
+    float tu = b.cb div l
+    if [not tinted] [
+        tr = 1.0
+        tg = 1.0
+        tu = 1.0
+    ]
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            float vr = r[x]
+            float vg = g[x]
+            float vu = u[x]
+            # grey, plus a pure colour between two, plus a pure one
+            float least = b.low vr, [b.low vg, vu]
+            float most = b.high vr, [b.high vg, vu]
+            float middle = vr add vg add vu sub least sub most
+            float one = blues
+            if [vg eq most] [ one = greens ]
+            if [vr eq most] [ one = reds ]
+            float two = yellows
+            if [vg eq least] [ two = magentas ]
+            if [vr eq least] [ two = cyans ]
+            float v = least add [[middle sub least] mul two] add [[most sub middle] mul one]
+            r[x] = v mul tr
+            g[x] = v mul tg
+            u[x] = v mul tu
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn invert [int img] int [
+    int which = b.pick 'channel'
+    float keep = b.part_of 'blend'
+    if [which eq 5] [ = invert_alpha [b.cover img], keep ]
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    float amount = 1.0 sub keep
+    float kr = 0.0
+    float kg = 0.0
+    float ku = 0.0
+    if [which eq 0 or which eq 1] [ kr = amount ]
+    if [which eq 0 or which eq 2] [ kg = amount ]
+    if [which eq 0 or which eq 3] [ ku = amount ]
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        int x = 0
+        if [which eq 4] [
+            while [x lt w] [
+                float most = b.high r[x], [b.high g[x], u[x]]
+                float least = b.low r[x], [b.low g[x], u[x]]
+                float off = [1.0 sub most sub least] mul amount
+                r[x] = r[x] add off
+                g[x] = g[x] add off
+                u[x] = u[x] add off
+                x = x add 1
+            ]
+        ] else [
+            while [x lt w] [
+                r[x] = r[x] add [[1.0 sub [2.0 mul r[x]]] mul kr]
+                g[x] = g[x] add [[1.0 sub [2.0 mul g[x]]] mul kg]
+                u[x] = u[x] add [[1.0 sub [2.0 mul u[x]]] mul ku]
+                x = x add 1
+            ]
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+fn invert_alpha [int img, float keep] int [
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    ptr float a = b.a
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            a[x] = b.mix [1.0 sub a[x]], a[x], keep
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn threshold [int img] int [
+    float level = b.part_of 'level'
+    float soft = b.part_of 'softness' mul 0.5
+    b.color 'dark'
+    float dr = b.cr
+    float dg = b.cg
+    float du = b.cb
+    b.color 'light'
+    float lr = b.cr sub dr
+    float lg = b.cg sub dg
+    float lu = b.cb sub du
+    float from = level sub soft
+    float scale = 1.0 div [soft mul 2.0 add 0.002]
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            float k = [0.299 mul r[x] add [0.587 mul g[x]] add [0.114 mul u[x]] sub from] mul scale
+            if [k lt 0.0] [ k = 0.0 ]
+            if [k gt 1.0] [ k = 1.0 ]
+            r[x] = dr add [lr mul k]
+            g[x] = dg add [lg mul k]
+            u[x] = du add [lu mul k]
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+# Finds the colour by its hue and strength, whatever its brightness.
+pub fn change_color [int img] int [
+    b.color 'from'
+    float fr = b.cr
+    float fg = b.cg
+    float fu = b.cb
+    b.color 'to'
+    float tr = b.cr
+    float tg = b.cg
+    float tu = b.cb
+    float tolerance = b.part_of 'tolerance' mul 0.9
+    float soft = b.part_of 'softness' mul 0.9 add 0.004
+    bool shading = b.on 'keep'
+    float most = b.high fr, [b.high fg, [b.high fu, 0.01]]
+    float cr = fr div most
+    float cg = fg div most
+    float cu = fu div most
+    float from_most = most
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            float top = b.high r[x], [b.high g[x], u[x]]
+            float safe = b.high top, 0.001
+            float dr = r[x] div safe sub cr
+            float dg = g[x] div safe sub cg
+            float du = u[x] div safe sub cu
+            float away = b.sqrt [[dr mul dr add [dg mul dg] add [du mul du]] mul 0.6]
+            # near black every hue looks the same
+            float k = 1.0 sub b.step tolerance, [tolerance add soft], away
+            k = k mul b.step 0.02, 0.12, top
+            float vr = tr
+            float vg = tg
+            float vu = tu
+            if [shading] [
+                # the whiter the pixel is than the colour, the whiter the result
+                float light = safe div from_most
+                float least = b.low r[x], [b.low g[x], u[x]]
+                float base = b.low cr, [b.low cg, cu]
+                least = least div safe
+                float white = 0.0
+                if [base lt 0.999] [ white = b.clamp [[least sub base] div [1.0 sub base]], 0.0, 1.0 ]
+                vr = [b.mix tr, 1.0, white] mul light
+                vg = [b.mix tg, 1.0, white] mul light
+                vu = [b.mix tu, 1.0, white] mul light
+            ]
+            r[x] = b.mix r[x], vr, k
+            g[x] = b.mix g[x], vg, k
+            u[x] = b.mix u[x], vu, k
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn channel_mixer [int img] int [
+    float rr = b.part_of 'r_red'
+    float rg = b.part_of 'r_green'
+    float rb = b.part_of 'r_blue'
+    float r1 = b.part_of 'r_add'
+    float gr = b.part_of 'g_red'
+    float gg = b.part_of 'g_green'
+    float gb = b.part_of 'g_blue'
+    float g1 = b.part_of 'g_add'
+    float br = b.part_of 'b_red'
+    float bg = b.part_of 'b_green'
+    float bb = b.part_of 'b_blue'
+    float b1 = b.part_of 'b_add'
+    if [b.on 'mono'] [
+        gr = rr
+        gg = rg
+        gb = rb
+        g1 = r1
+        br = rr
+        bg = rg
+        bb = rb
+        b1 = r1
+    ]
+    int h = pix.imgs[img].h
+    b.rows pix.imgs[img].w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    int y = 0
+    while [y lt h] [
+        int w = b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            float vr = r[x]
+            float vg = g[x]
+            float vu = u[x]
+            r[x] = vr mul rr add [vg mul rg] add [vu mul rb] add r1
+            g[x] = vr mul gr add [vg mul gg] add [vu mul gb] add g1
+            u[x] = vr mul br add [vg mul bg] add [vu mul bb] add b1
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+# Looks. Each has a saturation, a contrast, a darkest value, and what is added
+# to red, green and blue in the shadows, the middle and the highlights.
+
+float look_sat = 1.0
+float look_contrast = 0.0
+float look_lift = 0.0
+arr float 9 look_rgb = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+fn recipe [int sat, int contrast, int lift, int sr, int sg, int sb, int mr, int mg, int mb, int hr, int hg, int hb] int [
+    look_sat = sat div 100.0
+    look_contrast = contrast div 100.0
+    look_lift = lift div 100.0
+    look_rgb[0] = sr div 100.0
+    look_rgb[1] = sg div 100.0
+    look_rgb[2] = sb div 100.0
+    look_rgb[3] = mr div 100.0
+    look_rgb[4] = mg div 100.0
+    look_rgb[5] = mb div 100.0
+    look_rgb[6] = hr div 100.0
+    look_rgb[7] = hg div 100.0
+    look_rgb[8] = hb div 100.0
+    = 0
+]
+
+fn choose_look [int n] int [
+    int m2 = 0 sub 2
+    int m4 = 0 sub 4
+    int m6 = 0 sub 6
+    int m8 = 0 sub 8
+    int m12 = 0 sub 12
+    int m18 = 0 sub 18
+    int m35 = 0 sub 35
+    if [n eq 0] [ = recipe 112, 25, 1, m12, 3, 9, 4, m2, m8, 9, 2, m12 ]
+    if [n eq 1] [ = recipe 105, 15, 4, 5, 0, m2, 8, 2, m8, 3, 0, m12 ]
+    if [n eq 2] [ = recipe 60, 25, 0, m8, m2, 12, m18, m6, 10, m12, m2, 6 ]
+    if [n eq 3] [ = recipe 72, m18, 12, 2, 2, 6, 0, 0, 0, m4, m4, m8 ]
+    if [n eq 4] [ = recipe 35, 60, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0 ]
+    if [n eq 5] [ = recipe 70, m8, 9, 8, 0, 6, 8, 2, m8, 0, m4, m18 ]
+    if [n eq 6] [ = recipe 0, 65, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 ]
+    if [n eq 7] [ = recipe 120, 40, 0, m12, m2, 18, 4, 8, m8, 6, 6, m18 ]
+    if [n eq 8] [ = recipe 118, 10, 2, 8, 0, m4, 14, 3, m12, 6, 0, m18 ]
+    if [n eq 9] [ = recipe 80, m35, 10, 8, 6, 12, 8, 4, 8, 0, 0, 0 ]
+    if [n eq 10] [ = recipe 145, 35, 2, 8, m8, 24, 6, m12, 14, 2, m6, 4 ]
+    if [n eq 11] [ = recipe 30, 40, 0, m8, 4, m6, m18, 10, m12, m12, 6, m12 ]
+    = recipe 100, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+
+fn look_table [ptr float t, int c] int [
+    int i = 0
+    while [i le steps] [
+        float v = i div 1024.0
+        float x = b.low v, 1.0
+        float over = v sub x
+        # contrast pulls towards a soft S and away from it when below zero
+        float curve = x mul x mul [3.0 sub [2.0 mul x]]
+        float y = x add [[curve sub x] mul look_contrast mul 1.5]
+        y = look_lift add [y mul [1.0 sub look_lift]]
+        float low = [1.0 sub x] mul [1.0 sub x] mul b.low [x mul 8.0 add 0.35], 1.0
+        float high = x mul x
+        float mid = 2.0 mul x mul [1.0 sub x]
+        t[i] = y add [low mul look_rgb[c]] add [mid mul look_rgb[3 add c]] add [high mul look_rgb[6 add c]] add over
+        i = i add 1
+    ]
+    t[steps add 1] = 2.0 mul t[steps] sub t[steps sub 1]
+    = 0
+]
+
+pub fn look [int img] int [
+    int n = b.pick 'look'
+    float amount = b.part_of 'amount'
+    choose_look n
+    tables []
+    look_table table_r, 0
+    look_table table_g, 1
+    look_table table_b, 2
+    float sat = look_sat
+    int h = pix.imgs[img].h
+    int w = pix.imgs[img].w
+    b.rows w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    ptr float kr = b.k
+    ptr float kg = b.k2
+    ptr float ku = b.k3
+    int y = 0
+    while [y lt h] [
+        b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            float l = 0.299 mul r[x] add [0.587 mul g[x]] add [0.114 mul u[x]]
+            kr[x] = l add [[r[x] sub l] mul sat]
+            kg[x] = l add [[g[x] sub l] mul sat]
+            ku[x] = l add [[u[x] sub l] mul sat]
+            x = x add 1
+        ]
+        look_up kr, table_r, w
+        look_up kg, table_g, w
+        look_up ku, table_b, w
+        x = 0
+        while [x lt w] [
+            r[x] = r[x] add [[kr[x] sub r[x]] mul amount]
+            g[x] = g[x] add [[kg[x] sub g[x]] mul amount]
+            u[x] = u[x] add [[ku[x] sub u[x]] mul amount]
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]

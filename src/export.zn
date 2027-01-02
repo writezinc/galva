@@ -1,0 +1,663 @@
+# Writes a composition to a file: video, animated or still pictures, or sound.
+#
+# An export runs in a process of its own, with its own workers and a copy of
+# the project, so editing goes on meanwhile. Frames go in order through a pipe
+# to ffmpeg, into a hidden file next to the target that is renamed at the end:
+# a file with the right name is always a complete one.
+use './model.zn' as m
+use './media.zn' as media
+use './render.zn' as render
+use './sound.zn' as sound
+use './engine.zn' as engine
+use './shared.zn' as sh
+extern fn rename [str source, str destination] int
+extern fn unlink [str path] int
+extern fn mkdir [str path, int mode] int
+extern fn rmdir [str path] int
+extern fn get_nprocs [] int
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+
+pub int st_idle = 0
+pub int st_running = 1
+pub int st_finished = 2
+pub int st_failed = 3
+pub int st_cancelled = 4
+pub int stage = 0
+# Frames written so far, and all of them.
+pub int done = 0
+pub int total = 0
+pub str problem = ''
+
+# Settings beside those of `start`: a transparent background, where the kind of
+# file has one; H.265 instead of H.264; workers, 0 for one for each core.
+pub bool clear = false
+pub bool hevc = false
+pub int workers = 0
+
+int as_mp4 = 1
+int as_webm = 2
+int as_mov = 3
+int as_gif = 4
+int as_picture = 5
+int as_wav = 6
+int as_mkv = 7
+
+int file_kind = 0
+int child = 0
+# Word 0: frames done, 1: success. From 16 on: why it failed.
+ptr int note = null
+
+str target = null
+str out_folder = null
+str out_base = null
+str out_ending = null
+# The hidden name all temporary files begin with, without the folder.
+str hidden = null
+bool many = false
+int from_frame = 0
+int upto_frame = 0
+
+# Text helpers. `add` frees what it is given first.
+fn add [str a, str b] str [
+    str all = str.concat a, b
+    sys.free a
+    = all
+]
+fn add_int [str a, int n] str [
+    str t = int.str n
+    str all = add a, t
+    sys.free t
+    = all
+]
+fn text [str a] str [ = str.concat a, '' ]
+# A temporary file, with its folder.
+fn temp [str end] str [ = add [add [add [text out_folder], '/'], hidden], end ]
+# The same as seen from its folder, safe for ffmpeg.
+fn local [str end] str [ = add [add [text 'file:'], hidden], end ]
+
+fn holds [str s, str part] bool [
+    int n = str.len s
+    int k = str.len part
+    int i = 0
+    while [i add k le n] [
+        str piece = str.slice s, i, [i add k]
+        bool found = str.eq piece, part
+        sys.free piece
+        if [found] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+fn no [str why] bool [
+    problem = why
+    = false
+]
+
+fn is_ending [str a] bool [ = str.eq out_ending, a ]
+
+# Takes the name of the target apart. False for an unknown kind.
+fn understand [str out] bool [
+    int n = str.len out
+    int slash = 0 sub 1
+    int dot = n
+    int i = 0
+    while [i lt n] [
+        int c = str.at out, i
+        if [c eq 47] [
+            slash = i
+            dot = n
+        ]
+        if [c eq 46] [ dot = i ]
+        i = i add 1
+    ]
+    if [target] [
+        sys.free target
+        sys.free out_folder
+        sys.free out_base
+        sys.free out_ending
+        sys.free hidden
+    ]
+    target = text out
+    if [slash gt 0] [ out_folder = str.slice out, 0, slash ]
+    else [
+        if [slash eq 0] [ out_folder = text '/' ]
+        else [ out_folder = text '.' ]
+    ]
+    out_base = str.slice out, [slash add 1], dot
+    hidden = add [add_int [text '.galva-'], [sh.me []]], '-part'
+    out_ending = text ''
+    i = dot add 1
+    while [i lt n] [
+        int c = str.at out, i
+        if [c ge 65 and c le 90] [ c = c add 32 ]
+        str one = str.chr c
+        out_ending = add out_ending, one
+        sys.free one
+        i = i add 1
+    ]
+    file_kind = 0
+    if [[is_ending 'mp4'] or [is_ending 'm4v']] [ file_kind = as_mp4 ]
+    if [is_ending 'mkv'] [ file_kind = as_mkv ]
+    if [is_ending 'webm'] [ file_kind = as_webm ]
+    if [is_ending 'mov'] [ file_kind = as_mov ]
+    if [is_ending 'gif'] [ file_kind = as_gif ]
+    if [is_ending 'wav'] [ file_kind = as_wav ]
+    if [[is_ending 'png'] or [is_ending 'jpg'] or [is_ending 'jpeg'] or [is_ending 'webp'] or [is_ending 'tif'] or [is_ending 'tiff'] or [is_ending 'bmp']] [ file_kind = as_picture ]
+    if [file_kind eq 0] [ = no 'End the name with .mp4, .webm, .mov, .mkv, .gif, .png or .wav.' ]
+    if [[str.len out_base] eq 0] [ = no 'The file needs a name.' ]
+    = true
+]
+
+fn remove [str end] int [
+    str path = temp end
+    unlink path
+    sys.free path
+    = 0
+]
+
+# `before` with the number of a frame and the ending. Frees `before`.
+fn frame_name [str before, int f] str [
+    str t = add before, '-'
+    int unit = 10000
+    while [unit gt 1 and f lt unit] [
+        t = add t, '0'
+        unit = unit div 10
+    ]
+    = add [add [add_int t, f], '.'], out_ending
+]
+
+# Everything temporary goes away, however the export ended.
+fn clean_up [] int [
+    str own = add [text '.'], out_ending
+    remove own
+    sys.free own
+    remove '.pcm'
+    remove '.log'
+    remove '.nut'
+    remove '.palette.png'
+    if [many] [
+        str place = temp '/f'
+        int f = from_frame
+        while [f lt upto_frame] [
+            str path = frame_name [text place], f
+            unlink path
+            sys.free path
+            f = f add 1
+        ]
+        sys.free place
+        place = temp ''
+        rmdir place
+        sys.free place
+    ]
+    = 0
+]
+
+# In the process of the export.
+
+fn explain [str said] str [
+    if [holds said, 'No space left'] [ = 'The disk is full.' ]
+    if [holds said, 'Permission denied'] [ = 'This folder can not be written to.' ]
+    if [[holds said, 'Unknown encoder'] or [holds said, 'Encoder not found']] [ = 'The installed FFmpeg can not write this kind of file.' ]
+    if [holds said, 'Cannot allocate memory'] [ = 'There is not enough memory.' ]
+    = 'FFmpeg could not write the file.'
+]
+
+fn why_failed [] bool [
+    if [sh.result_code eq 127] [ = no 'FFmpeg is not installed. Galva needs it to export.' ]
+    str path = temp '.log'
+    str said = null
+    if [sh.look path] [ said = io.read_text path ]
+    sys.free path
+    if [not said] [ = no 'FFmpeg could not write the file.' ]
+    problem = explain said
+    sys.free said
+    = false
+]
+
+# Frames a second the way video files write it: 29.97 is 30000/1001.
+fn rate_text [float fps] str [
+    int near = [fps add 0.5] as int
+    float film = near mul 1000.0 div 1001.0
+    float off = fps sub film
+    if [off lt 0.0] [ off = 0.0 sub off ]
+    if [near gt 20 and off lt 0.006] [ = add [add_int [text ''], [near mul 1000]], '/1001' ]
+    = add [add_int [text ''], [[fps mul 1000.0 add 0.5] as int]], '/1000'
+]
+
+fn begin_ffmpeg [] int [
+    sh.begin 'ffmpeg'
+    sh.arg2 '-nostdin', '-hide_banner'
+    sh.arg2 '-loglevel', 'error'
+    = sh.arg '-y'
+]
+
+fn begin_program [int input] int [
+    str path = temp '.log'
+    int errors = sh.open_write path
+    sys.free path
+    int pid = sh.launch input, [0 sub 1], errors, [0 sub 1], out_folder
+    sh.shut errors
+    = pid
+]
+fn run_program [] bool [
+    int pid = begin_program [0 sub 1]
+    if [[sh.wait pid] eq 0] [ = true ]
+    = why_failed []
+]
+
+fn arg_local [str before, str end] int [
+    str path = local end
+    sh.arg2 before, path
+    sys.free path
+    = 0
+]
+fn arg_target [] int [
+    str dot = add [text '.'], out_ending
+    str path = local dot
+    sh.arg path
+    sys.free path
+    sys.free dot
+    = 0
+]
+
+# Mixes the sound into a plain file. False when it could not be written.
+fn mix_sound [int c] bool [
+    str path = temp '.pcm'
+    int fd = sh.open_write path
+    sys.free path
+    if [fd lt 0] [ = no 'This folder can not be written to.' ]
+    float each = 48000.0 div m.comps[c].fps
+    int first = [from_frame mul each add 0.5] as int
+    int end = [upto_frame mul each add 0.5] as int
+    int at = first
+    ptr int piece = sys.alloc 48000
+    bool ok = true
+    while [at lt end and ok] [
+        int n = m.low 48000, [end sub at]
+        sound.mix c, at, n, piece
+        ok = sh.write_all fd, piece, [n mul 4]
+        at = at add n
+        if [file_kind eq as_wav] [
+            int have = [[at sub first] div each add 0.5] as int
+            sh.store note, [m.low total, have]
+        ]
+    ]
+    sys.free piece
+    sh.shut fd
+    if [not ok] [ = no 'The disk is full.' ]
+    = true
+]
+
+fn sound_input [] int [
+    sh.arg2 '-f', 's16le'
+    sh.arg2 '-ar', '48000'
+    sh.arg2 '-ac', '2'
+    = arg_local '-i', '.pcm'
+]
+
+fn colour_tags [] int [
+    sh.arg2 '-colorspace', 'bt709'
+    sh.arg2 '-color_primaries', 'bt709'
+    sh.arg2 '-color_trc', 'bt709'
+    = sh.arg2 '-color_range', 'tv'
+]
+
+# Converts to a video format. These need even sizes, so a last odd row or
+# column is written twice.
+fn arg_filter [str pixels, int w, int h] int [
+    str t = text ''
+    int extra_w = w mod 2
+    int extra_h = h mod 2
+    if [extra_w add extra_h gt 0] [
+        t = add t, 'pad=ceil(iw/2)*2:ceil(ih/2)*2,fillborders=mode=smear:right='
+        t = add [add_int t, extra_w], ':bottom='
+        t = add [add_int t, extra_h], ','
+    ]
+    t = add t, 'scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp,format='
+    t = add t, pixels
+    sh.arg2 '-vf', t
+    sys.free t
+    = 0
+]
+
+# The words that say how to write the file.
+fn output_words [int w, int h, int quality, bool with_sound, bool see_through] int [
+    if [file_kind eq as_mp4 or file_kind eq as_mkv] [
+        arg_filter 'yuv420p', w, h
+        if [hevc] [
+            sh.arg2 '-c:v', 'libx265'
+            sh.arg2 '-x265-params', 'log-level=error'
+            if [file_kind eq as_mp4] [ sh.arg2 '-tag:v', 'hvc1' ]
+            sh.arg_int '-crf', [42 sub [quality mul 27 div 100]]
+        ] else [
+            sh.arg2 '-c:v', 'libx264'
+            sh.arg_int '-crf', [40 sub [quality mul 28 div 100]]
+        ]
+        sh.arg2 '-preset', 'medium'
+        colour_tags []
+        if [with_sound] [
+            sh.arg2 '-c:a', 'aac'
+            sh.arg2 '-b:a', '256k'
+        ]
+        if [file_kind eq as_mp4] [ sh.arg2 '-movflags', '+faststart' ]
+    ]
+    if [file_kind eq as_webm] [
+        if [see_through] [ arg_filter 'yuva420p', w, h ]
+        else [ arg_filter 'yuv420p', w, h ]
+        sh.arg2 '-c:v', 'libvpx-vp9'
+        sh.arg_int '-crf', [55 sub [quality mul 40 div 100]]
+        sh.arg2 '-b:v', '0'
+        sh.arg2 '-row-mt', '1'
+        sh.arg2 '-cpu-used', '4'
+        if [see_through] [ sh.arg2 '-auto-alt-ref', '0' ]
+        colour_tags []
+        if [with_sound] [
+            sh.arg2 '-c:a', 'libopus'
+            sh.arg2 '-b:a', '192k'
+        ]
+    ]
+    if [file_kind eq as_mov] [
+        if [see_through] [ arg_filter 'yuva444p10le', w, h ]
+        else [ arg_filter 'yuv422p10le', w, h ]
+        sh.arg2 '-c:v', 'prores_ks'
+        if [see_through] [
+            sh.arg2 '-profile:v', '4'
+            sh.arg2 '-alpha_bits', '16'
+        ] else [ sh.arg2 '-profile:v', '3' ]
+        sh.arg2 '-vendor', 'apl0'
+        colour_tags []
+        if [with_sound] [ sh.arg2 '-c:a', 'pcm_s16le' ]
+    ]
+    if [file_kind eq as_gif] [
+        # Kept without loss first: the colours are chosen from all frames.
+        sh.arg2 '-c:v', 'ffv1'
+        = arg_local '-an', '.nut'
+    ]
+    if [file_kind eq as_picture] [
+        if [[is_ending 'jpg'] or [is_ending 'jpeg']] [
+            sh.arg2 '-q:v', '2'
+            sh.arg2 '-pix_fmt', 'yuvj444p'
+        ] else [
+            if [see_through] [ sh.arg2 '-pix_fmt', 'rgba' ]
+            else [ if [not [is_ending 'bmp'] and not [is_ending 'webp']] [ sh.arg2 '-pix_fmt', 'rgb24' ] ]
+        ]
+        if [is_ending 'webp'] [ sh.arg2 '-lossless', '1' ]
+        sh.arg2 '-f', 'image2'
+        if [many] [
+            sh.arg_int '-start_number', from_frame
+            str names = add [add [text hidden], '/f-%05d.'], out_ending
+            sh.arg names
+            sys.free names
+            = 0
+        ]
+        sh.arg2 '-update', '1'
+    ]
+    = arg_target []
+]
+
+# A GIF has 256 colours; the best ones for this film are found first.
+fn finish_gif [float fps] bool [
+    begin_ffmpeg []
+    arg_local '-i', '.nut'
+    sh.arg2 '-vf', 'palettegen=stats_mode=diff'
+    sh.arg2 '-update', '1'
+    str palette = local '.palette.png'
+    sh.arg palette
+    sys.free palette
+    if [not [run_program []]] [ = false ]
+    begin_ffmpeg []
+    arg_local '-i', '.nut'
+    arg_local '-i', '.palette.png'
+    # The format can not go faster than 50 a second.
+    if [fps gt 50.0] [ sh.arg2 '-lavfi', '[0:v]fps=50\[a];\[a][1:v]paletteuse=dither=sierra2_4a:diff_mode=rectangle' ]
+    else [ sh.arg2 '-lavfi', '[0:v][1:v]paletteuse=dither=sierra2_4a:diff_mode=rectangle' ]
+    arg_target []
+    = run_program []
+]
+
+fn move_into_place [] bool [
+    if [not many] [
+        str dot = add [text '.'], out_ending
+        str path = temp dot
+        bool moved = [rename path, target] eq 0
+        sys.free path
+        sys.free dot
+        if [not moved] [ = no 'The file could not be put in its place.' ]
+        = true
+    ]
+    str place = temp '/f'
+    str to = add [add [text out_folder], '/'], out_base
+    int f = from_frame
+    bool ok = true
+    while [f lt upto_frame and ok] [
+        str a = frame_name [text place], f
+        str b = frame_name [text to], f
+        ok = [rename a, b] eq 0
+        sys.free a
+        sys.free b
+        f = f add 1
+    ]
+    sys.free place
+    sys.free to
+    if [not ok] [ = no 'The pictures could not be put in their place.' ]
+    = true
+]
+
+# Sends every frame to ffmpeg, in order.
+fn send_frames [int c, int div, int out, int program] bool [
+    int size = [render.size_w c, div] mul [render.size_h c, div] mul 4
+    int f = from_frame
+    while [f lt upto_frame] [
+        engine.view c, div, f, true
+        ptr int d = engine.frame c, f, div
+        while [not d] [
+            engine.pump []
+            d = engine.frame c, f, div
+            if [not d] [
+                if [engine.failed c, f, div] [
+                    problem = add_int [text 'This frame could not be drawn: '], f
+                    = false
+                ]
+                engine.wait 10
+            ]
+        ]
+        if [not [sh.write_all out, d, size]] [
+            sh.wait program
+            = why_failed []
+        ]
+        f = f add 1
+        sh.store note, [f sub from_frame]
+    ]
+    = true
+]
+
+fn make [str project, int c, int div, int quality, bool with_sound] bool [
+    media.patient = true
+    media.halt = null
+    if [not [m.load_text project]] [ = no m.problem ]
+    if [c lt 0 or c ge m.comp_count] [ = no 'This composition is gone.' ]
+    if [not m.comps[c].used] [ = no 'This composition is gone.' ]
+    if [upto_frame gt m.comps[c].frames] [
+        problem = add_int [text 'There is no such frame. The last one is '], [m.comps[c].frames sub 1]
+        = false
+    ]
+    if [file_kind eq as_picture or file_kind eq as_gif] [ with_sound = false ]
+    if [with_sound or file_kind eq as_wav] [ if [not [mix_sound c]] [ = false ] ]
+    if [file_kind eq as_wav] [
+        begin_ffmpeg []
+        sound_input []
+        arg_target []
+        if [not [run_program []]] [ = false ]
+        = move_into_place []
+    ]
+    int w = render.size_w c, div
+    int h = render.size_h c, div
+    bool see_through = clear and [file_kind eq as_webm or file_kind eq as_mov or file_kind eq as_gif or file_kind eq as_picture]
+    int count = workers
+    if [count lt 1] [ count = get_nprocs [] ]
+    count = m.low count, total
+    render.show_guides = false
+    media.brief = true
+    engine.alpha = see_through
+    engine.quiet = false
+    engine.patience = 300000
+    engine.only_first = from_frame
+    engine.only_last = upto_frame
+    float room = w
+    room = room mul h mul 4.0 mul [count mul 3 add 6] div 1000000.0
+    room = room add 100.0
+    if [room gt 6000.0] [ room = 6000.0 ]
+    if [not [engine.start count, [room as int]]] [ = no 'There is not enough memory.' ]
+    engine.sync []
+    if [many] [
+        str place = temp ''
+        mkdir place, 493
+        sys.free place
+    ]
+    str size = add_int [add [add_int [text ''], w], 'x'], h
+    str rate = rate_text m.comps[c].fps
+    ptr int ends = sys.alloc 2
+    if [not [sh.pipe ends]] [ = no 'There are too many open files.' ]
+    begin_ffmpeg []
+    sh.arg2 '-f', 'rawvideo'
+    if [see_through] [ sh.arg2 '-pix_fmt', 'bgra' ]
+    else [ sh.arg2 '-pix_fmt', 'bgr0' ]
+    sh.arg2 '-s', size
+    sh.arg2 '-framerate', rate
+    sh.arg2 '-i', 'pipe:0'
+    if [with_sound] [ sound_input [] ]
+    output_words w, h, quality, with_sound, see_through
+    int program = begin_program ends[0]
+    sh.shut ends[0]
+    bool ok = send_frames c, div, ends[1], program
+    sh.shut ends[1]
+    engine.stop []
+    if [not ok] [
+        sh.stop program
+        = false
+    ]
+    if [[sh.wait program] ne 0] [ = why_failed [] ]
+    if [file_kind eq as_gif] [ if [not [finish_gif m.comps[c].fps]] [ = false ] ]
+    = move_into_place []
+]
+
+# For the editor and the command line.
+
+# Starts writing frames [first, last) of a composition. The kind of file comes
+# from the end of its name. `div` is 1 to 4 for full to quarter size, `quality`
+# 0 to 100. False when it can not begin; `problem` says why.
+pub fn start [str project, int comp, int first, int last, int div, int quality, bool with_sound, str out] bool [
+    if [stage eq st_running] [ = no 'Another export is still running.' ]
+    problem = ''
+    stage = st_failed
+    done = 0
+    if [not [understand out]] [ = false ]
+    from_frame = m.high 0, first
+    upto_frame = last
+    total = upto_frame sub from_frame
+    if [total lt 1] [ = no 'There are no frames to export.' ]
+    div = m.high 1, [m.low 4, div]
+    quality = m.high 0, [m.low 100, quality]
+    many = file_kind eq as_picture and total gt 1
+    if [not [sh.look out_folder]] [ = no 'The folder does not exist.' ]
+    str log = temp '.log'
+    int fd = sh.open_write log
+    sys.free log
+    if [fd lt 0] [ = no 'This folder can not be written to.' ]
+    sh.shut fd
+    if [not note] [ note = sh.memory 2048 ]
+    if [not note] [ = no 'There is not enough memory.' ]
+    note[0] = 0
+    note[1] = 0
+    note[16] = 0
+    note[17] = 0
+    child = sh.split []
+    if [child eq 0] [
+        sh.ignore_broken_pipes []
+        bool ok = make project, comp, div, quality, with_sound
+        if [ok] [ note[1] = 1 ]
+        else [
+            int n = m.low 4000, [str.len problem]
+            memcpy [sh.at note, 18], [problem as ptr int], n
+            note[16] = n
+            engine.stop []
+        ]
+        sh.leave 0
+    ]
+    if [child lt 0] [ = no 'There is not enough memory.' ]
+    watcher = sh.outlive []
+    if [watcher eq 0] [
+        clean_up []
+        sh.leave 0
+    ]
+    engine.quiet = true
+    stage = st_running
+    = true
+]
+
+# Cleans up if this process is killed.
+int watcher = 0
+
+fn over [int how] int [
+    if [watcher gt 0] [ sh.stop watcher ]
+    watcher = 0
+    clean_up []
+    engine.quiet = false
+    child = 0
+    stage = how
+    = 0
+]
+
+# Every tick while an export is running.
+pub fn pump [] int [
+    if [stage ne st_running] [ = 0 ]
+    bool gone = sh.ended child
+    done = sh.load note
+    if [not gone] [ = 0 ]
+    if [note[1] eq 1] [ = over st_finished ]
+    problem = 'The export stopped unexpectedly.'
+    if [note[16] gt 0] [ problem = bytes.to_str [[sh.at note, 16] as bytes] ]
+    = over st_failed
+]
+
+pub fn cancel [] int [
+    if [stage ne st_running] [ = 0 ]
+    sh.stop child
+    # Its programs end with it. Give them a moment to let go of their files.
+    sh.rest 30000
+    = over st_cancelled
+]
+
+# Without a window.
+
+fn wait_for_it [bool talk] bool [
+    int told = 0 sub 5
+    while [stage eq st_running] [
+        sh.rest 5000
+        pump []
+        int share = done mul 100 div [m.high 1, total]
+        if [talk and share ge [told add 5]] [
+            told = share
+            int have = done
+            int all = total
+            io.print '[have] of [all] frames'
+        ]
+    ]
+    = stage eq st_finished
+]
+
+# One frame as a picture. The name must end like a picture.
+pub fn command_frame [str project, int comp, int f, str out] bool [
+    if [stage eq st_running] [ = no 'Another export is still running.' ]
+    if [not [understand out]] [ = false ]
+    if [file_kind ne as_picture] [ = no 'End the name with .png or .jpg.' ]
+    if [not [start project, comp, f, [f add 1], 1, 100, false, out]] [ = false ]
+    = wait_for_it false
+]
+
+# A whole file, printing how far it is.
+pub fn command_render [str project, int comp, int first, int last_exclusive, int div, int quality, bool with_sound, str out] bool [
+    if [not [start project, comp, first, last_exclusive, div, quality, with_sound, out]] [ = false ]
+    = wait_for_it true
+]

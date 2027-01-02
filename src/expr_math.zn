@@ -1,0 +1,203 @@
+# Repeatable randomness, smooth noise and colour maths. Everything here gives
+# the same answer for the same input, always.
+link 'm'
+extern fn sin [float x] float
+extern fn cos [float x] float
+extern fn sqrt [float x] float
+extern fn log [float x] float
+extern fn exp [float x] float
+extern fn floor [float x] float
+
+ptr float one_float = null
+ptr int two_ints = null
+
+# Mixes a number into a running hash.
+pub fn mix [int h, int k] int [
+    k = k mul 1540483477
+    k = k bxor [[k shr 15] band 131071]
+    k = k mul 461845907
+    h = h bxor k
+    h = [[h shl 13] bor [[h shr 19] band 8191]] mul 5 add 1859775393
+    = h bxor [[h shr 16] band 65535]
+]
+
+# The bits of a number as a hash.
+pub fn float_hash [float x] int [
+    if [not one_float] [
+        one_float = sys.alloc 1
+        two_ints = one_float as ptr int
+    ]
+    one_float[0] = x add 0.0
+    int low = two_ints[0]
+    int high = two_ints[1]
+    = mix [mix 7, low], high
+]
+
+pub fn text_hash [str text] int [
+    int h = 17
+    if [not text] [ = h ]
+    int n = str.len text
+    int i = 0
+    while [i lt n] [
+        h = mix h, [str.at text, i]
+        i = i add 1
+    ]
+    = h
+]
+
+# From 0 up to 1.
+pub fn unit [int h] float [
+    h = mix h, 1013904242
+    = [h band 2147483647] div 2147483648.0
+]
+
+# Smooth noise from -1 to 1 along a line, with a new random value at every
+# whole number and a curve through them. It never rests, unlike noise that is
+# zero at whole numbers.
+pub fn drift [int seed, float x] float [
+    float base = floor x
+    float u = x sub base
+    int i = 0
+    if [base gt [0.0 sub 2000000000.0] and base lt 2000000000.0] [ i = base as int ]
+    float a = lattice seed, [i sub 1]
+    float b = lattice seed, i
+    float c = lattice seed, [i add 1]
+    float d = lattice seed, [i add 2]
+    float v = b add [0.5 mul u mul [[c sub a] add [u mul [[2.0 mul a] sub [5.0 mul b] add [4.0 mul c] sub d add [u mul [[3.0 mul [b sub c]] add d sub a]]]]]]
+    # The curve can swing past its points; bend that back below 1.
+    if [v gt 0.9] [ = 1.0 sub [0.1 mul exp [[0.9 sub v] mul 10.0]] ]
+    if [v lt [0.0 sub 0.9]] [ = [0.1 mul exp [[0.9 add v] mul 10.0]] sub 1.0 ]
+    = v
+]
+fn lattice [int seed, int i] float [ = [unit [mix seed, i]] mul 2.0 sub 1.0 ]
+
+# The noise of `wiggle`, for one dimension.
+pub fn wiggle_noise [int seed, int dim, float freq, float octaves, float mult, float t] float [
+    float sum = 0.0
+    float size = 1.0
+    int own = mix seed, [dim add 101]
+    # Dimensions and layers do not reach their points at the same moment.
+    float phase = unit own
+    int i = 0
+    while [i lt octaves and i lt 12] [
+        float share = octaves sub i
+        if [share gt 1.0] [ share = 1.0 ]
+        sum = sum add [size mul share mul drift [mix own, i], [t mul freq add phase]]
+        size = size mul mult
+        freq = freq mul 2.0
+        i = i add 1
+    ]
+    = sum
+]
+
+fn fade [float u] float [ = u mul u mul u mul [[u mul [[u mul 6.0] sub 15.0]] add 10.0] ]
+fn slope [int h, float x, float y, float z] float [
+    int k = h band 15
+    float a = y
+    float b = z
+    if [k lt 8] [ a = x ]
+    if [k lt 4] [ b = y ]
+    if [k eq 12 or k eq 14] [ b = x ]
+    if [[k band 1] ne 0] [ a = 0.0 sub a ]
+    if [[k band 2] ne 0] [ b = 0.0 sub b ]
+    = a add b
+]
+
+# Perlin noise, -1 to 1 and 0 at whole numbers.
+pub fn perlin [float x, float y, float z] float [
+    float fx = floor x
+    float fy = floor y
+    float fz = floor z
+    float limit = 2000000000.0
+    if [not [fx lt limit and fy lt limit and fz lt limit and fx gt [0.0 sub limit] and fy gt [0.0 sub limit] and fz gt [0.0 sub limit]]] [ = 0.0 ]
+    int ix = fx as int
+    int iy = fy as int
+    int iz = fz as int
+    x = x sub fx
+    y = y sub fy
+    z = z sub fz
+    float u = fade x
+    float v = fade y
+    float w = fade z
+    float sum = 0.0
+    int i = 0
+    while [i lt 8] [
+        int dx = i band 1
+        int dy = [i shr 1] band 1
+        int dz = [i shr 2] band 1
+        int h = mix [mix [mix 11, [ix add dx]], [iy add dy]], [iz add dz]
+        float share = 1.0
+        if [dx eq 1] [ share = u ] else [ share = 1.0 sub u ]
+        if [dy eq 1] [ share = share mul v ] else [ share = share mul [1.0 sub v] ]
+        if [dz eq 1] [ share = share mul w ] else [ share = share mul [1.0 sub w] ]
+        sum = sum add [share mul slope [h shr 7], [x sub dx], [y sub dy], [z sub dz]]
+        i = i add 1
+    ]
+    = sum
+]
+
+# A bell curve from two random numbers: middle 0, about 90 % within 0.5.
+pub fn bell [float u, float v] float [
+    if [u lt 0.000000001] [ u = 0.000000001 ]
+    = 0.304 mul [sqrt [0.0 sub [2.0 mul log u]]] mul [cos [6.283185307179586 mul v]]
+]
+
+# How far along: 0 linear, 1 ease, 2 ease in, 3 ease out.
+pub fn eased [int kind, float u] float [
+    if [u le 0.0] [ = 0.0 ]
+    if [u ge 1.0] [ = 1.0 ]
+    if [kind eq 1] [ = u mul u mul [3.0 sub [2.0 mul u]] ]
+    if [kind eq 2] [ = u mul u mul [2.0 sub u] ]
+    if [kind eq 3] [ = u add [u mul u] sub [u mul u mul u] ]
+    = u
+]
+
+pub float c0 = 0.0
+pub float c1 = 0.0
+pub float c2 = 0.0
+
+fn largest [float a, float b, float c] float [
+    if [b gt a] [ a = b ]
+    if [c gt a] [ a = c ]
+    = a
+]
+
+pub fn to_hsl [float r, float g, float b] int [
+    float top = largest r, g, b
+    float low = 0.0 sub largest [0.0 sub r], [0.0 sub g], [0.0 sub b]
+    float d = top sub low
+    c2 = [top add low] div 2.0
+    c0 = 0.0
+    c1 = 0.0
+    if [d le 0.0000001] [ = 0 ]
+    if [c2 gt 0.5] [ c1 = d div [2.0 sub top sub low] ] else [ c1 = d div [top add low] ]
+    if [top eq r] [
+        c0 = [g sub b] div d
+        if [g lt b] [ c0 = c0 add 6.0 ]
+    ] else [
+        if [top eq g] [ c0 = [b sub r] div d add 2.0 ]
+        else [ c0 = [r sub g] div d add 4.0 ]
+    ]
+    c0 = c0 div 6.0
+    = 0
+]
+
+fn channel [float p, float q, float t] float [
+    if [t lt 0.0] [ t = t add 1.0 ]
+    if [t gt 1.0] [ t = t sub 1.0 ]
+    if [t lt 0.16666666666666666] [ = p add [[q sub p] mul 6.0 mul t] ]
+    if [t lt 0.5] [ = q ]
+    if [t lt 0.6666666666666666] [ = p add [[q sub p] mul [0.6666666666666666 sub t] mul 6.0] ]
+    = p
+]
+
+pub fn to_rgb [float h, float s, float l] int [
+    float q = l mul [1.0 add s]
+    if [l ge 0.5] [ q = l add s sub [l mul s] ]
+    float p = 2.0 mul l sub q
+    h = h sub floor h
+    c0 = channel p, q, [h add 0.3333333333333333]
+    c1 = channel p, q, h
+    c2 = channel p, q, [h sub 0.3333333333333333]
+    = 0
+]

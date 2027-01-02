@@ -1,0 +1,455 @@
+# Effects that change what is seen: keys, mattes and transitions.
+use './pix.zn' as pix
+use './model.zn' as m
+use './fx_base.zn' as b
+use './fx_make.zn' as make
+
+pub fn chroma_key [int img] int [
+    b.color 'color'
+    float l0 = b.luma b.cr, b.cg, b.cb
+    # the colour of the screen without its brightness
+    float kr = b.cr sub l0
+    float kg = b.cg sub l0
+    float ku = b.cb sub l0
+    float high = 1.0 sub b.part_of 'tolerance'
+    float low = high sub b.part_of 'softness' sub 0.01
+    float despill = b.part_of 'despill'
+    bool matte = b.pick 'view' eq 1
+    float long = kr mul kr add [kg mul kg] add [ku mul ku]
+    if [long lt 0.0004] [ = img ]
+    int w = pix.imgs[img].w
+    b.rows w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    ptr float a = b.a
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            float l = b.luma r[x], g[x], u[x]
+            float cr = r[x] sub l
+            float cg = g[x] sub l
+            float cu = u[x] sub l
+            # how much of the screen's colour, and how much of any other
+            float along = [cr mul kr add [cg mul kg] add [cu mul ku]] div long
+            float sr = cr sub [kr mul along]
+            float sg = cg sub [kg mul along]
+            float su = cu sub [ku mul along]
+            float aside = b.sqrt [[sr mul sr add [sg mul sg] add [su mul su]] div long]
+            float like = b.high [along sub [aside mul 0.8]], 0.0
+            # a shadow on the screen is darker but still the screen
+            float shade = b.clamp [[l0 add 0.12] div [l add 0.12]], 0.75, 2.5
+            float gone = b.step low, high, [like mul shade]
+            if [like le 0.0] [ gone = 0.0 ]
+            a[x] = a[x] mul [1.0 sub gone]
+            if [matte] [
+                r[x] = a[x]
+                g[x] = a[x]
+                u[x] = a[x]
+                a[x] = 1.0
+            ] else [
+                float off = like mul despill
+                r[x] = r[x] sub [kr mul off]
+                g[x] = g[x] sub [kg mul off]
+                u[x] = u[x] sub [ku mul off]
+            ]
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn luma_key [int img] int [
+    int kind = b.pick 'kind'
+    float at = b.part_of 'threshold'
+    float soft = b.part_of 'softness' mul 0.5
+    if [kind eq 1] [ at = 1.0 sub at ]
+    int w = pix.imgs[img].w
+    b.rows w
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        b.open_row img, y
+        int x = 0
+        while [x lt w] [
+            float k = b.step [at sub soft], [at add soft add 0.002], [b.luma b.r[x], b.g[x], b.b[x]]
+            if [kind eq 1] [ k = 1.0 sub k ]
+            b.a[x] = b.a[x] mul k
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn choker [int img] int [
+    float amount = b.long 'amount'
+    if [b.fabs amount lt 0.01] [ = img ]
+    bool in = amount gt 0.0
+    float far = b.fabs amount
+    img = b.spread img, [far add 2.0], [far add 2.0], [far add 2.0], [far add 2.0]
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int k = b.channel img, 3
+    ptr int c = pix.imgs[k].d
+    # a grown edge takes its colour from the layer beside it
+    int soft = 0 sub 1
+    if [not in] [ soft = b.blurred img, [far mul 0.5 add 0.7], false ]
+    ptr float near = b.distances c, w, h, [far add 2.0], in
+    ptr int d = pix.imgs[img].d
+    int i = 0
+    while [i lt w mul h] [
+        int p = i mul 4
+        if [in] [
+            float v = b.low d[p add 3], [b.clamp [near[i] sub far add 0.5], 0.0, 1.0 mul 8192.0]
+            float f = v div b.high d[p add 3], 1.0
+            d[p] = [d[p] mul f add 0.5] as int
+            d[p add 1] = [d[p add 1] mul f add 0.5] as int
+            d[p add 2] = [d[p add 2] mul f add 0.5] as int
+            d[p add 3] = [d[p add 3] mul f add 0.5] as int
+        ] else [
+            float more = b.clamp [far add 0.5 sub near[i]], 0.0, 1.0 mul 8192.0 sub d[p add 3]
+            if [more gt 0.0] [
+                ptr int e = pix.imgs[soft].d
+                if [e[p add 3] gt 0] [
+                    float f = more div e[p add 3]
+                    d[p] = [d[p] add [e[p] mul f] add 0.5] as int
+                    d[p add 1] = [d[p add 1] add [e[p add 1] mul f] add 0.5] as int
+                    d[p add 2] = [d[p add 2] add [e[p add 2] mul f] add 0.5] as int
+                    d[p add 3] = [d[p add 3] add more add 0.5] as int
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    pix.drop k
+    if [soft ge 0] [ pix.drop soft ]
+    = img
+]
+
+pub fn feather [int img] int [
+    float sigma = b.long 'amount' mul 0.4
+    if [sigma lt 0.02] [ = img ]
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int k = b.channel img, 3
+    ptr int c = pix.imgs[k].d
+    b.smooth c, pix.imgs[img].x, pix.imgs[img].y, w, h, 1, sigma, sigma, false
+    b.rows w
+    ptr int d = pix.imgs[img].d
+    int y = 0
+    while [y lt h] [
+        int x = 0
+        while [x lt w] [
+            # half way at the old edge: from there on inwards
+            int i = y mul w add x
+            float v = b.clamp [c[i] div 4096.0 sub 1.0], 0.0, 1.0
+            float a = d[i mul 4 add 3] div 8192.0
+            b.k[x] = 0.0
+            if [a gt 0.0] [ b.k[x] = b.low [v div a], 1.0 ]
+            x = x add 1
+        ]
+        b.fade_row img, y
+        y = y add 1
+    ]
+    pix.drop k
+    = img
+]
+
+pub fn set_matte [int img] int [
+    int which = b.pick 'channel'
+    bool flip = b.on 'invert'
+    int map = b.input
+    if [map lt 0] [ = img ]
+    int w = pix.imgs[img].w
+    int mw = pix.imgs[map].w
+    int mh = pix.imgs[map].h
+    ptr int d = pix.imgs[map].d
+    int ox = pix.imgs[img].x sub pix.imgs[map].x
+    int oy = pix.imgs[img].y sub pix.imgs[map].y
+    b.rows w
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        int j = y add oy
+        int x = 0
+        while [x lt w] [
+            int i = x add ox
+            float v = 0.0
+            if [i ge 0 and j ge 0 and i lt mw and j lt mh] [
+                int p = [j mul mw add i] mul 4
+                if [which eq 4] [ v = b.luma d[p], d[p add 1], d[p add 2] div 8192.0 ]
+                else [ v = d[p add which] div 8192.0 ]
+            ]
+            v = b.clamp v, 0.0, 1.0
+            if [flip] [ v = 1.0 sub v ]
+            b.k[x] = v
+            x = x add 1
+        ]
+        b.fade_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn linear_wipe [int img] int [
+    float done = b.part_of 'done'
+    float angle = b.turn 'angle'
+    float soft = b.high [b.long 'feather'], 1.0
+    float dx = b.sin angle
+    float dy = 0.0 sub b.cos angle
+    float half = [b.lw mul b.fabs dx add [b.lh mul b.fabs dy]] mul 0.5 add [soft mul 0.5]
+    float at = [b.lx add [b.lw mul 0.5]] mul dx add [[b.ly add [b.lh mul 0.5]] mul dy] add [[done mul 2.0 sub 1.0] mul half]
+    if [done le 0.0] [ = img ]
+    if [done ge 1.0] [ = pix.wipe img ]
+    int w = pix.imgs[img].w
+    b.rows w
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        float qy = [pix.imgs[img].y add y add 0.5] mul dy sub at
+        int x = 0
+        while [x lt w] [
+            b.k[x] = b.clamp [[[pix.imgs[img].x add x add 0.5] mul dx add qy] div soft add 0.5], 0.0, 1.0
+            x = x add 1
+        ]
+        b.fade_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn radial_wipe [int img] int [
+    float done = b.part_of 'done'
+    float angle = b.turn 'angle'
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    int kind = b.pick 'kind'
+    float soft = b.high [b.long 'feather'], 1.0
+    if [done le 0.0] [ = img ]
+    if [done ge 1.0] [ = pix.wipe img ]
+    int w = pix.imgs[img].w
+    b.rows w
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        float dy = pix.imgs[img].y add y add 0.5 sub cy
+        int x = 0
+        while [x lt w] [
+            float dx = pix.imgs[img].x add x add 0.5 sub cx
+            float t = [b.atan2 dx, [0.0 sub dy] sub angle] div b.tau
+            t = t sub b.floor t
+            if [kind eq 1] [ t = 1.0 sub t ]
+            if [kind eq 2] [ t = b.fabs [b.fabs [t sub 0.5] mul 2.0 sub 1.0] ]
+            float round = b.sqrt [dx mul dx add [dy mul dy]] mul b.tau
+            if [kind eq 2] [ round = round mul 0.5 ]
+            # soft at the moving edge and at the fixed one
+            float k = b.clamp [[t sub done] mul round div soft add 0.5], 0.0, 1.0
+            if [kind ne 2] [ k = b.high k, [b.clamp [0.5 sub [t mul round div soft]], 0.0, 1.0] ]
+            b.k[x] = k
+            x = x add 1
+        ]
+        b.fade_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+# How large the shape has to be to reach a place. The circle of radius 1 lies
+# inside every shape of size 1.
+ptr float heart = null
+
+fn make_heart [] int [
+    heart = sys.alloc 257
+    int i = 0
+    while [i le 256] [
+        float a = i mul b.tau div 256.0
+        float sx = b.sin a
+        float sy = b.cos a
+        float in = 0.0
+        float out = 2.0
+        int n = 0
+        while [n lt 24] [
+            float q = [in add out] mul 0.5
+            float x = q mul sx
+            float y = q mul sy
+            float c = x mul x add [y mul y] sub 1.0
+            if [c mul c mul c sub [x mul x mul y mul y mul y] lt 0.0] [ in = q ] else [ out = q ]
+            n = n add 1
+        ]
+        heart[i] = in mul 1.03
+        i = i add 1
+    ]
+    = 0
+]
+
+fn size_for [int shape, float x, float y] float [
+    x = b.fabs x
+    if [shape eq 1] [ = b.high x, b.fabs y ]
+    if [shape eq 2] [ = [x add b.fabs y] mul 0.70711 ]
+    if [shape eq 3] [ = b.high x, [x mul 0.5 add [b.fabs y mul 0.86603]] ]
+    float q = b.sqrt [x mul x add [y mul y]]
+    if [shape eq 4] [
+        # five points: the nearest tenth of a turn has one straight edge
+        float t = b.atan2 x, [0.0 sub y] div b.tau mul 5.0
+        t = b.fabs [t sub b.floor [t add 0.5]] mul b.tau div 5.0
+        = q mul [b.cos t mul 0.4 add [b.sin t mul 0.9511]] 
+    ]
+    if [shape eq 5] [
+        float t = b.atan2 x, [0.0 sub y] div b.tau mul 256.0
+        int i = t as int
+        = q div b.mix heart[i], heart[i add 1], [t sub i]
+    ]
+    = q
+]
+
+pub fn iris [int img] int [
+    float done = b.part_of 'done'
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    int shape = b.pick 'shape'
+    float angle = b.turn 'angle'
+    float soft = b.high [b.long 'feather'], 1.0
+    bool open = b.on 'invert'
+    if [done le 0.0] [ = img ]
+    if [done ge 1.0] [ = pix.wipe img ]
+    if [shape eq 5 and not heart] [ make_heart [] ]
+    float c = b.cos angle
+    float s = b.sin angle
+    # large enough to reach every corner; stars need more
+    float most = 0.0
+    int i = 0
+    while [i lt 4] [
+        float dx = b.lx add [b.lw mul [i band 1]] sub cx
+        float dy = b.ly add [b.lh mul [i shr 1]] sub cy
+        most = b.high most, [b.sqrt [dx mul dx add [dy mul dy]]]
+        i = i add 1
+    ]
+    float size = done
+    if [open] [ size = 1.0 sub done ]
+    float edge = size mul [most add soft] sub [soft mul 0.5]
+    int w = pix.imgs[img].w
+    b.rows w
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        float dy = pix.imgs[img].y add y add 0.5 sub cy
+        int x = 0
+        while [x lt w] [
+            float dx = pix.imgs[img].x add x add 0.5 sub cx
+            float q = size_for shape, [dx mul c add [dy mul s]], [dy mul c sub [dx mul s]]
+            float k = b.clamp [[q sub edge] div soft add 0.5], 0.0, 1.0
+            if [open] [ k = 1.0 sub k ]
+            b.k[x] = k
+            x = x add 1
+        ]
+        b.fade_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn blinds [int img] int [
+    float done = b.part_of 'done'
+    float angle = b.turn 'angle'
+    float width = b.high [b.long 'width'], 0.02
+    float soft = b.long 'feather'
+    float dx = b.sin angle
+    float dy = 0.0 sub b.cos angle
+    if [done le 0.0] [ = img ]
+    if [done ge 1.0] [ = pix.wipe img ]
+    # soft edges only while there is something on both sides
+    float wide = b.fabs dx add b.fabs dy add b.low soft, [2.0 mul width mul b.low done, [1.0 sub done]]
+    int w = pix.imgs[img].w
+    b.rows w
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        float qy = [pix.imgs[img].y add y add 0.5] mul dy
+        int x = 0
+        while [x lt w] [
+            b.k[x] = 1.0 sub make.bars [[pix.imgs[img].x add x add 0.5] mul dx add qy], width, [width mul done], wide
+            x = x add 1
+        ]
+        b.fade_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn block_dissolve [int img] int [
+    float done = b.part_of 'done'
+    float bw = b.high [b.long 'width'], 0.05
+    float bh = b.high [b.long 'height'], 0.05
+    float soft = b.part_of 'softness' add 0.001
+    int order = b.pick 'order'
+    int seed = b.pick 'seed'
+    if [done le 0.0] [ = img ]
+    if [done ge 1.0] [ = pix.wipe img ]
+    float edge = done mul [1.0 add soft] sub soft
+    int w = pix.imgs[img].w
+    b.rows w
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        int j = b.round_down [[pix.imgs[img].y add y add 0.5] div bh]
+        float v = [[j add 0.5] mul bh sub b.ly] div b.lh
+        int last = 0 sub 100000000
+        float k = 0.0
+        int x = 0
+        while [x lt w] [
+            int i = b.round_down [[pix.imgs[img].x add x add 0.5] div bw]
+            if [i ne last] [
+                last = i
+                float u = [[i add 0.5] mul bw sub b.lx] div b.lw
+                float at = b.random i, j, 3, seed
+                if [order eq 1] [ at = u mul 0.8 add [at mul 0.2] ]
+                if [order eq 2] [ at = v mul 0.8 add [at mul 0.2] ]
+                if [order eq 3] [ at = b.sqrt [[u sub 0.5] mul [u sub 0.5] add [[v sub 0.5] mul [v sub 0.5]]] mul 1.13 add [at mul 0.2] ]
+                k = b.clamp [[at sub edge] div soft], 0.0, 1.0
+            ]
+            b.k[x] = k
+            x = x add 1
+        ]
+        b.fade_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn gradient_wipe [int img] int [
+    float done = b.part_of 'done'
+    float soft = b.part_of 'softness' add 0.002
+    bool flip = b.on 'invert'
+    if [done le 0.0] [ = img ]
+    if [done ge 1.0] [ = pix.wipe img ]
+    int map = b.input
+    if [map lt 0] [ map = img ]
+    float edge = done mul [1.0 add soft] sub soft
+    int w = pix.imgs[img].w
+    int mw = pix.imgs[map].w
+    int mh = pix.imgs[map].h
+    ptr int d = pix.imgs[map].d
+    int ox = pix.imgs[img].x sub pix.imgs[map].x
+    int oy = pix.imgs[img].y sub pix.imgs[map].y
+    b.rows w
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        int j = y add oy
+        int x = 0
+        while [x lt w] [
+            int i = x add ox
+            float v = 0.0
+            if [i ge 0 and j ge 0 and i lt mw and j lt mh] [
+                int p = [j mul mw add i] mul 4
+                v = b.low [b.luma d[p], d[p add 1], d[p add 2] div b.high d[p add 3], 1.0], 1.0
+            ]
+            if [flip] [ v = 1.0 sub v ]
+            b.k[x] = b.clamp [[v sub edge] div soft], 0.0, 1.0
+            x = x add 1
+        ]
+        b.fade_row img, y
+        y = y add 1
+    ]
+    = img
+]

@@ -1,0 +1,823 @@
+# Paths in the viewer: masks and drawn shapes, their points and handles, and
+# the pen. The path that is worked on belongs to the selected mask or shape,
+# so the timeline and the viewer always mean the same one.
+use 'rve' as rve
+use './catalog.zn' as cat
+use './model.zn' as m
+use './value.zn' as value
+use './space.zn' as space
+use './session.zn' as s
+use './kit.zn' as kit
+use './theme.zn' as look
+use './viewer_eye.zn' as eye
+use './viewer_geo.zn' as geo
+use './viewer_snap.zn' as snap
+
+# The property of the path that is worked on, or -1, and its layer.
+pub int path_now = 0
+pub int path_layer = 0
+# The pen still adds points at the end.
+pub bool pen_open = false
+bool pen_fresh = false
+ptr bool marked = null
+int marked_room = 0
+int marked_count = 0
+
+fn nothing [] int [ = 0 sub 1 ]
+
+fn mark_none [] int [
+    int i = 0
+    while [i lt marked_room] [
+        marked[i] = false
+        i = i add 1
+    ]
+    = 0
+]
+fn mark_room_for [int n] int [
+    if [n le marked_room] [ = 0 ]
+    int room = n mul 2 add 32
+    if [marked] [ marked = sys.realloc marked, room ]
+    else [ marked = sys.alloc room ]
+    while [marked_room lt room] [
+        marked[marked_room] = false
+        marked_room = marked_room add 1
+    ]
+    = 0
+]
+pub fn marked_points [] int [
+    if [path_now lt 0] [ = 0 ]
+    int n = m.paths[slot_now []].n
+    mark_room_for n
+    int found = 0
+    int i = 0
+    while [i lt n] [
+        if [marked[i]] [ found = found add 1 ]
+        i = i add 1
+    ]
+    = found
+]
+
+fn slot_now [] int [
+    value.at path_now, [s.now path_layer]
+    = value.path_slot
+]
+
+# Finds the path of what is selected. Call it at the start of every frame.
+pub fn path_find [] int [
+    int found = 0 sub 1
+    int i = 0
+    while [i lt m.part_count and found lt 0] [
+        if [m.parts[i].used and m.parts[i].picked] [
+            int l = m.parts[i].layer
+            if [m.layers[l].comp eq s.comp and m.layers[l].picked and not m.layers[l].locked] [
+                if [[m.part_space i] ne cat.in_effect] [ found = m.prop l, i, 'path' ]
+            ]
+        ]
+        i = i add 1
+    ]
+    if [found ne path_now] [
+        path_now = found
+        pen_open = false
+        mark_none []
+    ]
+    path_layer = 0 sub 1
+    if [found ge 0] [
+        path_layer = m.props[found].layer
+        mark_room_for m.paths[slot_now []].n
+    ]
+    = found
+]
+
+# Between the numbers of a path and the screen. `path_view` first.
+pub fn path_view [int p] bool [
+    int l = m.props[p].layer
+    float t = s.playhead
+    if [not space.layer_matrix l, t] [ = false ]
+    if [not space.inverse []] [ = false ]
+    = [geo.part_place m.props[p].part] eq 0
+]
+fn show [float x, float y] int [
+    geo.part_out x, y
+    space.map geo.got_x, geo.got_y
+    geo.got_x = eye.across space.px
+    geo.got_y = eye.down_at space.py
+    = 0
+]
+# From pixels of the composition to the path.
+pub fn take [float x, float y] bool [
+    space.unmap x, y
+    if [space.pw le 0.0] [ = false ]
+    = geo.part_in space.px, space.py
+]
+
+# Collects a path as a line on the screen.
+pub fn trace [int path] int [
+    eye.line_start []
+    int n = geo.pieces path
+    if [n eq 0] [ = 0 ]
+    geo.on_curve path, 0, 0.0
+    show geo.got_x, geo.got_y
+    eye.line_to geo.got_x, geo.got_y
+    int i = 0
+    while [i lt n] [
+        int steps = 24
+        if [geo.is_straight path, i] [ steps = 1 ]
+        int k = 1
+        while [k le steps] [
+            float u = k
+            geo.on_curve path, i, [u div steps]
+            show geo.got_x, geo.got_y
+            eye.line_to geo.got_x, geo.got_y
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    = eye.line_count
+]
+
+# Paints the outline of any path property of a visible layer.
+pub fn path_line [int p, int color, float thickness] int [
+    if [not path_view p] [ = 0 ]
+    value.at p, [s.now m.props[p].layer]
+    int path = value.path_slot
+    if [trace path lt 2] [ = 0 ]
+    = eye.line_show m.paths[path].closed, thickness, color
+]
+
+pub fn mask_color [int part] int [ = look.label [[m.part_index part] add 5] ]
+
+# The outlines of the masks of a layer.
+pub fn masks_paint [int l] int [
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        i = i add 1
+        if [[m.part_space part] ne cat.in_mask] [ continue ]
+        int p = m.prop l, part, 'path'
+        float thick = 1.2
+        if [p eq path_now] [ thick = 1.8 ]
+        path_line p, [mask_color part], thick
+    ]
+    = 0
+]
+
+# What lies under the mouse: 1 a point, 2 its incoming handle, 3 the outgoing
+# one, 4 the line between two points.
+pub int near_kind = 0
+pub int near_point = 0
+float near_u = 0.0
+
+fn handles_shown [int i, int n] bool [
+    if [marked[i]] [ = true ]
+    if [pen_open] [ = i eq [n sub 1] ]
+    = false
+]
+
+pub fn path_near [float sx, float sy, bool lines] int [
+    near_kind = 0
+    if [path_now lt 0] [ = 0 ]
+    int path = slot_now []
+    if [not path_view path_now] [ = 0 ]
+    ptr float d = m.paths[path].d
+    int n = m.paths[path].n
+    mark_room_for n
+    float best = 9.0
+    int i = 0
+    while [i lt n] [
+        int a = i mul 6
+        show d[a], d[a add 1]
+        float far = eye.distance sx, sy, geo.got_x, geo.got_y
+        if [far lt best] [
+            best = far
+            near_kind = 1
+            near_point = i
+        ]
+        if [handles_shown i, n] [
+            int way = 2
+            while [way le 3] [
+                int b = a add [way mul 2] sub 2
+                if [d[b] ne 0.0 or d[b add 1] ne 0.0] [
+                    show [d[a] add d[b]], [d[a add 1] add d[b add 1]]
+                    far = eye.distance sx, sy, geo.got_x, geo.got_y
+                    if [far lt best] [
+                        best = far
+                        near_kind = way
+                        near_point = i
+                    ]
+                ]
+                way = way add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    if [near_kind ne 0 or not lines] [ = near_kind ]
+    best = 6.0
+    int count = geo.pieces path
+    i = 0
+    while [i lt count] [
+        int steps = 24
+        if [geo.is_straight path, i] [ steps = 1 ]
+        geo.on_curve path, i, 0.0
+        show geo.got_x, geo.got_y
+        float ax = geo.got_x
+        float ay = geo.got_y
+        int k = 1
+        while [k le steps] [
+            float u = k
+            geo.on_curve path, i, [u div steps]
+            show geo.got_x, geo.got_y
+            float far = geo.from_line sx, sy, ax, ay, geo.got_x, geo.got_y
+            if [far lt best] [
+                best = far
+                near_kind = 4
+                near_point = i
+                near_u = [u sub 1.0 add geo.line_along] div steps
+            ]
+            ax = geo.got_x
+            ay = geo.got_y
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    = near_kind
+]
+
+# The mask of a selected layer whose line is under the mouse, or -1.
+pub fn mask_near [int l, float sx, float sy] int [
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        i = i add 1
+        if [[m.part_space part] ne cat.in_mask] [ continue ]
+        int p = m.prop l, part, 'path'
+        if [not path_view p] [ continue ]
+        value.at p, [s.now l]
+        trace value.path_slot
+        int k = 1
+        while [k lt eye.line_count] [
+            float far = geo.from_line sx, sy, eye.line_xy[k mul 2 sub 2], eye.line_xy[k mul 2 sub 1], eye.line_xy[k mul 2], eye.line_xy[k mul 2 add 1]
+            if [far lt 5.0] [ = part ]
+            k = k add 1
+        ]
+    ]
+    = 0 sub 1
+]
+
+pub fn path_paint [float sx, float sy, bool hover] int [
+    if [path_now lt 0] [ = 0 ]
+    int part = m.props[path_now].part
+    int color = look.ac
+    if [[m.part_space part] eq cat.in_mask] [ color = mask_color part ]
+    path_line path_now, color, 1.6
+    int kind = 0
+    if [hover] [ kind = path_near sx, sy, false ]
+    int hot = near_point
+    int path = slot_now []
+    if [not path_view path_now] [ = 0 ]
+    ptr float d = m.paths[path].d
+    int n = m.paths[path].n
+    int i = 0
+    while [i lt n] [
+        int a = i mul 6
+        show d[a], d[a add 1]
+        float x = geo.got_x
+        float y = geo.got_y
+        if [handles_shown i, n] [
+            int way = 2
+            while [way le 3] [
+                int b = a add [way mul 2] sub 2
+                if [d[b] ne 0.0 or d[b add 1] ne 0.0] [
+                    show [d[a] add d[b]], [d[a add 1] add d[b add 1]]
+                    float hx = geo.got_x
+                    float hy = geo.got_y
+                    eye.stroke x, y, hx, hy, 1.0, color
+                    eye.dot_mark hx, hy, 3.5, color, [kind eq way and hot eq i]
+                ]
+                way = way add 1
+            ]
+        ]
+        eye.point_mark x, y, marked[i], [kind eq 1 and hot eq i], color
+        i = i add 1
+    ]
+    = 0
+]
+
+# Dragging. What the path was is kept, and every move starts from there.
+ptr float was = null
+int was_room = 0
+int drag_kind = 0
+int drag_point = 0
+float from_x = 0.0
+float from_y = 0.0
+str drag_label = ''
+bool undo_more = false
+bool pen_closing = false
+
+# The path to change now. It gets a keyframe when it is animated.
+fn edit_slot [] int [ = m.edit_path path_now, [s.now path_layer] ]
+
+fn keep_path [] int [
+    int path = edit_slot []
+    int n = m.paths[path].n mul 6
+    if [n gt was_room] [
+        was_room = n mul 2
+        if [was] [ sys.free was ]
+        was = sys.alloc was_room
+    ]
+    int i = 0
+    while [i lt n] [
+        was[i] = m.paths[path].d[i]
+        i = i add 1
+    ]
+    = path
+]
+
+fn by_hand [] bool [
+    if [m.props[path_now].expr_on] [
+        s.say 'An expression decides what this path looks like.', true
+        = false
+    ]
+    = true
+]
+
+fn start_drag [int kind, int point, float x, float y, str label] bool [
+    path_view path_now
+    if [not take x, y] [ = false ]
+    from_x = geo.got_x
+    from_y = geo.got_y
+    keep_path []
+    drag_kind = kind
+    drag_point = point
+    drag_label = label
+    = true
+]
+
+# Splits the line after a point without changing its form.
+fn split_line [int path, int i, float u] int [
+    int j = i add 1
+    if [j ge m.paths[path].n] [ j = 0 ]
+    arr float 8 k = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    int axis = 0
+    bool straight = geo.is_straight path, i
+    while [axis lt 2] [
+        ptr float d = m.paths[path].d
+        float a = d[i mul 6 add axis]
+        float b = a add d[i mul 6 add 4 add axis]
+        float e = d[j mul 6 add axis]
+        float c = e add d[j mul 6 add 2 add axis]
+        float ab = a add [[b sub a] mul u]
+        float bc = b add [[c sub b] mul u]
+        float ce = c add [[e sub c] mul u]
+        float abc = ab add [[bc sub ab] mul u]
+        float bce = bc add [[ce sub bc] mul u]
+        float mid = abc add [[bce sub abc] mul u]
+        k[axis] = mid
+        k[axis add 2] = abc sub mid
+        k[axis add 4] = bce sub mid
+        d[i mul 6 add 4 add axis] = ab sub a
+        d[j mul 6 add 2 add axis] = ce sub e
+        k[axis add 6] = a add [[e sub a] mul u]
+        axis = axis add 1
+    ]
+    if [straight] [
+        m.paths[path].d[i mul 6 add 4] = 0.0
+        m.paths[path].d[i mul 6 add 5] = 0.0
+        m.paths[path].d[j mul 6 add 2] = 0.0
+        m.paths[path].d[j mul 6 add 3] = 0.0
+    ]
+    m.insert_point path, [i add 1], k[0], k[1]
+    if [straight] [ = m.set_point path, [i add 1], k[6], k[7], 0.0, 0.0, 0.0, 0.0 ]
+    = m.set_point path, [i add 1], k[0], k[1], k[2], k[3], k[4], k[5]
+]
+
+# A corner becomes smooth and a smooth point a corner.
+fn convert [int path, int i] int [
+    ptr float d = m.paths[path].d
+    int n = m.paths[path].n
+    int a = i mul 6
+    if [d[a add 2] ne 0.0 or d[a add 3] ne 0.0 or d[a add 4] ne 0.0 or d[a add 5] ne 0.0] [
+        = m.set_point path, i, d[a], d[a add 1], 0.0, 0.0, 0.0, 0.0
+    ]
+    int before = i sub 1
+    int after = i add 1
+    if [before lt 0] [
+        before = i
+        if [m.paths[path].closed] [ before = n sub 1 ]
+    ]
+    if [after ge n] [
+        after = i
+        if [m.paths[path].closed] [ after = 0 ]
+    ]
+    float x = d[after mul 6] sub d[before mul 6]
+    float y = d[after mul 6 add 1] sub d[before mul 6 add 1]
+    float long = eye.distance x, y, 0.0, 0.0
+    if [long lt 0.0001] [ = 0 ]
+    float in = [eye.distance d[a], d[a add 1], d[before mul 6], d[before mul 6 add 1]] div long div 3.0
+    float out = [eye.distance d[a], d[a add 1], d[after mul 6], d[after mul 6 add 1]] div long div 3.0
+    = m.set_point path, i, d[a], d[a add 1], [0.0 sub [x mul in]], [0.0 sub [y mul in]], [x mul out], [y mul out]
+]
+
+# The mouse went down with the select tool or the pen, at x, y in pixels of
+# the composition. True when the path took it.
+pub fn path_press [float sx, float sy, bool pen, bool double] bool [
+    if [path_now lt 0] [ = false ]
+    float x = eye.comp_x sx
+    float y = eye.comp_y sy
+    int kind = path_near sx, sy, true
+    int point = near_point
+    if [kind eq 0] [ = false ]
+    if [not by_hand []] [ = false ]
+    if [kind eq 1] [
+        int n = m.paths[slot_now []].n
+        if [pen and pen_open and point eq 0 and n gt 1 and not kit.ctrl and not kit.alt] [
+            if [not start_drag 5, 0, x, y, 'Draw path'] [ = true ]
+            m.paths[edit_slot []].closed = true
+            pen_open = false
+            pen_closing = true
+            keep_path []
+            s.live []
+            = true
+        ]
+        if [pen and kit.ctrl] [
+            path_drop_point point
+            drag_kind = 0
+            = true
+        ]
+        if [kit.alt] [
+            convert [edit_slot []], point
+            mark_none []
+            marked[point] = true
+            s.done 'Change point', 0
+            drag_kind = 0
+            = true
+        ]
+        if [kit.shift] [ marked[point] = not marked[point] ]
+        else [
+            if [not marked[point]] [
+                mark_none []
+                marked[point] = true
+            ]
+        ]
+        start_drag 1, point, x, y, 'Move point'
+        = true
+    ]
+    if [kind le 3] [
+        start_drag kind, point, x, y, 'Change curve'
+        = true
+    ]
+    if [pen] [
+        if [pen_open] [ = false ]
+        int path = edit_slot []
+        split_line path, point, near_u
+        mark_room_for m.paths[path].n
+        mark_none []
+        marked[point add 1] = true
+        start_drag 1, [point add 1], x, y, 'Add point'
+        s.live []
+        = true
+    ]
+    if [double] [
+        int i = 0
+        while [i lt m.paths[slot_now []].n] [
+            marked[i] = true
+            i = i add 1
+        ]
+    ] else [
+        int next = [point add 1] mod m.paths[slot_now []].n
+        if [not kit.shift and not [marked[point] and marked[next]]] [ mark_none [] ]
+        marked[point] = true
+        marked[next] = true
+    ]
+    start_drag 1, point, x, y, 'Move points'
+    = true
+]
+
+pub fn path_drag [float x, float y] int [
+    if [drag_kind eq 0 or path_now lt 0] [ = 0 ]
+    if [kit.shift and drag_kind eq 1] [
+        # Along the longer way only, as it is seen.
+        path_view path_now
+        geo.part_out from_x, from_y
+        space.map geo.got_x, geo.got_y
+        if [eye.magnitude [x sub space.px] gt eye.magnitude [y sub space.py]] [ y = space.py ]
+        else [ x = space.px ]
+    ]
+    snap.snap_point x, y
+    if [not path_view path_now] [ = 0 ]
+    if [not take geo.got_x, geo.got_y] [ = 0 ]
+    float dx = geo.got_x sub from_x
+    float dy = geo.got_y sub from_y
+    int path = edit_slot []
+    ptr float d = m.paths[path].d
+    int n = m.paths[path].n
+    if [drag_kind eq 1] [
+        # The grabbed point lands on the mouse; the others go the same way.
+        int g = drag_point mul 6
+        if [marked[drag_point]] [
+            float ox = from_x sub was[g]
+            float oy = from_y sub was[g add 1]
+            if [eye.distance ox, oy, 0.0, 0.0 lt [12.0 div eye.eye_zoom]] [
+                dx = dx add ox
+                dy = dy add oy
+            ]
+        ]
+        int i = 0
+        while [i lt n] [
+            if [marked[i]] [
+                d[i mul 6] = was[i mul 6] add dx
+                d[i mul 6 add 1] = was[i mul 6 add 1] add dy
+            ]
+            i = i add 1
+        ]
+        = s.live []
+    ]
+    int a = drag_point mul 6
+    float hx = geo.got_x sub was[a]
+    float hy = geo.got_y sub was[a add 1]
+    if [drag_kind eq 5] [
+        # A new point pulls out both handles.
+        if [not kit.moved] [
+            hx = 0.0
+            hy = 0.0
+        ]
+        d[a add 4] = hx
+        d[a add 5] = hy
+        d[a add 2] = 0.0 sub hx
+        d[a add 3] = 0.0 sub hy
+        = s.live []
+    ]
+    int own = a add 2
+    int other = a add 4
+    if [drag_kind eq 3] [
+        own = a add 4
+        other = a add 2
+    ]
+    d[own] = hx
+    d[own add 1] = hy
+    d[other] = was[other]
+    d[other add 1] = was[other add 1]
+    # A smooth point stays smooth unless Alt breaks it.
+    float la = eye.distance was[own], was[own add 1], 0.0, 0.0
+    float lb = eye.distance was[other], was[other add 1], 0.0, 0.0
+    float to = eye.distance hx, hy, 0.0, 0.0
+    if [not kit.alt and la gt 0.0 and lb gt 0.0 and to gt 0.0] [
+        float turn = [[was[own] mul was[other add 1]] sub [was[own add 1] mul was[other]]] div [la mul lb]
+        float side = [was[own] mul was[other]] add [was[own add 1] mul was[other add 1]]
+        if [eye.magnitude turn lt 0.02 and side lt 0.0] [
+            d[other] = 0.0 sub [hx div to mul lb]
+            d[other add 1] = 0.0 sub [hy div to mul lb]
+        ]
+    ]
+    = s.live []
+]
+
+pub fn path_release [] int [
+    snap.snap_clear []
+    if [drag_kind eq 0] [ = 0 ]
+    int kind = drag_kind
+    drag_kind = 0
+    int tag = 0
+    if [pen_closing] [
+        pen_closing = false
+        settle_shape []
+    ]
+    if [undo_more] [
+        undo_more = false
+        tag = 78
+        s.same_step tag
+    ]
+    = s.done drag_label, tag
+]
+pub fn path_cancel [] int [
+    drag_kind = 0
+    undo_more = false
+    pen_closing = false
+    snap.snap_clear []
+    = 0
+]
+
+# The middle of a newly drawn shape becomes its anchor point.
+fn settle_shape [] int [
+    if [not pen_fresh] [ = 0 ]
+    pen_fresh = false
+    int l = path_layer
+    if [l lt 0] [ = 0 ]
+    if [m.layers[l].kind ne m.l_shape or not geo.position_by_hand l] [ = 0 ]
+    int path = edit_slot []
+    int n = m.paths[path].n
+    if [n lt 2] [ = 0 ]
+    ptr float d = m.paths[path].d
+    float x0 = d[0]
+    float x1 = d[0]
+    float y0 = d[1]
+    float y1 = d[1]
+    int i = 1
+    while [i lt n] [
+        x0 = eye.least x0, d[i mul 6]
+        x1 = eye.most x1, d[i mul 6]
+        y0 = eye.least y0, d[i mul 6 add 1]
+        y1 = eye.most y1, d[i mul 6 add 1]
+        i = i add 1
+    ]
+    float cx = [x0 add x1] div 2.0
+    float cy = [y0 add y1] div 2.0
+    geo.hold_point l, 0.0, 0.0
+    i = 0
+    while [i lt n] [
+        d[i mul 6] = d[i mul 6] sub cx
+        d[i mul 6 add 1] = d[i mul 6 add 1] sub cy
+        i = i add 1
+    ]
+    # Moving the numbers back and the layer forth leaves the picture alone.
+    if [geo.put_back l, [0.0 sub cx], [0.0 sub cy]] [ geo.shift_position l, geo.got_x, geo.got_y, geo.got_z ]
+    = s.live []
+]
+
+pub fn pen_finish [] int [
+    if [not pen_open] [ = 0 ]
+    pen_open = false
+    if [path_now ge 0 and pen_fresh] [
+        settle_shape []
+        s.same_step 78
+        s.done 'Draw path', 78
+    ]
+    mark_none []
+    = 1
+]
+
+# The layer a new shape is drawn on as a mask, or -1 for a layer of its own.
+pub fn mask_target [] int [
+    if [s.picked_count [] ne 1] [ = 0 sub 1 ]
+    int l = s.first_picked []
+    int kind = m.layers[l].kind
+    if [m.layers[l].locked or kind eq m.l_shape or kind eq m.l_audio or [m.looks_on kind] or kind eq m.l_null] [ = 0 sub 1 ]
+    = l
+]
+
+pub fn new_mask [int l] int [
+    int part = m.new_part l, [cat.find_entry cat.in_mask, 'mask']
+    s.clear_rows []
+    m.parts[part].picked = true
+    = part
+]
+
+# The pen on an empty place: the next point, or the first of a new path.
+pub fn pen_press [float x, float y] int [
+    snap.snap_start false
+    snap.snap_point x, y
+    x = geo.got_x
+    y = geo.got_y
+    bool first = not pen_open or path_now lt 0
+    if [first] [
+        int l = mask_target []
+        int part = 0
+        pen_fresh = l lt 0
+        if [l ge 0] [ part = new_mask l ]
+        else [
+            l = s.add_shape 'path'
+            if [l lt 0] [ = 0 ]
+            part = m.layers[l].part[0]
+            s.clear_rows []
+            m.parts[part].picked = true
+        ]
+        path_find []
+        if [path_now lt 0] [ = 0 ]
+        m.size_path [edit_slot []], 0
+        m.paths[edit_slot []].closed = false
+    ]
+    pen_open = true
+    path_view path_now
+    if [not take x, y] [ = 0 ]
+    float px = geo.got_x
+    float py = geo.got_y
+    int path = edit_slot []
+    int n = m.paths[path].n
+    m.insert_point path, n, px, py
+    mark_room_for [n add 1]
+    mark_none []
+    marked[n] = true
+    start_drag 5, n, x, y, 'Draw path'
+    undo_more = first and pen_fresh
+    = s.live []
+]
+
+pub fn path_drop_point [int i] int [
+    int path = edit_slot []
+    m.remove_point path, i
+    mark_none []
+    if [m.paths[path].n eq 0] [
+        int part = m.props[path_now].part
+        path_now = 0 sub 1
+        pen_open = false
+        m.free_part part
+    ]
+    = s.done 'Delete point', 0
+]
+
+# Delete with points selected. False when there are none.
+pub fn path_delete [] bool [
+    if [marked_points [] eq 0] [ = false ]
+    if [not by_hand []] [ = true ]
+    int path = edit_slot []
+    if [marked_points [] eq m.paths[path].n] [ = false ]
+    int i = m.paths[path].n sub 1
+    while [i ge 0] [
+        if [marked[i]] [ m.remove_point path, i ]
+        i = i sub 1
+    ]
+    mark_none []
+    s.done 'Delete points', 0
+    = true
+]
+
+# Arrow keys on the selected points. False when there are none.
+pub fn path_nudge [float dx, float dy] bool [
+    if [marked_points [] eq 0] [ = false ]
+    if [not by_hand []] [ = true ]
+    if [not path_view path_now] [ = true ]
+    float mx = m.comps[s.comp].w div 2.0
+    float my = m.comps[s.comp].h div 2.0
+    take mx, my
+    float ax = geo.got_x
+    float ay = geo.got_y
+    take [mx add dx], [my add dy]
+    dx = geo.got_x sub ax
+    dy = geo.got_y sub ay
+    int path = edit_slot []
+    int i = 0
+    while [i lt m.paths[path].n] [
+        if [marked[i]] [
+            m.paths[path].d[i mul 6] = m.paths[path].d[i mul 6] add dx
+            m.paths[path].d[i mul 6 add 1] = m.paths[path].d[i mul 6 add 1] add dy
+        ]
+        i = i add 1
+    ]
+    s.done 'Move points', 79
+    = true
+]
+
+# Selects the points inside a rectangle of the screen. False when there is no
+# path to select in.
+pub fn path_box [float x0, float y0, float x1, float y1, bool add] int [
+    if [path_now lt 0] [ = 0 ]
+    if [not add] [ mark_none [] ]
+    int path = slot_now []
+    if [not path_view path_now] [ = 0 ]
+    int found = 0
+    int i = 0
+    while [i lt m.paths[path].n] [
+        show m.paths[path].d[i mul 6], m.paths[path].d[i mul 6 add 1]
+        if [geo.got_x ge x0 and geo.got_x le x1 and geo.got_y ge y0 and geo.got_y le y1] [
+            marked[i] = true
+            found = found add 1
+        ]
+        i = i add 1
+    ]
+    = found
+]
+pub fn path_unmark [] int [ = mark_none [] ]
+
+# A rectangle or an ellipse as the path of a mask, between two corners in the
+# pixels of the composition.
+pub fn mask_shape [int p, bool round, float x0, float y0, float x1, float y1] int [
+    int l = m.props[p].layer
+    int path = m.edit_path p, [s.now l]
+    m.size_path path, 4
+    m.paths[path].closed = true
+    if [not path_view p] [ = 0 ]
+    float cx = [x0 add x1] div 2.0
+    float cy = [y0 add y1] div 2.0
+    arr float 4 x = [x0, x1, x1, x0]
+    arr float 4 y = [y0, y0, y1, y1]
+    float rx = 0.0
+    float ry = 0.0
+    if [round] [
+        x[0] = cx
+        x[2] = cx
+        x[3] = x0
+        y[1] = cy
+        y[2] = y1
+        y[3] = cy
+        rx = [x1 sub x0] div 2.0 mul 0.5522847498
+        ry = [y1 sub y0] div 2.0 mul 0.5522847498
+    ]
+    int i = 0
+    while [i lt 4] [
+        float hx = 0.0
+        float hy = 0.0
+        if [i eq 0] [ hx = rx ]
+        if [i eq 1] [ hy = ry ]
+        if [i eq 2] [ hx = 0.0 sub rx ]
+        if [i eq 3] [ hy = 0.0 sub ry ]
+        take [x[i] sub hx], [y[i] sub hy]
+        float ix = geo.got_x
+        float iy = geo.got_y
+        take [x[i] add hx], [y[i] add hy]
+        float ox = geo.got_x
+        float oy = geo.got_y
+        take x[i], y[i]
+        m.set_point path, i, geo.got_x, geo.got_y, [ix sub geo.got_x], [iy sub geo.got_y], [ox sub geo.got_x], [oy sub geo.got_y]
+        i = i add 1
+    ]
+    = 1
+]

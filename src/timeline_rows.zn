@@ -1,0 +1,553 @@
+# The rows of the timeline: which layers, groups and properties are listed, how
+# high each is, and what is folded. The list is made again only when something
+# it depends on has changed.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './session.zn' as s
+
+pub int r_layer = 1
+# Transform, Text and the other groups every layer of a kind has.
+pub int r_group = 2
+# An effect, a shape, a mask or an animator.
+pub int r_part = 3
+# Path, Fill, Stroke and so on inside a part.
+pub int r_section = 4
+pub int r_prop = 5
+# The expression of the property above it.
+pub int r_words = 6
+pub int r_wave = 7
+
+pub float layer_row = 28.0
+pub float prop_h = 26.0
+pub float wave_h = 58.0
+pub float line_h = 17.0
+
+pub struct Row [
+    pub int kind
+    pub int layer
+    pub int part
+    pub int prop
+    # A catalogue entry of a group, or the first parameter of a section.
+    pub int entry
+    pub float y
+    pub float h
+    pub int depth
+    pub bool open
+]
+
+pub ptr Row list = null
+pub int row_count = 0
+int room = 0
+# The height of all rows together.
+pub float all = 0.0
+
+# The property whose expression is being written, or -1, and its lines.
+pub int writing = 0
+pub int writing_lines = 1
+
+# Only rows with this in their name; '' for all.
+pub str query = ''
+bool query_owned = false
+int changes = 0
+
+pub fn look_for [str words] int [
+    if [str.eq words, query] [ = 0 ]
+    if [query_owned] [ sys.free query ]
+    query = m.own words
+    query_owned = true
+    changes = changes add 1
+    = 1
+]
+
+fn small [int c] int [
+    if [c ge 65 and c le 90] [ = c add 32 ]
+    = c
+]
+# Is `part` in `text`, whatever their capitals?
+pub fn holds [str text, str part] bool [
+    int n = str.len part
+    int last = [str.len text] sub n
+    int i = 0
+    while [i le last] [
+        int k = 0
+        while [k lt n] [
+            if [[small [str.at text, [i add k]]] ne [small [str.at part, k]]] [ break ]
+            k = k add 1
+        ]
+        if [k eq n] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+# What is folded: one bit for each group of a layer and each section of a part.
+# A set bit means the other way round than at first.
+ptr int layer_folds = null
+int layer_room = 0
+ptr int part_folds = null
+int part_room = 0
+
+fn more [ptr int old, int have, int want] ptr int [
+    ptr int list = old
+    if [old] [ list = sys.realloc old, want ] else [ list = sys.alloc want ]
+    while [have lt want] [
+        list[have] = 0
+        have = have add 1
+    ]
+    = list
+]
+fn room_for [] int [
+    if [m.layer_count gt layer_room] [
+        int want = m.layer_count mul 2
+        layer_folds = more layer_folds, layer_room, want
+        layer_room = want
+    ]
+    if [m.part_count gt part_room] [
+        int want = m.part_count mul 2
+        part_folds = more part_folds, part_room, want
+        part_room = want
+    ]
+    = 0
+]
+
+# The material, the last one, is folded at first.
+fn group_open [int l, int i] bool [
+    int usual = 0
+    if [i eq 3] [ usual = 1 ]
+    = [[layer_folds[l] shr i] band 1] eq usual
+]
+fn section_number [int part, int param] int [
+    int first = cat.entries[m.parts[part].entry].first
+    int n = 0
+    int i = first add 1
+    while [i le param] [
+        if [not str.eq cat.params[i].section, cat.params[i sub 1].section] [ n = n add 1 ]
+        i = i add 1
+    ]
+    = m.low n, 30
+]
+# Only the first section of a part is open at first.
+fn section_open [int part, int param] bool [
+    int n = section_number part, param
+    int bit = [part_folds[part] shr n] band 1
+    if [n eq 0] [ = bit eq 0 ]
+    = bit eq 1
+]
+
+pub fn fold [int row] int [
+    int l = list[row].layer
+    changes = changes add 1
+    if [list[row].kind eq r_layer] [
+        if [not m.layers[l].open and m.layers[l].shown ne 0] [ m.layers[l].shown = 0 ]
+        m.layers[l].open = not m.layers[l].open
+        = 1
+    ]
+    if [list[row].kind eq r_group] [
+        int i = 0
+        while [i lt 4] [
+            if [m.base_entry m.layers[l].kind, i eq list[row].entry] [ layer_folds[l] = layer_folds[l] bxor [1 shl i] ]
+            i = i add 1
+        ]
+        = 1
+    ]
+    int part = list[row].part
+    if [list[row].kind eq r_part] [
+        m.parts[part].open = not m.parts[part].open
+        = 1
+    ]
+    if [list[row].kind eq r_section] [
+        int bit = 1 shl [section_number part, list[row].entry]
+        part_folds[part] = part_folds[part] bxor bit
+    ]
+    = 1
+]
+
+# Parameters that are looked at often.
+bool learned = false
+int p_anchor = 0
+int p_position = 0
+int p_x = 0
+int p_z = 0
+int p_scale = 0
+int p_rx = 0
+int p_ry = 0
+int p_facing = 0
+int p_opacity = 0
+int e_transform = 0
+int e_time = 0
+int e_audio = 0
+int e_light = 0
+int e_material = 0
+fn learn [] int [
+    learned = true
+    e_transform = cat.find_entry cat.in_layer, 'transform'
+    e_time = cat.find_entry cat.in_layer, 'time'
+    e_audio = cat.find_entry cat.in_layer, 'audio'
+    e_light = cat.find_entry cat.in_layer, 'light'
+    e_material = cat.find_entry cat.in_layer, 'material'
+    p_anchor = cat.find_param e_transform, 'anchor'
+    p_position = cat.find_param e_transform, 'position'
+    p_x = cat.find_param e_transform, 'position_x'
+    p_z = cat.find_param e_transform, 'position_z'
+    p_scale = cat.find_param e_transform, 'scale'
+    p_rx = cat.find_param e_transform, 'rotation_x'
+    p_ry = cat.find_param e_transform, 'rotation_y'
+    p_facing = cat.find_param e_transform, 'orientation'
+    p_opacity = cat.find_param e_transform, 'opacity'
+    writing = 0 sub 1
+    = 0
+]
+pub fn is_position [int p] bool [
+    if [not learned] [ learn [] ]
+    = m.props[p].param eq p_position
+]
+pub fn is_scale [int p] bool [ = m.kind_of p eq cat.t_scale ]
+pub fn is_transform [int entry] bool [
+    if [not learned] [ learn [] ]
+    = entry eq e_transform
+]
+
+pub fn has_sound [int l] bool [
+    int kind = m.layers[l].kind
+    if [kind eq m.l_audio or kind eq m.l_comp] [ = true ]
+    if [kind ne m.l_video or m.layers[l].asset lt 0] [ = false ]
+    = m.assets[m.layers[l].asset].sound
+]
+
+# Does this property mean something for its layer as it is now?
+pub fn fits [int p] bool [
+    int param = m.props[p].param
+    int l = m.props[p].layer
+    if [cat.params[param].entry eq e_material] [ = m.layers[l].three ]
+    if [cat.params[param].entry eq e_light] [ = m.light_uses l, [m.key_name p] ]
+    if [cat.params[param].entry ne e_transform] [ = true ]
+    if [param eq p_position] [ = not m.layers[l].separate ]
+    if [param ge p_x and param lt p_z] [ = m.layers[l].separate ]
+    if [param eq p_z] [ = m.layers[l].separate and m.layers[l].three ]
+    if [param eq p_rx or param eq p_ry or param eq p_facing] [ = m.layers[l].three ]
+    if [[m.looks_on m.layers[l].kind]] [ = param ne p_anchor and param ne p_scale and param ne p_opacity ]
+    = true
+]
+
+# Colours of a fill that is off and the like only take up room.
+fn idle [int p] bool [
+    if [m.props[p].count gt 0 or m.props[p].expr] [ = false ]
+    int part = m.props[p].part
+    if [part lt 0] [ = false ]
+    str key = m.key_name p
+    if [m.part_space part eq cat.in_style] [
+        str how = 'stroke_on'
+        if [str.eq key, 'fill'] [ how = 'fill_on' ]
+        else [ if [not str.eq key, 'stroke' and not str.eq key, 'stroke_width'] [ = false ] ]
+        int choice = m.prop [part_layer p], part, how
+        = m.props[choice].count eq 0 and m.props[choice].v[0] lt 1.5
+    ]
+    if [m.part_space part ne cat.in_shape] [
+        if [not str.starts key, 'color_'] [ = false ]
+        # Colors between that the gradient does not have.
+        int middles = m.prop [part_layer p], part, 'middles'
+        if [middles lt 0] [ = false ]
+        = m.props[middles].count eq 0 and m.props[middles].v[0] lt [[str.at key, 6] sub 48]
+    ]
+    str section = cat.params[m.props[p].param].section
+    if [str.eq section, 'Fill'] [
+        if [str.eq key, 'fill_kind'] [ = false ]
+        int kind = m.prop [part_layer p], part, 'fill_kind'
+        if [m.props[kind].count gt 0] [ = false ]
+        int now = m.props[kind].v[0] as int
+        if [now eq 0] [ = true ]
+        if [now eq 1] [ = not str.eq key, 'fill' and not str.eq key, 'fill_opacity' and not str.eq key, 'fill_rule' ]
+        int which = 0
+        if [str.starts key, 'fill_1'] [ which = 1 ]
+        if [str.starts key, 'fill_2'] [ which = 2 ]
+        if [str.starts key, 'fill_3'] [ which = 3 ]
+        if [which eq 0] [ = false ]
+        int middles = m.prop [part_layer p], part, 'fill_middles'
+        = m.props[middles].count eq 0 and m.props[middles].v[0] lt which
+    ]
+    if [str.eq section, 'Stroke'] [
+        if [str.eq key, 'stroke_on'] [ = false ]
+        int on = m.prop [part_layer p], part, 'stroke_on'
+        = m.props[on].count eq 0 and m.props[on].v[0] eq 0.0
+    ]
+    = false
+]
+fn part_layer [int p] int [ = m.props[p].layer ]
+
+fn put [int kind, int l, int part, int prop, int entry, float h, int depth, bool open] int [
+    if [row_count eq room] [
+        int bigger = room mul 2 add 256
+        if [list] [ list = sys.realloc list, bigger ]
+        else [ list = sys.alloc bigger ]
+        room = bigger
+    ]
+    list[row_count] = Row [kind, l, part, prop, entry, all, h, depth, open]
+    row_count = row_count add 1
+    all = all add h
+    = 0
+]
+
+pub fn lines_of [str words] int [
+    int n = 1
+    int i = 0
+    int end = str.len words
+    while [i lt end] [
+        if [[str.at words, i] eq 10] [ n = n add 1 ]
+        i = i add 1
+    ]
+    = n
+]
+
+fn put_prop [int p, int depth] int [
+    put r_prop, m.props[p].layer, m.props[p].part, p, 0, prop_h, depth, false
+    if [not m.props[p].expr and writing ne p] [ = 0 ]
+    int lines = 1
+    if [m.props[p].expr] [ lines = m.low 4, [lines_of m.props[p].expr] ]
+    if [writing eq p] [ lines = m.high 3, [m.low 8, writing_lines] ]
+    float h = lines mul line_h add 11.0
+    = put r_words, m.props[p].layer, m.props[p].part, p, 0, h, [depth add 1], false
+]
+
+# In a short list only what was asked for is shown.
+bool searching = false
+fn wanted [int p] bool [
+    if [searching] [ = holds [m.label_of p], query ]
+    = s.row_shown p
+]
+
+fn put_base [int l, int i, bool short] int [
+    int entry = m.base_entry m.layers[l].kind, i
+    if [entry lt 0] [ = 0 ]
+    if [entry eq e_time and not m.layers[l].remap] [ = 0 ]
+    if [entry eq e_audio and not has_sound l] [ = 0 ]
+    if [entry eq e_material and not m.layers[l].three] [ = 0 ]
+    bool open = true
+    bool plain = short or entry eq e_time or [entry eq e_audio and m.layers[l].kind eq m.l_audio]
+    if [not plain] [
+        open = group_open l, i
+        put r_group, l, [0 sub 1], [0 sub 1], entry, prop_h, 1, open
+    ]
+    if [not open] [ = 0 ]
+    int depth = 2
+    if [plain] [ depth = 1 ]
+    int k = 0
+    while [k lt m.layers[l].count] [
+        int p = m.layers[l].props[k]
+        if [cat.params[m.props[p].param].entry eq entry and fits p] [
+            if [not short] [ put_prop p, depth ]
+            else [ if [wanted p] [ put_prop p, depth ] ]
+        ]
+        k = k add 1
+    ]
+    if [entry eq e_audio and m.layers[l].kind ne m.l_comp] [
+        bool wave = not short
+        if [short and not searching] [ wave = [m.layers[l].shown band s.rows_audio] ne 0 ]
+        if [wave] [ put r_wave, l, [0 sub 1], [0 sub 1], entry, wave_h, depth, false ]
+    ]
+    = 0
+]
+
+fn put_part [int l, int part, bool short] int [
+    int k = 0
+    if [short] [
+        bool any = false
+        while [k lt m.parts[part].count and not any] [
+            any = wanted m.parts[part].props[k]
+            k = k add 1
+        ]
+        if [searching and not any] [ any = holds m.parts[part].name, query ]
+        if [not any] [ = 0 ]
+        put r_part, l, part, [0 sub 1], 0, prop_h, 1, true
+        k = 0
+        while [k lt m.parts[part].count] [
+            int p = m.parts[part].props[k]
+            if [wanted p] [ put_prop p, 2 ]
+            k = k add 1
+        ]
+        = 0
+    ]
+    put r_part, l, part, [0 sub 1], 0, prop_h, 1, m.parts[part].open
+    if [not m.parts[part].open] [ = 0 ]
+    str section = ''
+    bool open = true
+    while [k lt m.parts[part].count] [
+        int p = m.parts[part].props[k]
+        int param = m.props[p].param
+        if [not str.eq cat.params[param].section, section] [
+            section = cat.params[param].section
+            open = true
+            if [[str.len section] gt 0] [
+                open = section_open part, param
+                put r_section, l, part, [0 sub 1], param, prop_h, 2, open
+            ]
+        ]
+        if [open and not idle p] [
+            int depth = 2
+            if [[str.len section] gt 0] [ depth = 3 ]
+            put_prop p, depth
+        ]
+        k = k add 1
+    ]
+    = 0
+]
+
+fn put_parts [int l, int space, bool short] int [
+    if [short and not searching] [
+        # E and M list all effects and masks, folded as they are.
+        if [space eq cat.in_effect and [m.layers[l].shown band s.rows_effects] ne 0] [ short = false ]
+        if [space eq cat.in_mask and [m.layers[l].shown band s.rows_masks] ne 0] [ short = false ]
+    ]
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        if [m.part_space part eq space] [ put_part l, part, short ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn found_inside [int l] bool [
+    int i = 0
+    while [i lt m.layers[l].count] [
+        int p = m.layers[l].props[i]
+        if [fits p] [ if [holds [m.label_of p], query] [ = true ] ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        if [holds m.parts[part].name, query] [ = true ]
+        int k = 0
+        while [k lt m.parts[part].count] [
+            if [holds [m.label_of m.parts[part].props[k]], query] [ = true ]
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    = false
+]
+
+fn build [] int [
+    row_count = 0
+    all = 0.0
+    if [not s.has_comp []] [ = 0 ]
+    bool looking = [str.len query] gt 0
+    int c = s.comp
+    int i = 0
+    while [i lt m.comps[c].count] [
+        int l = m.comps[c].order[i]
+        i = i add 1
+        if [s.hide_shy and m.layers[l].shy] [ continue ]
+        searching = false
+        if [looking] [
+            if [not holds m.layers[l].name, query] [
+                if [not found_inside l] [ continue ]
+                searching = true
+            ]
+        ]
+        bool open = m.layers[l].open or searching
+        put r_layer, l, [0 sub 1], [0 sub 1], 0, layer_row, 0, open
+        if [not open] [ continue ]
+        bool short = searching or m.layers[l].shown ne 0
+        # Time remapping changes everything below it, so it comes first.
+        int k = 0
+        while [k lt 4] [
+            if [m.base_entry m.layers[l].kind, k eq e_time] [ put_base l, k, short ]
+            k = k add 1
+        ]
+        put_base l, 0, short
+        if [m.layers[l].kind ne m.l_audio] [
+            k = 1
+            while [k lt 4] [
+                int entry = m.base_entry m.layers[l].kind, k
+                if [entry ne e_time and entry ne e_audio] [ put_base l, k, short ]
+                k = k add 1
+            ]
+        ]
+        put_parts l, cat.in_style, short
+        put_parts l, cat.in_animator, short
+        put_parts l, cat.in_shape, short
+        put_parts l, cat.in_mask, short
+        put_parts l, cat.in_effect, short
+        k = 1
+        while [k lt 4] [
+            if [m.base_entry m.layers[l].kind, k eq e_audio] [ put_base l, k, short ]
+            k = k add 1
+        ]
+    ]
+    = 0
+]
+
+# Everything the list depends on that is not in `m.revision`.
+fn print [] int [
+    int h = changes mul 31 add s.comp
+    h = h mul 31 add [s.hide_shy as int]
+    h = h mul 31 add writing mul 31 add writing_lines
+    if [not s.has_comp []] [ = h ]
+    int c = s.comp
+    int i = 0
+    while [i lt m.comps[c].count] [
+        int l = m.comps[c].order[i]
+        h = h mul 31 add [m.layers[l].shown mul 2] add [m.layers[l].open as int]
+        if [m.layers[l].open] [
+            int k = 0
+            while [k lt m.layers[l].parts] [
+                h = h mul 31 add [m.parts[m.layers[l].part[k]].open as int]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = h
+]
+
+int made_revision = 0
+int made_print = 0
+pub fn refresh [] bool [
+    if [not learned] [ learn [] ]
+    room_for []
+    int now = print []
+    if [list and made_revision eq m.revision and made_print eq now] [ = false ]
+    made_revision = m.revision
+    made_print = now
+    build []
+    = true
+]
+
+# The row at this height in the list, or -1 below the last one.
+pub fn at [float y] int [
+    if [y lt 0.0 or y ge all] [ = 0 sub 1 ]
+    int lo = 0
+    int hi = row_count sub 1
+    while [lo lt hi] [
+        int mid = [lo add hi add 1] div 2
+        if [list[mid].y le y] [ lo = mid ] else [ hi = mid sub 1 ]
+    ]
+    = lo
+]
+
+pub fn of_layer [int l] int [
+    int i = 0
+    while [i lt row_count] [
+        if [list[i].kind eq r_layer and list[i].layer eq l] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+pub fn of_prop [int p] int [
+    int i = 0
+    while [i lt row_count] [
+        if [list[i].kind eq r_prop and list[i].prop eq p] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+# The end of a layer and all rows in it.
+pub fn end_of [int row] float [
+    int i = row add 1
+    while [i lt row_count] [
+        if [list[i].kind eq r_layer] [ = list[i].y ]
+        i = i add 1
+    ]
+    = all
+]

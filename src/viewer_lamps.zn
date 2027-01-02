@@ -1,0 +1,233 @@
+# Lights in the picture: a mark where each one stands, except ambient ones, which
+# are everywhere. One that points somewhere has a line with a handle at the end
+# when it is selected, and a spot shows its cone.
+use 'rve' as rve
+use './model.zn' as m
+use './value.zn' as value
+use './space.zn' as space
+use './session.zn' as s
+use './kit.zn' as kit
+use './theme.zn' as look
+use './icons.zn' as icons
+use './expr_run.zn' as run
+use './viewer_eye.zn' as eye
+use './viewer_geo.zn' as geo
+extern fn sin [float x] float
+extern fn cos [float x] float
+
+fn none_now [] int [ = 0 sub 1 ]
+float mark = 11.0
+
+fn shown [int l] bool [
+    if [m.layers[l].kind ne m.l_light] [ = false ]
+    float t = s.playhead
+    if [not [space.visible l, t]] [ = false ]
+    = [value.of l, [none_now []], 'kind', [s.now l]] lt 2.5
+]
+
+# Where the mark of a light is on the screen, in geo.got_x and geo.got_y.
+fn spot_of [int l] bool [
+    geo.world_of l, 0.0, 0.0, 0.0
+    if [not geo.seen geo.got_x, geo.got_y, geo.got_z, true] [ = false ]
+    geo.got_x = eye.across geo.got_x
+    geo.got_y = eye.down_at geo.got_y
+    = true
+]
+
+# The light under the mouse, or -1.
+pub fn lamp_near [float sx, float sy] int [
+    geo.look_through []
+    int i = 0
+    while [i lt m.comps[s.comp].count] [
+        int l = m.comps[s.comp].order[i]
+        i = i add 1
+        if [not [shown l] or m.layers[l].locked] [ continue ]
+        if [not [spot_of l]] [ continue ]
+        if [eye.distance sx, sy, geo.got_x, geo.got_y le mark add 2.0] [ = l ]
+    ]
+    = none_now []
+]
+
+# --- Where a light points
+
+pub int aim_layer = 0
+float aim_far = 0.0
+# The same place on the screen, and where the light stands.
+float aim_sx = 0.0
+float aim_sy = 0.0
+float from_sx = 0.0
+float from_sy = 0.0
+bool from_seen = false
+int kind_now = 0
+
+# Finds the line of the selected light.
+pub fn aim_find [] bool [
+    aim_layer = none_now []
+    if [s.picked_count [] ne 1] [ = false ]
+    int l = s.first_picked []
+    if [not [shown l]] [ = false ]
+    kind_now = [value.of l, [none_now []], 'kind', [s.now l]] as int
+    if [kind_now ne 1 and kind_now ne 2] [ = false ]
+    geo.look_through []
+    from_seen = spot_of l
+    from_sx = geo.got_x
+    from_sy = geo.got_y
+    # As far as the plane of flat layers, when it points there.
+    geo.world_of l, 0.0, 0.0, 0.0
+    float z = geo.got_z
+    if [not [geo.axis_of l, 2]] [ = false ]
+    aim_far = m.comps[s.comp].w mul 0.5
+    if [geo.got_z ne 0.0] [
+        float far = 0.0 sub [z div geo.got_z]
+        if [far gt 50.0 and far lt m.comps[s.comp].w mul 4.0] [ aim_far = far ]
+    ]
+    if [not [aim_place l]] [ = false ]
+    aim_sx = eye.across geo.got_x
+    aim_sy = eye.down_at geo.got_y
+    aim_layer = l
+    = true
+]
+fn aim_place [int l] bool [
+    along l, 0.0, 0.0
+    = geo.seen geo.got_x, geo.got_y, geo.got_z, true
+]
+# A point beside the line, at its end.
+fn along [int l, float dx, float dy] int [
+    geo.axis_of l, 0
+    float ax = geo.got_x mul dx
+    float ay = geo.got_y mul dx
+    float az = geo.got_z mul dx
+    geo.axis_of l, 1
+    ax = ax add [geo.got_x mul dy]
+    ay = ay add [geo.got_y mul dy]
+    az = az add [geo.got_z mul dy]
+    geo.axis_of l, 2
+    ax = ax add [geo.got_x mul aim_far]
+    ay = ay add [geo.got_y mul aim_far]
+    az = az add [geo.got_z mul aim_far]
+    geo.world_of l, 0.0, 0.0, 0.0
+    geo.got_x = geo.got_x add ax
+    geo.got_y = geo.got_y add ay
+    geo.got_z = geo.got_z add az
+    = 0
+]
+
+pub fn aim_near [float sx, float sy] bool [
+    if [aim_layer lt 0] [ = false ]
+    if [m.layers[aim_layer].locked] [ = false ]
+    = eye.distance sx, sy, aim_sx, aim_sy lt 10.0
+]
+
+int held = 0
+float at_x = 0.0
+float at_y = 0.0
+float at_z = 0.0
+pub fn aim_start [] bool [
+    int l = aim_layer
+    if [l lt 0] [ = false ]
+    if [not geo.by_hand l, 'rotation_x' or not geo.by_hand l, 'rotation_y'] [
+        s.say 'An expression decides where this light points.', true
+        = false
+    ]
+    held = l
+    geo.look_through []
+    along l, 0.0, 0.0
+    at_x = geo.got_x
+    at_y = geo.got_y
+    at_z = geo.got_z
+    = true
+]
+# dx and dy are pixels of the composition since the start.
+pub fn aim_drag [float dx, float dy] int [
+    int l = held
+    geo.unseen at_x, at_y, at_z, true, dx, dy
+    float x = at_x add geo.got_x
+    float y = at_y add geo.got_y
+    float z = at_z add geo.got_z
+    geo.world_of l, 0.0, 0.0, 0.0
+    x = x sub geo.got_x
+    y = y sub geo.got_y
+    z = z sub geo.got_z
+    if [not geo.find_back l] [ = 0 ]
+    geo.go_back x, y, z
+    geo.unface l
+    m.point_at geo.got_x, geo.got_y, geo.got_z
+    # The short way round from where it is.
+    geo.read l, 'rotation_x'
+    float turn_x = near_turn m.aim_x, geo.got_x
+    geo.read l, 'rotation_y'
+    float turn_y = near_turn m.aim_y, geo.got_x
+    geo.write l, 'rotation_x', turn_x, 0.0, 0.0
+    geo.write l, 'rotation_y', turn_y, 0.0, 0.0
+    = s.live []
+]
+fn near_turn [float to, float was] float [
+    while [to sub was gt 180.0] [ to = to sub 360.0 ]
+    while [was sub to gt 180.0] [ to = to add 360.0 ]
+    = to
+]
+
+# --- What it looks like
+
+fn cone_paint [int color] int [
+    float half = [value.of aim_layer, [none_now []], 'cone', [s.now aim_layer]] mul 0.008726646259971648
+    if [half gt 1.45] [ = 0 ]
+    float r = aim_far mul [sin half] div [cos half]
+    eye.line_start []
+    int i = 0
+    int have = 0
+    while [i lt 48] [
+        float a = i mul 0.1308996938995747
+        along aim_layer, [r mul [cos a]], [r mul [sin a]]
+        if [geo.seen geo.got_x, geo.got_y, geo.got_z, true] [
+            float sx = eye.across geo.got_x
+            float sy = eye.down_at geo.got_y
+            eye.line_to sx, sy
+            have = have add 1
+        ]
+        i = i add 1
+    ]
+    eye.line_show [have eq 48], 1.2, color
+    if [not from_seen] [ = 0 ]
+    i = 0
+    while [i lt 4] [
+        float a = i mul 1.5707963267948966
+        along aim_layer, [r mul [cos a]], [r mul [sin a]]
+        if [geo.seen geo.got_x, geo.got_y, geo.got_z, true] [
+            eye.stroke from_sx, from_sy, [eye.across geo.got_x], [eye.down_at geo.got_y], 1.0, color
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn lamps_paint [int hot, bool aim_hot] int [
+    geo.look_through []
+    if [aim_layer ge 0] [
+        if [kind_now eq 1] [ cone_paint look.ac ]
+        if [from_seen] [ eye.stroke from_sx, from_sy, aim_sx, aim_sy, 1.4, look.ac ]
+        eye.dot_mark aim_sx, aim_sy, 4.5, look.ac, aim_hot
+    ]
+    # The topmost layer comes last.
+    int i = m.comps[s.comp].count sub 1
+    while [i ge 0] [
+        int l = m.comps[s.comp].order[i]
+        i = i sub 1
+        if [not [shown l]] [ continue ]
+        if [not [spot_of l]] [ continue ]
+        float x = geo.got_x
+        float y = geo.got_y
+        float r = mark
+        if [l eq hot] [ r = r add 1.0 ]
+        rve.paint_dot x, y, [r add 1.0], 0, 90
+        if [m.layers[l].picked] [ rve.paint_dot x, y, r, look.ac, 255 ]
+        else [ rve.paint_dot x, y, r, look.s3, 255 ]
+        rve.paint_icon icons.light, [x sub 8.0], [y sub 8.0], 16.0, eye.grip_white, 255
+    ]
+    = 0
+]
+
+# The two turns of the light while it is aimed.
+pub fn aim_words [] str [
+    = kit.join [kit.number_text m.aim_x, 1], [kit.join '°, ', [kit.join [kit.number_text m.aim_y, 1], '°']]
+]

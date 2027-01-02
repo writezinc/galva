@@ -1,0 +1,1882 @@
+# The timeline: layers from the top with their switches and properties on the
+# left, time on the right. What the mouse does to bars and keyframes is here;
+# see timeline_view.zn for the scale, timeline_rows.zn for what is listed,
+# timeline_keys.zn for keyframes, timeline_cells.zn for values,
+# timeline_menus.zn for menus and graph.zn for the curves.
+use 'rve' as rve
+use './catalog.zn' as cat
+use './model.zn' as m
+use './value.zn' as value
+use './media.zn' as media
+use './engine.zn' as engine
+use './session.zn' as s
+use './kit.zn' as kit
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './commands.zn' as cmd
+use './arrange.zn' as arrange
+use './timeline_view.zn' as tv
+use './timeline_rows.zn' as rows
+use './timeline_keys.zn' as tk
+use './timeline_cells.zn' as cells
+use './timeline_menus.zn' as menus
+use './graph.zn' as graph
+use './timeline_marks.zn' as marking
+
+int tl = 54
+# What the mouse can hold.
+int g_ruler = 1
+int g_key = 2
+int g_bar = 3
+int g_head = 4
+int g_tail = 5
+int g_box = 6
+int g_split = 7
+int g_work = 8
+int g_work_a = 9
+int g_work_b = 10
+int g_row = 11
+int g_whip = 12
+int g_pan = 13
+int g_swipe = 14
+int g_code = 15
+int g_part = 16
+
+float head_h = 38.0
+# The ruler, and with a lane for markers when there are any.
+float ruler_h = 50.0
+# How wide the columns are, as the person left them; 0 before the first frame.
+float columns_w = 0.0
+# Which columns show: 1 switches, 2 blend mode and matte, 4 parent.
+int columns = 7
+bool set_up = false
+
+# This frame: the left side, the rows and how far they are scrolled.
+float ax = 0.0
+float aw = 0.0
+float top_y = 0.0
+float room_h = 0.0
+float down_by = 0.0
+float c_tint = 0.0
+float c_name = 0.0
+float c_switch = 0.0
+float c_mode = 0.0
+float c_matte = 0.0
+float c_parent = 0.0
+float c_end = 0.0
+int columns_now = 0
+
+fn grip [int what] int [ = kit.id tl, what ]
+fn minus_one [] int [ = 0 sub 1 ]
+
+# For main.zn.
+pub fn zoom_in [] int [ = tv.zoom_in [] ]
+pub fn zoom_out [] int [ = tv.zoom_out [] ]
+pub fn zoom_fit [] int [ = tv.zoom_fit [] ]
+pub fn zoom_frames [] int [ = tv.zoom_frames [] ]
+pub fn scroll_to_playhead [] int [ = tv.to_playhead [] ]
+pub fn rename [] int [
+    int l = s.first_picked []
+    if [l lt 0] [ = 0 ]
+    = start_name l, minus_one []
+]
+# Switches, blend modes, both and so on, for a narrow window.
+# Goes by what shows, as there may be no room for all.
+pub fn next_columns [] int [
+    int rest = columns band 4
+    int shown = columns_now band 3
+    int next = 3
+    if [shown eq 3] [ next = 1 ]
+    if [shown eq 1] [ next = 2 ]
+    columns = rest add next
+    kit.again []
+    = columns
+]
+
+fn top_of [int l] int [ = m.high 0, [rows.of_layer l] ]
+
+# Naming in place.
+int name_layer = 0
+int name_part = 0
+bool name_new = false
+fn start_name [int l, int part] int [
+    name_layer = l
+    name_part = part
+    name_new = true
+    if [part lt 0] [ kit.scroll_show [kit.id tl, 100], rows.list[top_of l].y, rows.layer_row ]
+    = 0
+]
+fn name_field [float x, float y, float w, str now] int [
+    int id = kit.id tl, 101
+    if [name_new] [ kit.focus_on id ]
+    kit.tall = 22.0
+    kit.field id, x, y, w, now, ''
+    kit.tall = 28.0
+    if [kit.settled] [
+        if [name_part ge 0] [
+            if [[str.len kit.text] gt 0] [
+                str mine = m.own kit.text
+                sys.free m.parts[name_part].name
+                m.parts[name_part].name = mine
+                s.done 'Rename', 0
+            ]
+        ] else [ s.rename_layer name_layer, kit.text ]
+    ]
+    if [not name_new and not kit.focused id] [
+        name_layer = minus_one []
+        name_part = minus_one []
+    ]
+    name_new = false
+    = 0
+]
+
+# The header.
+
+fn tab_strip [float x, float y, float w] int [
+    kit.clip x, y, w, head_h
+    int strip = kit.id tl, 110
+    float at = x sub [kit.memory strip, 0]
+    int i = 0
+    int shut = minus_one []
+    while [i lt s.tab_count] [
+        int c = s.tabs[i]
+        str name = m.comps[c].name
+        float wide = tv.between [[kit.width name, theme.text, 500] add 57.0], 70.0, 210.0
+        bool on = c eq s.comp
+        bool hot = kit.near at, [y add 5.0], wide, 28.0
+        int color = theme.mu
+        if [on] [
+            kit.box at, [y add 5.0], wide, 28.0, [theme.round 28.0], theme.s3
+            color = theme.tx
+        ] else [ if [hot] [ kit.box at, [y add 5.0], wide, 28.0, [theme.round 28.0], theme.s2 ] ]
+        kit.icon icons.comp, [at add 8.0], [y add 12.0], 14.0, color
+        kit.words [at add 27.0], [y add 5.0], [wide sub 53.0], 28.0, name, theme.text, 500, color, 0
+        if [kit.touch [kit.id 5410, c], at, [y add 5.0], [wide sub 20.0], 28.0 and not on] [
+            s.clear_keys []
+            s.open_comp c
+        ]
+        # Asked without an id, or the tab below would never be under the mouse.
+        if [hot and kit.pressed eq 2] [ shut = c ]
+        if [on or hot] [
+            if [kit.icon_button [kit.id 5412, c], [at add wide sub 24.0], [y add 9.0], 20.0, icons.close, 'Close', ''] [ shut = c ]
+        ]
+        at = at add wide add 4.0
+        i = i add 1
+    ]
+    if [kit.icon_button [kit.id tl, 111], at, [y add 5.0], 28.0, icons.plus, 'New composition', [cmd.keys 'new-comp']] [ menus.send 'new-comp' ]
+    float over_by = tv.largest 0.0, [at add 30.0 add [kit.memory strip, 0] sub x sub w]
+    float scroll = kit.memory strip, 0
+    if [kit.wheel_y ne 0.0] [
+        if [kit.over x, y, w, head_h] [
+            scroll = scroll sub [kit.wheel_y mul 40.0]
+            kit.wheel_y = 0.0
+        ]
+    ]
+    kit.remember strip, 0, [tv.between scroll, 0.0, over_by]
+    kit.unclip []
+    # Another composition becomes the shown one, so this waits until the end.
+    if [shut ge 0 and s.tab_count gt 1] [ s.close_comp shut ]
+    = 0
+]
+
+fn log2 [float v] float [
+    float n = 0.0
+    while [v ge 2.0] [
+        v = v div 2.0
+        n = n add 1.0
+    ]
+    = n add v sub 1.0
+]
+fn power2 [float n] float [
+    float v = 1.0
+    while [n ge 1.0] [
+        v = v mul 2.0
+        n = n sub 1.0
+    ]
+    = v mul [1.0 add n]
+]
+
+fn header [float x, float y, float w] int [
+    float at = x add w sub 34.0
+    float by = y add 5.0
+    if [kit.icon_toggle [kit.id tl, 120], at, by, 28.0, icons.graph, s.graph, 'Graph editor', [cmd.keys 'graph']] [ s.graph = not s.graph ]
+    at = at sub 32.0
+    if [kit.icon_toggle [kit.id tl, 121], at, by, 28.0, icons.magnet, s.snapping, 'Snapping', ''] [ s.snapping = not s.snapping ]
+    at = at sub 32.0
+    if [kit.icon_toggle [kit.id tl, 122], at, by, 28.0, icons.blur_switch, m.comps[s.comp].blur, 'Motion blur for the composition', ''] [
+        m.comps[s.comp].blur = not m.comps[s.comp].blur
+        s.done 'Motion blur', 0
+    ]
+    at = at sub 32.0
+    if [kit.icon_toggle [kit.id tl, 123], at, by, 28.0, icons.shy, s.hide_shy, 'Hide shy layers', ''] [ s.hide_shy = not s.hide_shy ]
+    at = at sub 32.0
+    if [kit.icon_button [kit.id tl, 124], at, by, 28.0, icons.sliders, 'Switches or modes', [cmd.keys 'columns']] [ next_columns [] ]
+    at = at sub 122.0
+    float least = [tv.w sub [tv.margin mul 2.0]] div tv.frames []
+    float span = log2 [tv.largest 1.01, [tv.most_px div least]]
+    float now = log2 [tv.largest 1.0, [tv.px div least]]
+    float to = kit.slider [kit.id tl, 125], at, by, 100.0, now, 0.0, span
+    if [kit.changed] [
+        float middle = tv.x add [tv.w div 2.0]
+        float head = tv.x_of s.playhead
+        if [head gt tv.x and head lt [tv.x add tv.w]] [ middle = head ]
+        tv.zoom_at middle, [least mul [power2 to] div tv.px]
+    ]
+    = tab_strip [x add 6.0], y, [at sub x sub 18.0]
+]
+
+# The large time, the search and the names of the columns.
+bool typing_time = false
+int code_from = 0
+fn left_head [float x, float y, float w] int [
+    float fps = tv.fps []
+    if [typing_time] [
+        float to = kit.time_field [kit.id tl, 131], [x add 8.0], y, 120.0, s.playhead, fps
+        if [kit.changed] [ s.go [tv.round to] ]
+        if [kit.settled or not kit.focused [kit.id tl, 131]] [ typing_time = false ]
+    ] else [
+        bool hot = kit.over [x add 6.0], y, 126.0, 28.0
+        if [hot or kit.held [grip g_code]] [
+            kit.cursor rve.cursor_ew
+            kit.box [x add 6.0], y, 126.0, 28.0, [theme.round 28.0], theme.s2
+            kit.tip_on [x add 6.0], y, 126.0, 28.0, 'Click to type a time, drag to move', ''
+        ]
+        rve.text_numbers true
+        kit.words [x add 13.0], y, 116.0, 28.0, [kit.timecode s.playhead, fps], 19.0, 600, theme.tx, 0
+        rve.text_numbers false
+        if [kit.touch [grip g_code], [x add 6.0], y, 126.0, 28.0] [ code_from = s.playhead ]
+        if [kit.held [grip g_code] and kit.moved] [
+            s.playing = false
+            s.go [code_from add tv.round [kit.move_x div 3.0]]
+        ]
+        if [kit.let_go [grip g_code] and not kit.moved] [
+            typing_time = true
+            kit.focus_on [kit.id tl, 131]
+        ]
+    ]
+    kit.words [x add 138.0], y, 60.0, 28.0, [kit.temp [int.str s.playhead]], theme.small, 400, theme.mu, 0
+    float wide = tv.between [w sub 210.0], 80.0, 220.0
+    if [kit.search [kit.id tl, 132], [x add w sub wide sub 8.0], y, wide, rows.query, 'Find layers and properties'] [ rows.look_for kit.text ]
+    y = y add ruler_h sub 21.0
+    title_icon [x add 10.0], y, icons.eye, 'Visible'
+    title_icon [x add 32.0], y, icons.speaker, 'Sound'
+    title_icon [x add 54.0], y, icons.solo, 'Solo: only these layers show'
+    title_icon [x add 76.0], y, icons.lock, 'Locked'
+    kit.words [c_name add 2.0], y, 90.0, 20.0, 'Layer', theme.small, 400, theme.mu, 0
+    if [[columns_now band 1] ne 0] [
+        title_icon c_switch, y, icons.shy, 'Shy'
+        title_icon [c_switch add 21.0], y, icons.collapse, 'Collapse: use the layers inside as they are'
+        title_icon [c_switch add 42.0], y, icons.fx, 'Effects'
+        title_icon [c_switch add 63.0], y, icons.blur_switch, 'Motion blur'
+        title_icon [c_switch add 84.0], y, icons.guide, 'Guide: not in the export'
+        title_icon [c_switch add 105.0], y, icons.cube, '3D layer'
+    ]
+    if [[columns_now band 2] ne 0] [
+        kit.words [c_mode add 6.0], y, 80.0, 20.0, 'Mode', theme.small, 400, theme.mu, 0
+        kit.words [c_matte add 6.0], y, 80.0, 20.0, 'Track matte', theme.small, 400, theme.mu, 0
+    ]
+    if [[columns_now band 4] ne 0] [ kit.words [c_parent add 24.0], y, 80.0, 20.0, 'Parent', theme.small, 400, theme.mu, 0 ]
+    = 0
+]
+fn title_icon [float x, float y, str icon, str hint] int [
+    kit.icon icon, [x add 4.0], [y add 4.0], 12.0, theme.mu
+    = kit.tip_on x, y, 21.0, 20.0, hint, ''
+]
+
+fn lay_out [float x, float w] int [
+    if [columns_w eq 0.0] [
+        columns_w = 700.0
+        if [w lt 1500.0] [ columns_w = w mul 0.45 ]
+    ]
+    ax = x
+    aw = tv.between columns_w, 330.0, [w sub 240.0]
+    c_tint = x add 100.0
+    c_name = x add 142.0
+    c_end = x add aw sub 6.0
+    # What does not fit is left out, the least used first.
+    float left_over = c_end sub c_name sub 150.0
+    columns_now = 0
+    if [[columns band 1] ne 0 and left_over ge 130.0] [
+        columns_now = 1
+        left_over = left_over sub 130.0
+    ]
+    if [[columns band 4] ne 0 and left_over ge 112.0] [
+        columns_now = columns_now add 4
+        left_over = left_over sub 112.0
+    ]
+    if [[columns band 2] ne 0 and left_over ge 176.0] [ columns_now = columns_now add 2 ]
+    float at = c_end
+    if [[columns_now band 4] ne 0] [ at = at sub 112.0 ]
+    c_parent = at
+    if [[columns_now band 2] ne 0] [ at = at sub 176.0 ]
+    c_mode = at
+    c_matte = at add 88.0
+    if [[columns_now band 1] ne 0] [ at = at sub 130.0 ]
+    c_switch = at
+    = 0
+]
+
+# The ruler, the work area and the playhead.
+
+fn head_frame [] int [
+    if [tv.px gt 10.0] [ = tv.whole_at kit.mx ]
+    = tv.round [tv.frame_at kit.mx]
+]
+
+fn ruler [float y] int [
+    float x = tv.x
+    float w = tv.w
+    int c = s.comp
+    kit.clip [x sub 14.0], y, [w add 28.0], ruler_h
+    if [kit.touch [grip g_ruler], x, y, w, ruler_h] [
+        collect_snaps false, false
+        s.playing = false
+    ]
+    int f = 0
+    tv.choose_steps 64.0
+    int from = m.high 0, [tv.whole_at x] div tv.minor
+    int to = m.low [tv.frames []], [tv.whole_at [x add w] add 1]
+    f = from mul tv.minor
+    rve.text_numbers true
+    while [f le to] [
+        float at = tv.x_of f
+        if [[f mod tv.tick] eq 0] [
+            rve.paint_round [at sub 0.75], [y add 20.0], 1.5, 8.0, 0.75, theme.mu, 200
+            int color = theme.mu
+            if [[f mod tv.whole_fps []] ne 0] [ color = theme.faint ]
+            kit.words [at sub 40.0], [y add 1.0], 80.0, 18.0, [tv.tick_text f], theme.small, 400, color, 1
+        ] else [ rve.paint_round [at sub 0.5], [y add 23.0], 1.0, 5.0, 0.5, theme.faint, 170 ]
+        f = f add tv.minor
+    ]
+    rve.text_numbers false
+    # The work area.
+    float mark_y = y add 31.0
+    float lane = ruler_h sub 50.0
+    float wy = y add 31.0 add lane
+    float a = tv.x_of m.comps[c].work_first
+    float b = tv.x_of m.comps[c].work_last
+    kit.box [tv.x_of 0.0], wy, [tv.frames [] mul tv.px], 11.0, 4.0, theme.s2
+    int fill = kit.mix theme.s2, theme.mu, 0.4
+    if [kit.over a, wy, [b sub a], 11.0 or kit.held [grip g_work]] [ fill = kit.mix theme.s2, theme.mu, 0.55 ]
+    kit.box a, wy, [b sub a], 11.0, 4.0, fill
+    rve.paint_round [a add 3.0], [wy add 2.5], 2.5, 6.0, 1.25, theme.tx, 220
+    rve.paint_round [b sub 5.5], [wy add 2.5], 2.5, 6.0, 1.25, theme.tx, 220
+    bool reset = kit.double_click a, wy, [b sub a], 11.0
+    if [kit.touch [grip g_work], a, wy, [b sub a], 11.0] [ start_work [] ]
+    float end = tv.least 10.0, [[b sub a] div 3.0]
+    if [kit.touch [grip g_work_a], [a sub 4.0], wy, [end add 4.0], 11.0] [ start_work [] ]
+    if [kit.touch [grip g_work_b], [b sub end], wy, [end add 4.0], 11.0] [ start_work [] ]
+    if [kit.over [a sub 4.0], wy, [end add 4.0], 11.0 or kit.over [b sub end], wy, [end add 4.0], 11.0] [ kit.cursor rve.cursor_ew ]
+    kit.tip_on a, wy, [b sub a], 11.0, 'Work area: what plays and is exported. Double click for all', 'B, N'
+    if [reset] [
+        kit.drop_hold []
+        m.comps[c].work_first = 0
+        m.comps[c].work_last = m.comps[c].frames
+        s.done 'Change work area', 0
+    ]
+    kept_line [y add 45.0 add lane]
+    if [lane gt 0.0] [ if [marking.lane_row mark_y] [ collect_snaps false, false ] ]
+    kit.unclip []
+    = 0
+]
+
+# Frames that are ready to play.
+fn kept_line [float y] int [
+    int f = m.high 0, [tv.whole_at tv.x]
+    int end = m.low [tv.frames []], [tv.whole_at [tv.x add tv.w] add 1]
+    int div = engine.v_div
+    int since = minus_one []
+    while [f le end] [
+        bool kept = false
+        if [f lt end] [ kept = engine.cached s.comp, f, div ]
+        if [kept and since lt 0] [ since = f ]
+        if [not kept and since ge 0] [
+            rve.paint_round [tv.x_of since], y, [[f sub since] mul tv.px], 3.0, 1.5, theme.good, 210
+            since = minus_one []
+        ]
+        f = f add 1
+    ]
+    = 0
+]
+
+int work_a = 0
+int work_b = 0
+fn start_work [] int [
+    work_a = m.comps[s.comp].work_first
+    work_b = m.comps[s.comp].work_last
+    collect_snaps false, false
+    tv.snap_add s.playhead
+    = 0
+]
+fn drag_work [] int [
+    int c = s.comp
+    int by = tv.round [kit.move_x div tv.px]
+    int frames = tv.frames []
+    if [kit.held [grip g_work_a]] [ m.comps[c].work_first = m.high 0, [m.low [work_b sub 1], [snapped_whole [work_a add by]]] ]
+    if [kit.held [grip g_work_b]] [ m.comps[c].work_last = m.low frames, [m.high [work_a add 1], [snapped_whole [work_b add by]]] ]
+    if [kit.held [grip g_work]] [
+        by = m.high [0 sub work_a], [m.low [frames sub work_b], by]
+        m.comps[c].work_first = work_a add by
+        m.comps[c].work_last = work_b add by
+    ]
+    if [kit.let_go [grip g_work] or kit.let_go [grip g_work_a] or kit.let_go [grip g_work_b]] [ if [kit.moved] [ s.done 'Change work area', 0 ] ]
+    = 0
+]
+fn snapped_whole [int f] int [
+    if [not tv.snapping []] [ = f ]
+    = tv.round [tv.snap f]
+]
+
+# So much of a mark at the first or last frame may stand out of the time.
+float spill = 7.0
+fn playhead_mark [float y, float bottom] int [
+    float at = tv.x_of s.playhead
+    if [at lt [tv.x sub 1.0] or at gt [tv.x add tv.w]] [ = 0 ]
+    kit.clip [tv.x sub spill], y, [tv.w add spill add spill], [bottom sub y]
+    if [tv.px gt 10.0] [ rve.paint_fill at, [y add 20.0], tv.px, [bottom sub y sub 20.0], theme.ac, 26 ]
+    rve.paint_fill [at sub 0.75], [y add 12.0], 1.5, [bottom sub y sub 12.0], theme.ac, 255
+    kit.box [at sub 5.5], [y add 1.0], 11.0, 15.0, 4.0, theme.ac
+    rve.paint_round [at sub 0.75], [y add 5.0], 1.5, 7.0, 0.75, theme.on_ac, 255
+    = kit.unclip []
+]
+
+# Places worth snapping to: edges, the work area, the keyframes that show.
+fn collect_snaps [bool but_layers, bool but_keys] int [
+    tv.snap_start []
+    int c = s.comp
+    tv.snap_add 0.0
+    tv.snap_add m.comps[c].frames
+    tv.snap_add m.comps[c].work_first
+    tv.snap_add m.comps[c].work_last
+    marking.snaps []
+    int i = 0
+    while [i lt rows.row_count] [
+        int l = rows.list[i].layer
+        bool moves = but_layers and m.layers[l].picked
+        if [rows.list[i].kind eq rows.r_layer and not moves] [
+            tv.snap_add m.layers[l].first
+            tv.snap_add m.layers[l].last
+        ]
+        if [rows.list[i].kind eq rows.r_prop and not moves] [
+            int p = rows.list[i].prop
+            int k = 0
+            while [k lt m.props[p].count] [
+                if [not [but_keys and m.props[p].keys[k].picked]] [ tv.snap_add [m.to_comp l, m.props[p].keys[k].t] ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Dragging bars. How the layers were when it began:
+struct Was [
+    int layer
+    int first
+    int last
+    float start
+    float stretch
+]
+ptr Was was = null
+int was_count = 0
+int was_room = 0
+float grab_frame = 0.0
+bool was_picked = false
+bool stretching = false
+
+fn keep_layers [int l] int [
+    was_count = 0
+    if [was_room lt [m.layer_count add 1]] [
+        was_room = m.layer_count mul 2 add 16
+        if [was] [ sys.free was ]
+        was = sys.alloc was_room
+    ]
+    keep_layer l
+    int i = 0
+    while [m.layers[l].picked and s.picked_layer i ge 0] [
+        int other = s.picked_layer i
+        if [other ne l and not m.layers[other].locked] [ keep_layer other ]
+        i = i add 1
+    ]
+    grab_frame = tv.frame_at kit.mx
+    stretching = kit.alt
+    collect_snaps true, true
+    tv.snap_add s.playhead
+    = was_count
+]
+fn keep_layer [int l] int [
+    was[was_count] = Was [l, m.layers[l].first, m.layers[l].last, m.layers[l].start, m.layers[l].stretch]
+    was_count = was_count add 1
+    = 0
+]
+fn put_back [] int [
+    int i = 0
+    while [i lt was_count] [
+        int l = was[i].layer
+        m.layers[l].first = was[i].first
+        m.layers[l].last = was[i].last
+        m.layers[l].start = was[i].start
+        m.layers[l].stretch = was[i].stretch
+        i = i add 1
+    ]
+    = 0
+]
+
+# How many frames a layer can show, counted in the composition; 0 for no end.
+fn source_frames [int l] float [
+    int a = m.layers[l].asset
+    int kind = m.layers[l].kind
+    if [a lt 0 or m.layers[l].remap] [ = 0.0 ]
+    float fps = tv.fps []
+    if [kind eq m.l_comp] [ = m.comps[a].frames mul fps div m.comps[a].fps ]
+    if [kind ne m.l_video and kind ne m.l_audio] [ = 0.0 ]
+    if [m.assets[a].fps le 0.0] [ = 0.0 ]
+    = m.assets[a].frames mul fps div m.assets[a].fps
+]
+
+fn escaped [] bool [
+    if [kit.key ne kit.key_escape] [ = false ]
+    kit.use_key []
+    kit.drop_hold []
+    = true
+]
+
+fn drag_bars [] int [
+    bool body = kit.held [grip g_bar]
+    bool head = kit.held [grip g_head]
+    bool tail = kit.held [grip g_tail]
+    if [not body and not head and not tail] [ = 0 ]
+    bool ends = kit.let_go [grip g_bar] or kit.let_go [grip g_head] or kit.let_go [grip g_tail]
+    int l = was[0].layer
+    if [not kit.moved] [
+        if [ends and was_picked and not kit.shift and not kit.ctrl] [ s.pick_layer l, 0 ]
+        = 0
+    ]
+    if [escaped []] [
+        put_back []
+        = s.live []
+    ]
+    tv.push kit.mx
+    int by = tv.round [tv.frame_at kit.mx sub grab_frame]
+    if [tv.snapping []] [
+        float first = was[0].first add by
+        float last = was[0].last add by
+        float a = 0.0
+        float b = 0.0
+        if [not tail] [ a = tv.snap_step first ]
+        if [not head] [
+            float kept_at = tv.snap_at
+            b = tv.snap_step last
+            if [a ne 0.0 and [b eq 0.0 or tv.size a le [tv.size b]]] [ tv.snap_at = kept_at ]
+        ]
+        if [a eq 0.0 or [b ne 0.0 and tv.size b lt [tv.size a]]] [ a = b ]
+        by = by add tv.round a
+    ]
+    put_back []
+    int i = 0
+    while [i lt was_count] [
+        l = was[i].layer
+        if [body] [ s.shift l, by ]
+        else [
+            if [stretching] [
+                int long = was[i].last sub was[i].first
+                int now = long add by
+                if [head] [ now = long sub by ]
+                now = m.high 1, now
+                if [long gt 0] [ arrange.stretch l, [was[i].stretch mul now div long] ]
+                if [head] [ s.shift l, [was[i].last sub m.layers[l].last] ]
+            ] else [ trim l, i, head, by ]
+        ]
+        i = i add 1
+    ]
+    s.live []
+    if [not ends] [ = 0 ]
+    if [body] [ = s.done 'Move layer in time', 0 ]
+    if [stretching] [ = s.done 'Stretch layer', 0 ]
+    = s.done 'Trim layer', 0
+]
+
+fn trim [int l, int i, bool head, int by] int [
+    float long = source_frames l
+    int from = tv.round [m.to_comp l, 0.0]
+    int to = tv.round [m.to_comp l, long]
+    if [head] [
+        int first = m.low [was[i].last sub 1], [was[i].first add by]
+        if [long gt 0.0] [ first = m.high first, m.low from, was[i].first ]
+        m.layers[l].first = first
+        = 0
+    ]
+    int last = m.high [was[i].first add 1], [was[i].last add by]
+    if [long gt 0.0] [ last = m.low last, m.high to, was[i].last ]
+    m.layers[l].last = last
+    = 0
+]
+
+# Dragging keyframes.
+int key_prop = 0
+float key_from = 0.0
+bool key_scales = false
+bool key_was_picked = false
+
+fn drag_keys [] int [
+    if [not kit.held [grip g_key]] [ = 0 ]
+    bool ends = kit.let_go [grip g_key]
+    if [not kit.moved] [
+        if [ends] [
+            tk.settle []
+            if [key_was_picked and not kit.shift] [
+                # A click on one of several leaves only this one.
+                float t = key_from
+                s.clear_selection []
+                tk.pick_set_at t, true
+            ]
+        ]
+        = 0
+    ]
+    if [escaped []] [ = tk.cancel [] ]
+    tv.push kit.mx
+    float to = tv.round [key_from add tv.frame_at kit.mx sub grab_frame]
+    if [tv.snapping []] [ to = tv.round [tv.snap to] ]
+    if [key_scales] [
+        float pivot = tk.early
+        if [key_from eq tk.early] [ pivot = tk.late ]
+        float times = tv.largest 0.02, [[to sub pivot] div [key_from sub pivot]]
+        tk.scale pivot, times, 0.0, 1.0
+    ] else [ tk.shift [to sub key_from], 0.0, 9 ]
+    s.live []
+    if [not ends] [ = 0 ]
+    tk.settle []
+    if [key_scales] [ = s.done 'Stretch keyframes', 0 ]
+    = s.done 'Move keyframes', 0
+]
+
+# The set of timeline_keys.zn holds the row's keyframes; one at frame t was pressed.
+fn press_key [float t, int p, bool now_picked] int [
+    if [kit.ctrl] [
+        int i = 0
+        while [i lt tk.bunch_count] [
+            int q = tk.bunch[i]
+            int k = m.key_at q, [m.to_layer m.props[q].layer, t]
+            if [k ge 0] [
+                if [tk.shape_of q, k eq 0] [ m.ease_key q, k, true, true ]
+                else [
+                    if [cat.blends [m.kind_of q]] [
+                        m.props[q].keys[k].in_kind = m.k_linear
+                        m.props[q].keys[k].out_kind = m.k_linear
+                    ]
+                ]
+            ]
+            i = i add 1
+        ]
+        kit.drop_hold []
+        = s.done 'Change easing', 0
+    ]
+    if [now_picked and kit.shift] [
+        tk.pick_set_at t, false
+        kit.drop_hold []
+        = 0
+    ]
+    if [not now_picked] [
+        if [not kit.shift] [ s.clear_selection [] ]
+        tk.pick_set_at t, true
+    ]
+    key_was_picked = now_picked
+    key_prop = p
+    key_from = t
+    grab_frame = tv.frame_at kit.mx
+    tk.measure []
+    key_scales = kit.alt and tk.late gt tk.early and [tv.size [t sub tk.early] lt 0.01 or tv.size [t sub tk.late] lt 0.01]
+    if [key_scales] [ if [tv.size [t sub tk.early] lt 0.01] [ key_from = tk.early ] else [ key_from = tk.late ] ]
+    collect_snaps false, true
+    tv.snap_add s.playhead
+    = tk.hold []
+]
+
+# Selecting with a box over empty room. It starts at a frame and a height of the
+# list, so it stays where it is when they scroll.
+float box_frame = 0.0
+float box_y = 0.0
+fn drag_box [] int [
+    if [not kit.held [grip g_box]] [ = 0 ]
+    bool ends = kit.let_go [grip g_box]
+    if [not kit.moved] [
+        if [ends and not kit.shift and not kit.ctrl] [
+            s.clear_selection []
+            s.focus = minus_one []
+        ]
+        = 0
+    ]
+    tv.push kit.mx
+    float y = kit.my sub top_y add down_by
+    float f0 = tv.least box_frame, [tv.frame_at kit.mx]
+    float f1 = tv.largest box_frame, [tv.frame_at kit.mx]
+    float y0 = tv.least box_y, y
+    float y1 = tv.largest box_y, y
+    if [not kit.shift] [ s.clear_selection [] ]
+    int hit = 0
+    int r = 0
+    while [r lt rows.row_count] [
+        float mid = rows.list[r].y add [rows.list[r].h div 2.0]
+        if [mid ge [y0 sub 3.0] and mid le [y1 add 3.0] and [rows.list[r].kind eq rows.r_prop or not rows.list[r].open]] [
+            tk.set_of_row r
+            int i = 0
+            while [i lt tk.bunch_count] [
+                int p = tk.bunch[i]
+                int l = m.props[p].layer
+                int k = 0
+                while [k lt m.props[p].count and not m.layers[l].locked] [
+                    float t = m.to_comp l, m.props[p].keys[k].t
+                    if [t ge f0 and t le f1] [
+                        tk.pick p, k, true
+                        hit = hit add 1
+                    ]
+                    k = k add 1
+                ]
+                i = i add 1
+            ]
+        ]
+        r = r add 1
+    ]
+    if [hit gt 0] [ = 0 ]
+    r = 0
+    while [r lt rows.row_count] [
+        int l = rows.list[r].layer
+        if [rows.list[r].kind eq rows.r_layer and rows.list[r].y lt y1 and [rows.list[r].y add rows.list[r].h] gt y0] [
+            if [m.layers[l].first lt f1 and m.layers[l].last gt f0 and not m.layers[l].locked] [ m.layers[l].picked = true ]
+        ]
+        r = r add 1
+    ]
+    = 0
+]
+
+# Dragging rows into another order.
+int drop_at = 0
+float drop_y = 0.0
+int part_dragged = 0
+
+# Between which layers does the mouse lie?
+fn find_gap [] int [
+    float y = kit.my sub top_y add down_by
+    int n = m.comps[s.comp].count
+    drop_at = n
+    drop_y = rows.all
+    float best = tv.size [rows.all sub y]
+    int i = 0
+    while [i lt rows.row_count] [
+        if [rows.list[i].kind eq rows.r_layer and tv.size [rows.list[i].y sub y] lt best] [
+            best = tv.size [rows.list[i].y sub y]
+            drop_y = rows.list[i].y
+            drop_at = m.layer_index rows.list[i].layer
+        ]
+        i = i add 1
+    ]
+    = drop_at
+]
+fn edge_scroll [] int [
+    float by = 0.0
+    if [kit.my lt [top_y add 14.0]] [ by = 0.0 sub 7.0 ]
+    if [kit.my gt [top_y add room_h sub 14.0]] [ by = 7.0 ]
+    if [by eq 0.0] [ = 0 ]
+    kit.scroll_to [kit.id tl, 100], [kit.scroll_at [kit.id tl, 100] add by]
+    = kit.again []
+]
+int row_layer = 0
+bool row_was_picked = false
+fn drag_row [] int [
+    if [not kit.held [grip g_row]] [ = 0 ]
+    bool ends = kit.let_go [grip g_row]
+    bool far = tv.size kit.move_y gt 5.0
+    if [not far and not kit.moved] [
+        if [ends and row_was_picked and not kit.shift and not kit.ctrl] [ s.pick_layer row_layer, 0 ]
+        = 0
+    ]
+    if [escaped []] [ = 0 ]
+    kit.cursor rve.cursor_grab
+    edge_scroll []
+    find_gap []
+    if [not ends] [ = 0 ]
+    # From the top, each one after the one before.
+    int c = s.comp
+    int to = drop_at
+    int n = m.comps[c].count
+    ptr int list = sys.alloc [n add 1]
+    int count = 0
+    int i = 0
+    while [i lt n] [
+        int l = m.comps[c].order[i]
+        if [m.layers[l].picked] [
+            list[count] = l
+            count = count add 1
+            if [i lt drop_at] [ to = to sub 1 ]
+        ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt count] [
+        m.move_layer list[i], n
+        i = i add 1
+    ]
+    i = 0
+    while [i lt count] [
+        m.move_layer list[i], [to add i]
+        i = i add 1
+    ]
+    sys.free list
+    = s.done 'Move layer', 0
+]
+# Effects and other parts, among those of their kind.
+int part_to = 0
+float part_y = 0.0
+fn drag_part [] int [
+    if [not kit.held [grip g_part]] [ = 0 ]
+    if [not kit.moved] [ = 0 ]
+    if [escaped []] [ = 0 ]
+    float y = kit.my sub top_y add down_by
+    int l = m.parts[part_dragged].layer
+    int space = m.part_space part_dragged
+    float best = 1000000.0
+    int i = 0
+    float bottom = 0.0
+    int after = 0
+    while [i lt rows.row_count] [
+        int part = rows.list[i].part
+        if [rows.list[i].layer eq l and part ge 0] [
+            if [m.part_space part eq space] [
+                if [rows.list[i].kind eq rows.r_part and tv.size [rows.list[i].y sub y] lt best] [
+                    best = tv.size [rows.list[i].y sub y]
+                    part_y = rows.list[i].y
+                    part_to = m.part_index part
+                ]
+                bottom = rows.list[i].y add rows.list[i].h
+                after = m.part_index part add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    if [tv.size [bottom sub y] lt best] [
+        part_y = bottom
+        part_to = after
+    ]
+    if [not kit.let_go [grip g_part]] [ = 0 ]
+    int from = m.part_index part_dragged
+    if [part_to gt from] [ part_to = part_to sub 1 ]
+    if [part_to eq from] [ = 0 ]
+    m.move_part part_dragged, part_to
+    = s.done 'Change order', 0
+]
+
+# The pick whip: from a layer to its parent, or from a property to the one it
+# shall follow.
+int whip_layer = 0
+int whip_prop = 0
+float whip_x = 0.0
+float whip_y = 0.0
+int whip_row = 0
+
+fn whip [int l, int p, float x, float y, bool on] int [
+    int color = theme.faint
+    if [on] [ color = theme.mu ]
+    if [kit.over x, y, 20.0, 22.0] [ color = theme.tx ]
+    kit.icon icons.whip, [x add 3.0], [y add 4.0], 14.0, color
+    if [p ge 0] [ kit.tip_on x, y, 20.0, 22.0, 'Drag onto the property this one shall follow', '' ]
+    else [ kit.tip_on x, y, 20.0, 22.0, 'Drag onto the layer this one shall follow', '' ]
+    if [kit.touch [grip g_whip], x, y, 20.0, 22.0] [
+        whip_layer = l
+        whip_prop = p
+        whip_x = x add 10.0
+        whip_y = y add 11.0 sub top_y add down_by
+    ]
+    = 0
+]
+fn drag_whip [] int [
+    whip_row = minus_one []
+    if [not kit.held [grip g_whip]] [ = 0 ]
+    if [escaped []] [ = 0 ]
+    kit.cursor rve.cursor_cross
+    edge_scroll []
+    if [kit.my ge top_y and kit.my lt [top_y add room_h]] [ whip_row = rows.at [kit.my sub top_y add down_by] ]
+    if [whip_row ge 0] [
+        if [whip_prop lt 0] [
+            whip_row = rows.of_layer rows.list[whip_row].layer
+            if [rows.list[whip_row].layer eq whip_layer] [ whip_row = minus_one [] ]
+        ] else [ if [rows.list[whip_row].kind ne rows.r_prop or rows.list[whip_row].prop eq whip_prop] [ whip_row = minus_one [] ] ]
+    ]
+    if [not kit.let_go [grip g_whip] or whip_row lt 0] [ = 0 ]
+    if [whip_prop lt 0] [
+        arrange.give_parent whip_layer, rows.list[whip_row].layer
+        = s.done 'Change parent', 0
+    ]
+    = follow whip_prop, rows.list[whip_row].prop
+]
+fn whip_line [] int [
+    if [not kit.held [grip g_whip]] [ = 0 ]
+    ptr float xy = sys.alloc 66
+    float x0 = whip_x
+    float y0 = whip_y add top_y sub down_by
+    float dx = [kit.mx sub x0] div 2.0
+    int i = 0
+    while [i le 32] [
+        float u = i div 32.0
+        float v = 1.0 sub u
+        float a = 3.0 mul v mul v mul u
+        float b = 3.0 mul v mul u mul u
+        float x = [v mul v mul v mul x0] add [a mul [x0 add dx]] add [b mul [kit.mx sub dx]] add [u mul u mul u mul kit.mx]
+        float y = [[v mul v mul v add a] mul y0] add [[b add [u mul u mul u]] mul kit.my]
+        xy[i mul 2] = x
+        xy[i mul 2 add 1] = y add [40.0 mul u mul v mul [1.0 sub tv.least 1.0, [tv.size [kit.my sub y0] div 80.0]]]
+        i = i add 1
+    ]
+    rve.paint_poly xy, 33, false, 2.0, theme.ac, 255
+    rve.paint_dot x0, y0, 3.5, theme.ac, 255
+    rve.paint_dot kit.mx, kit.my, 3.5, theme.ac, 255
+    sys.free xy
+    = 0
+]
+
+# Words between quotes for an expression.
+fn quoted [str words] str [
+    str out = '"'
+    int i = 0
+    while [i lt str.len words] [
+        int c = str.at words, i
+        if [c eq 34 or c eq 92] [ out = kit.join out, '\\' ]
+        out = kit.join out, [kit.temp [str.slice words, i, [i add 1]]]
+        i = i add 1
+    ]
+    = kit.join out, '"'
+]
+# How an expression names a property from anywhere.
+fn path_to [int p] str [
+    int l = m.props[p].layer
+    str text = kit.join3 'thisComp.layer(', [quoted m.layers[l].name], ')'
+    int part = m.props[p].part
+    if [part lt 0] [
+        str key = m.key_name p
+        if [rows.is_transform cat.params[m.props[p].param].entry] [ = kit.join3 text, '.transform.', [camel key] ]
+        = kit.join3 text, '.', [camel key]
+    ]
+    str word = '.content('
+    int space = m.part_space part
+    if [space eq cat.in_effect] [ word = '.effect(' ]
+    if [space eq cat.in_mask] [ word = '.mask(' ]
+    text = kit.join3 [kit.join text, word], [quoted m.parts[part].name], ')('
+    = kit.join3 text, [quoted [m.label_of p]], ')'
+]
+# 'position_x' as 'positionX', 'anchor' as 'anchorPoint'.
+fn camel [str key] str [
+    if [str.eq key, 'anchor'] [ = 'anchorPoint' ]
+    str out = ''
+    bool up = false
+    int i = 0
+    while [i lt str.len key] [
+        int c = str.at key, i
+        if [c eq 95] [ up = true ]
+        else [
+            if [up] [ c = c sub 32 ]
+            up = false
+            out = kit.join out, [kit.temp [str.chr c]]
+        ]
+        i = i add 1
+    ]
+    = out
+]
+fn follow [int p, int from] int [
+    str path = path_to from
+    int have = m.dims_of from
+    int want = m.dims_of p
+    str text = path
+    if [want eq 1 and have gt 1] [ text = kit.join path, '[0]' ]
+    if [want gt 1 and have eq 1] [ text = kit.join3 [kit.join3 'temp = ', path, ''], '\n', '[temp, temp]' ]
+    str why = value.check p, text
+    if [why] [ if [[str.len why] gt 0] [ s.say why, true ] ]
+    m.set_expr p, text, true
+    m.layers[m.props[p].layer].open = true
+    = s.done 'Link property', 0
+]
+
+# Switches. Holding the button and moving on sets others the same way.
+int swipe_column = 0
+bool swipe_to = false
+
+fn has_part [int l, int space] bool [
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        if [m.part_space m.layers[l].part[i] eq space] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+fn turn [int l, int column, bool on] int [
+    if [column eq 1] [ m.layers[l].visible = on ]
+    if [column eq 2] [ m.layers[l].audible = on ]
+    if [column eq 3] [ m.layers[l].solo = on ]
+    if [column eq 4] [ m.layers[l].locked = on ]
+    if [column eq 5] [ m.layers[l].shy = on ]
+    if [column eq 6] [ m.layers[l].collapse = on ]
+    if [column eq 7] [ m.layers[l].fx = on ]
+    if [column eq 8] [
+        m.layers[l].blur = on
+        if [on] [ m.comps[m.layers[l].comp].blur = true ]
+    ]
+    if [column eq 9] [ m.layers[l].guide = on ]
+    if [column eq 10] [ m.layers[l].three = on ]
+    = 0
+]
+fn switch_cell [int l, int column, float x, float y, str on_icon, str off_icon, bool on, bool near] int [
+    int id = [grip g_swipe]
+    bool hot = kit.over x, y, 21.0, rows.layer_row
+    bool set = false
+    if [kit.touch id, x, y, 21.0, rows.layer_row] [
+        swipe_column = column
+        swipe_to = not on
+        set = true
+        if [m.layers[l].picked] [
+            int i = 0
+            while [s.picked_layer i ge 0] [
+                turn [s.picked_layer i], column, swipe_to
+                i = i add 1
+            ]
+        ]
+    ]
+    if [kit.held id and swipe_column eq column and on ne swipe_to and kit.my ge y and kit.my lt [y add rows.layer_row]] [ set = true ]
+    if [set] [
+        on = swipe_to
+        turn l, column, on
+        s.live []
+    ]
+    int color = theme.faint
+    if [on] [ color = theme.mu ]
+    if [on and column eq 3] [ color = theme.warn ]
+    if [hot] [ color = theme.tx ]
+    if [on] [ = kit.icon on_icon, [x add 3.0], [y add 7.0], 14.0, color ]
+    if [near or hot or column eq 1] [ = kit.icon off_icon, [x add 3.0], [y add 7.0], 14.0, color ]
+    = 0
+]
+
+fn layer_switches [int l, float y, bool near] int [
+    int kind = m.layers[l].kind
+    bool seen = kind ne m.l_audio and not [m.looks_on kind]
+    if [kind ne m.l_audio] [ switch_cell l, 1, [ax add 10.0], y, icons.eye, icons.eye_off, m.layers[l].visible, near ]
+    if [rows.has_sound l] [ switch_cell l, 2, [ax add 32.0], y, icons.speaker, icons.speaker_off, m.layers[l].audible, true ]
+    if [not [m.looks_on kind]] [ switch_cell l, 3, [ax add 54.0], y, icons.solo, icons.solo, m.layers[l].solo, near ]
+    switch_cell l, 4, [ax add 76.0], y, icons.lock, icons.unlock, m.layers[l].locked, near
+    if [[columns_now band 1] eq 0] [ = 0 ]
+    float x = c_switch
+    switch_cell l, 5, x, y, icons.shy, icons.shy_off, m.layers[l].shy, near
+    if [kind eq m.l_comp] [ switch_cell l, 6, [x add 21.0], y, icons.collapse, icons.collapse, m.layers[l].collapse, near ]
+    if [has_part l, cat.in_effect] [ switch_cell l, 7, [x add 42.0], y, icons.fx, icons.fx, m.layers[l].fx, true ]
+    if [not seen] [ = 0 ]
+    switch_cell l, 8, [x add 63.0], y, icons.blur_switch, icons.blur_switch, m.layers[l].blur, near
+    switch_cell l, 9, [x add 84.0], y, icons.guide, icons.guide, m.layers[l].guide, near
+    = switch_cell l, 10, [x add 105.0], y, icons.cube, icons.cube, m.layers[l].three, near
+]
+
+# A quiet word that opens a menu.
+fn menu_word [int id, float x, float y, float w, str words, bool said] bool [
+    bool hot = kit.over x, [y add 3.0], w, 22.0
+    int color = theme.faint
+    if [said] [ color = theme.tx ]
+    if [hot] [
+        kit.box x, [y add 3.0], w, 22.0, [theme.round 22.0], theme.s3
+        color = theme.tx
+    ]
+    kit.words [x add 6.0], [y add 3.0], [w sub 10.0], 22.0, words, theme.small, 400, color, 0
+    = kit.touch id, x, [y add 3.0], w, 22.0
+]
+
+fn chevron [int r, float x, float y, float h, bool open] int [
+    int color = theme.mu
+    if [kit.over x, y, 18.0, h] [ color = theme.tx ]
+    str icon = icons.right
+    if [open] [ icon = icons.down ]
+    kit.icon icon, [x add 3.0], [y add [h div 2.0] sub 6.0], 12.0, color
+    if [kit.touch [kit.id 5421, r], x, y, 18.0, h] [ rows.fold r ]
+    = 0
+]
+
+fn row_ground [float y, float h, bool picked, bool hot] int [
+    int color = theme.picked
+    if [picked and hot] [ color = kit.mix theme.picked, theme.ac, 0.14 ]
+    if [picked or hot] [
+        if [not picked] [ color = kit.mix theme.s1, theme.s2, 0.7 ]
+        kit.box [ax add 4.0], [y add 1.0], [aw sub 8.0], [h sub 2.0], 6.0, color
+    ]
+    = 0
+]
+
+fn layer_left [int r, int l, float y, bool open] int [
+    float h = rows.layer_row
+    bool hot = kit.near ax, y, aw, h
+    row_ground y, h, m.layers[l].picked, hot
+    if [whip_row eq r] [ rve.paint_ring [ax add 4.0], [y add 1.0], [aw sub 8.0], [h sub 2.0], 6.0, 1.5, theme.ac, 255 ]
+    if [kit.touch [grip g_row], ax, y, aw, h] [
+        row_layer = l
+        row_was_picked = m.layers[l].picked
+        int mode = 0
+        if [kit.ctrl] [ mode = 1 ]
+        if [kit.shift] [ mode = 2 ]
+        if [mode ne 0 or not m.layers[l].picked] [
+            if [mode eq 0] [ s.clear_selection [] ]
+            s.pick_layer l, mode
+        ]
+    ]
+    bool near = hot
+    layer_switches l, y, near
+    # Label, number, name.
+    kit.box [c_tint add 3.0], [y add 9.0], 10.0, 10.0, 3.0, [theme.label m.layers[l].tint]
+    if [kit.touch [kit.id 5422, l], c_tint, y, 17.0, h] [ menus.tint_menu l, c_tint, y, 17.0, h ]
+    int color = theme.tx
+    int quiet = theme.mu
+    if [not m.layers[l].visible or [m.layers[l].locked and not m.layers[l].picked]] [ color = theme.mu ]
+    kit.words [c_tint add 17.0], y, 22.0, h, [kit.temp [int.str [m.layer_index l add 1]]], theme.small, 400, quiet, 1
+    chevron r, c_name, y, h, open
+    kit.icon [menus.kind_icon l], [c_name add 21.0], [y add 7.0], 14.0, quiet
+    float nx = c_name add 41.0
+    float nw = c_switch sub nx sub 4.0
+    if [name_layer eq l and name_part lt 0] [ name_field [nx sub 6.0], [y add 3.0], [nw add 4.0], m.layers[l].name ]
+    else [
+        kit.words nx, y, nw, h, m.layers[l].name, theme.text, 500, color, 0
+        if [kit.double_click [c_name add 18.0], y, 20.0, h] [
+            if [m.layers[l].kind eq m.l_comp] [ rows_stop = l ]
+        ]
+        if [kit.double_click nx, y, nw, h] [ start_name l, minus_one [] ]
+    ]
+    bool seen = m.layers[l].kind ne m.l_audio and not [m.looks_on m.layers[l].kind]
+    if [[columns_now band 2] ne 0 and seen] [
+        str mode = kit.temp [cat.item cat.blend_list, m.layers[l].blend]
+        if [menu_word [kit.id 5423, l], c_mode, y, 86.0, mode, [m.layers[l].blend ne 0]] [ menus.blend_menu l, c_mode, [y add 3.0], 86.0, 22.0 ]
+        str from = 'None'
+        int matte = m.layers[l].matte
+        bool cut = matte ne 0 and m.layers[l].matte_layer ge 0
+        if [cut] [
+            from = m.layers[m.layers[l].matte_layer].name
+            if [matte eq 2] [ from = kit.join '− ', from ]
+            if [matte eq 3] [ from = kit.join '◐ ', from ]
+            if [matte eq 4] [ from = kit.join '◑ ', from ]
+        ]
+        if [menu_word [kit.id 5424, l], c_matte, y, 86.0, from, cut] [ menus.matte_menu l, c_matte, [y add 3.0], 86.0, 22.0 ]
+    ]
+    if [[columns_now band 4] ne 0] [
+        int up = m.layers[l].parent
+        str name = 'None'
+        if [up ge 0] [ name = m.layers[up].name ]
+        if [menu_word [kit.id 5425, l], [c_parent add 20.0], y, 90.0, name, [up ge 0]] [ menus.parent_menu l, [c_parent add 20.0], [y add 3.0], 90.0, 22.0 ]
+        whip l, minus_one [], c_parent, [y add 3.0], [near or up ge 0]
+    ]
+    if [kit.right_click ax, y, aw, h] [ menus.layer_menu l ]
+    = 0
+]
+# A composition to open once all rows are painted.
+int rows_stop = 0
+
+fn navigator [int p, float y, float h] int [
+    int l = m.props[p].layer
+    float x = ax add 22.0
+    int before = s.next_key_of p, minus_one []
+    int after = s.next_key_of p, 1
+    int here = m.key_at p, [s.now l]
+    if [small_icon [kit.id 5430, p], x, y, h, icons.left, [before ge 0], 'Previous keyframe'] [ if [before ge 0] [ s.go before ] ]
+    int color = theme.faint
+    if [here ge 0] [ color = theme.tx ]
+    if [kit.over [x add 20.0], y, 20.0, h] [ color = theme.ac ]
+    kit.icon icons.key, [x add 24.5], [y add [h div 2.0] sub 5.5], 11.0, color
+    kit.tip_on [x add 20.0], y, 20.0, h, 'Add or remove a keyframe here', ''
+    if [kit.click [kit.id 5431, p], [x add 20.0], y, 20.0, h and not m.layers[l].locked] [ s.toggle_key p ]
+    if [small_icon [kit.id 5432, p], [x add 40.0], y, h, icons.right, [after ge 0], 'Next keyframe'] [ if [after ge 0] [ s.go after ] ]
+    = 0
+]
+fn small_icon [int id, float x, float y, float h, str icon, bool on, str hint] bool [
+    int color = theme.faint
+    if [on] [ color = theme.mu ]
+    if [on and kit.over x, y, 20.0, h] [ color = theme.tx ]
+    kit.icon icon, [x add 4.0], [y add [h div 2.0] sub 6.0], 12.0, color
+    kit.tip_on x, y, 20.0, h, hint, ''
+    = kit.click id, x, y, 20.0, h
+]
+
+fn value_x [] float [ = tv.least c_switch, [c_end sub 230.0] ]
+
+fn prop_left [int r, int p, float y, float h, int depth] int [
+    int l = m.props[p].layer
+    bool hot = kit.near ax, y, aw, h
+    row_ground y, h, m.props[p].picked, hot
+    if [whip_row eq r] [ rve.paint_ring [ax add 4.0], [y add 1.0], [aw sub 8.0], [h sub 2.0], 6.0, 1.5, theme.ac, 255 ]
+    if [kit.touch [kit.id 5433, p], ax, y, aw, h] [
+        bool was_on = m.props[p].picked
+        if [not kit.ctrl and not kit.shift] [ s.clear_selection [] ]
+        m.layers[l].picked = true
+        s.focus = p
+        if [was_on and [kit.ctrl or kit.shift]] [
+            m.props[p].picked = false
+            int k = 0
+            while [k lt m.props[p].count] [
+                m.props[p].keys[k].picked = false
+                k = k add 1
+            ]
+        ] else [
+            m.props[p].picked = true
+            tk.pick_all_of p
+        ]
+    ]
+    bool moves = m.props[p].count gt 0
+    if [moves] [ navigator p, y, h ]
+    float x = c_name add depth mul 14.0
+    str watch = icons.stopwatch
+    str hint = 'Animate'
+    int color = theme.faint
+    if [moves] [
+        watch = icons.stopwatch_on
+        hint = 'Stop animating'
+        color = theme.tx
+    ] else [ if [hot] [ color = theme.mu ] ]
+    if [kit.over x, y, 19.0, h] [ color = theme.tx ]
+    kit.icon watch, [x add 2.0], [y add [h div 2.0] sub 7.0], 14.0, color
+    kit.tip_on x, y, 19.0, h, hint, ''
+    if [kit.click [kit.id 5434, p], x, y, 19.0, h and not m.layers[l].locked] [
+        if [kit.alt] [ start_writing p ]
+        else [ s.toggle_animation p ]
+    ]
+    float vx = value_x []
+    kit.words [x add 22.0], y, [vx sub x sub 28.0], h, [m.label_of p], theme.text, 400, theme.tx, 0
+    float right = c_end sub 44.0
+    cells.row p, vx, y, [right sub vx], h
+    bool written = m.props[p].expr
+    if [hot or written or kit.held [grip g_whip]] [ whip l, p, right, [y add 2.0], written ]
+    if [hot or written] [
+        str why = 'Write an expression'
+        bool wrong = false
+        if [written] [
+            why = 'Edit the expression'
+            wrong = m.props[p].expr_on and [str.len [value.error_of p]] gt 0
+            if [wrong] [ why = value.error_of p ]
+        ]
+        color = theme.faint
+        if [m.props[p].expr_on] [ color = theme.tx ]
+        if [kit.over [right add 21.0], y, 20.0, h] [ color = theme.tx ]
+        if [wrong] [ color = theme.bad ]
+        kit.icon icons.expression, [right add 24.0], [y add [h div 2.0] sub 7.0], 14.0, color
+        kit.tip_on [right add 21.0], y, 20.0, h, why, ''
+        if [kit.click [kit.id 5435, p], [right add 21.0], y, 20.0, h] [ start_writing p ]
+    ]
+    if [kit.right_click ax, y, aw, h] [
+        s.focus = p
+        menus.prop_menu p
+    ]
+    = 0
+]
+
+fn start_writing [int p] int [
+    rows.writing = p
+    rows.writing_lines = 1
+    if [m.props[p].expr] [ rows.writing_lines = rows.lines_of m.props[p].expr ]
+    writing_new = true
+    = 0
+]
+bool writing_new = false
+
+fn words_left [int p, float y, int depth] int [
+    float x = c_name add depth mul 14.0
+    bool wrong = m.props[p].expr_on and [str.len [value.error_of p]] gt 0
+    if [wrong] [
+        kit.icon icons.warning, [x add 2.0], [y add 6.0], 14.0, theme.bad
+        kit.words [x add 22.0], y, [c_end sub x sub 60.0], 26.0, [value.error_of p], theme.small, 400, theme.bad, 0
+    ] else [
+        kit.icon icons.code, [x add 2.0], [y add 6.0], 14.0, theme.faint
+        kit.words [x add 22.0], y, 120.0, 26.0, 'Expression', theme.small, 400, theme.mu, 0
+    ]
+    if [not m.props[p].expr] [ = 0 ]
+    kit.tall = 22.0
+    bool on = kit.switch [kit.id 5436, p], [c_end sub 42.0], [y add 2.0], m.props[p].expr_on
+    kit.tall = 28.0
+    if [on ne m.props[p].expr_on] [
+        m.props[p].expr_on = on
+        s.done 'Use expression', 0
+    ]
+    = 0
+]
+fn words_right [int p, float y, float h] int [
+    float x = tv.x add 6.0
+    float w = tv.w sub 14.0
+    if [rows.writing eq p] [
+        int id = kit.id tl, 140
+        if [writing_new] [ kit.focus_on id ]
+        str now = ''
+        if [m.props[p].expr] [ now = m.props[p].expr ]
+        kit.area id, x, [y add 1.0], w, [h sub 4.0], now, 'wiggle(2, 30)'
+        if [kit.changed] [ rows.writing_lines = rows.lines_of kit.text ]
+        if [kit.settled] [
+            str text = m.own kit.text
+            m.set_expr p, text, true
+            if [[str.len text] gt 0] [
+                str why = value.check p, text
+                if [why] [ if [[str.len why] gt 0] [ s.say why, true ] ]
+            ]
+            sys.free text
+            s.done 'Change expression', 0
+        ]
+        if [not writing_new and not kit.focused id] [ rows.writing = minus_one [] ]
+        writing_new = false
+        = 0
+    ]
+    bool hot = kit.near x, y, w, h
+    int fill = theme.s2
+    if [hot] [
+        fill = theme.s3
+        kit.cursor rve.cursor_text
+    ]
+    kit.box x, [y add 1.0], w, [h sub 4.0], 6.0, fill
+    int color = theme.tx
+    if [not m.props[p].expr_on] [ color = theme.faint ]
+    str text = m.props[p].expr
+    int from = 0
+    int i = 0
+    int line = 0
+    int n = 0
+    if [text] [ n = str.len text ]
+    while [i le n and line lt 4] [
+        bool cut = i eq n
+        if [not cut] [ cut = [str.at text, i] eq 10 ]
+        if [cut] [
+            kit.words [x add 9.0], [y add 4.0 add line mul rows.line_h], [w sub 18.0], rows.line_h, [kit.temp [str.slice text, from, i]], theme.small, 450, color, 0
+            from = i add 1
+            line = line add 1
+        ]
+        i = i add 1
+    ]
+    if [kit.touch [kit.id tl, 141], x, y, w, h] [ start_writing p ]
+    = 0
+]
+
+fn folder_left [int r, float y, float h] int [
+    int l = rows.list[r].layer
+    int part = rows.list[r].part
+    int kind = rows.list[r].kind
+    bool open = rows.list[r].open
+    float x = c_name add rows.list[r].depth mul 14.0
+    bool hot = kit.near ax, y, aw, h
+    bool picked = false
+    if [kind eq rows.r_part] [ picked = m.parts[part].picked ]
+    row_ground y, h, picked, hot
+    if [kind ne rows.r_part] [
+        str label = ''
+        if [kind eq rows.r_group] [ label = cat.entries[rows.list[r].entry].label ]
+        if [kind eq rows.r_section] [ label = cat.params[rows.list[r].entry].section ]
+        if [kind eq rows.r_wave] [
+            kit.words [x add 22.0], y, 120.0, 26.0, 'Waveform', theme.small, 400, theme.mu, 0
+            = 0
+        ]
+        if [kit.touch [kit.id 5440, r], ax, y, aw, h] [ rows.fold r ]
+        chevron r, x, y, h, open
+        kit.words [x add 21.0], y, 160.0, h, label, theme.text, 500, theme.mu, 0
+        if [kind eq rows.r_group and hot] [ if [reset_button r, y] [ reset_group l, rows.list[r].entry ] ]
+        = 0
+    ]
+    if [kit.touch [grip g_part], ax, y, aw, h] [
+        part_dragged = part
+        if [not kit.ctrl and not kit.shift] [ s.clear_selection [] ]
+        m.parts[part].picked = not m.parts[part].picked
+        m.layers[l].picked = true
+    ]
+    int space = m.part_space part
+    str icon = icons.shape
+    if [space eq cat.in_effect] [ icon = icons.fx ]
+    if [space eq cat.in_mask] [ icon = icons.mask ]
+    if [space eq cat.in_animator or space eq cat.in_style] [ icon = icons.text ]
+    str eye = icons.eye
+    int color = theme.mu
+    if [not m.parts[part].on] [
+        eye = icons.eye_off
+        color = theme.faint
+    ]
+    if [kit.over [ax add 10.0], y, 21.0, h] [ color = theme.tx ]
+    kit.icon eye, [ax add 13.0], [y add 6.0], 14.0, color
+    kit.tip_on [ax add 10.0], y, 21.0, h, 'On or off', ''
+    if [kit.click [kit.id 5441, part], [ax add 10.0], y, 21.0, h] [
+        m.parts[part].on = not m.parts[part].on
+        s.done 'Switch on or off', 0
+    ]
+    chevron r, x, y, h, open
+    kit.icon icon, [x add 21.0], [y add 6.0], 14.0, theme.mu
+    color = theme.tx
+    if [not m.parts[part].on] [ color = theme.faint ]
+    float nw = value_x [] sub x sub 46.0
+    if [name_part eq part] [ name_field [x add 35.0], [y add 2.0], nw, m.parts[part].name ]
+    else [
+        kit.words [x add 41.0], y, nw, h, m.parts[part].name, theme.text, 500, color, 0
+        if [kit.double_click [x add 38.0], y, nw, h] [ start_name l, part ]
+    ]
+    if [space eq cat.in_mask] [ cells.row [m.prop l, part, 'mode'], [value_x []], y, 110.0, h ]
+    if [hot] [ if [reset_button r, y] [ arrange.reset_part part ] ]
+    if [kit.right_click ax, y, aw, h] [ menus.part_menu part ]
+    = 0
+]
+fn reset_button [int r, float y] bool [
+    float x = c_end sub 50.0
+    int color = theme.mu
+    if [kit.over x, y, 48.0, 26.0] [ color = theme.tx ]
+    kit.words x, y, 48.0, 26.0, 'Reset', theme.small, 500, color, 1
+    = kit.click [kit.id 5442, r], x, y, 48.0, 26.0
+]
+fn reset_group [int l, int entry] int [
+    int i = 0
+    while [i lt m.layers[l].count] [
+        int p = m.layers[l].props[i]
+        if [cat.params[m.props[p].param].entry eq entry] [ arrange.reset p ]
+        i = i add 1
+    ]
+    = s.done 'Reset', 0
+]
+
+# The time side of a row.
+
+fn key_under [float y, float h, float reach] int [
+    if [not kit.over tv.x, y, tv.w, h] [ = minus_one [] ]
+    int best = minus_one []
+    int i = 0
+    while [i lt tk.dot_count] [
+        float off = tv.size [tv.x_of tk.dots[i].t sub kit.mx]
+        if [off lt reach] [
+            reach = off
+            best = i
+        ]
+        i = i add 1
+    ]
+    = best
+]
+
+# Keyframes of the row's set. Large ones belong to one property.
+fn key_row [float y, float h, int p, float size, int color] int [
+    if [tk.bunch_count eq 0] [ = 0 ]
+    tk.gather []
+    float mid = y add [h div 2.0]
+    int hot = key_under y, h, [size mul 0.5 add 3.0]
+    if [hot ge 0] [ if [m.layers[m.props[tk.bunch[0]].layer].locked] [ hot = minus_one [] ] ]
+    int i = 0
+    # Where they stand closer than they are wide, some stand for all.
+    float before = 0.0 sub 100000.0
+    while [i lt tk.dot_count] [
+        float at = tv.x_of tk.dots[i].t
+        bool room = at sub before ge [size mul 0.7] or i eq hot or tk.dots[i].picked
+        if [room and at gt [tv.x sub 10.0] and at lt [tv.x add tv.w add 10.0]] [
+            before = at
+            int c = color
+            if [i eq hot] [ c = theme.tx ]
+            kit.key_mark at, mid, size, tk.dots[i].shape, c, tk.dots[i].picked
+        ]
+        i = i add 1
+    ]
+    float reach = size add 6.0
+    float hx = 0.0
+    if [hot ge 0] [ hx = tv.x_of tk.dots[hot].t sub [reach div 2.0] ]
+    # Asked for in every frame, so the drag goes on when the keyframe moved away.
+    if [hot ge 0] [
+        if [kit.double_click hx, y, reach, h and p ge 0] [
+            int k = m.key_at p, [m.to_layer m.props[p].layer, tk.dots[hot].t]
+            if [k ge 0] [ = cells.open_key p, k, [tv.x_of tk.dots[hot].t], mid ]
+        ]
+        if [kit.touch [grip g_key], hx, y, reach, h] [ = press_key tk.dots[hot].t, p, tk.dots[hot].picked ]
+        if [kit.right_click hx, y, reach, h] [
+            if [not tk.dots[hot].picked] [
+                s.clear_selection []
+                tk.pick_set_at tk.dots[hot].t, true
+            ]
+            = menus.key_menu p
+        ]
+    ]
+    = 0
+]
+
+# How far a layer could be pulled out: a thin line from each end of the bar to
+# the end of its source, never past the composition.
+fn slack_right [int l, float a, float b, float mid] int [
+    float long = source_frames l
+    if [long le 0.0] [ = 0 ]
+    float from = tv.largest [tv.x_of 0.0], [tv.x_of [m.to_comp l, 0.0]]
+    float to = tv.least [tv.x_of [tv.frames []]], [tv.x_of [m.to_comp l, long]]
+    if [from lt [a sub 5.0]] [ rve.paint_round from, [mid sub 1.5], [a sub from sub 3.0], 3.0, 1.5, theme.faint, 140 ]
+    if [to gt [b add 5.0]] [ rve.paint_round [b add 3.0], [mid sub 1.5], [to sub b sub 3.0], 3.0, 1.5, theme.faint, 140 ]
+    = 0
+]
+
+# A layer: a quiet bar with its label at the front, and the label's colour
+# wherever something moves. A selected layer has the colour everywhere.
+fn bar_right [int r, int l, float y, bool open] int [
+    float h = rows.layer_row
+    int tint = m.layers[l].tint
+    bool picked = m.layers[l].picked
+    bool locked = m.layers[l].locked
+    bool off = locked or [not m.layers[l].visible and m.layers[l].kind ne m.l_audio]
+    if [kit.over tv.x, y, tv.w, h] [ rve.paint_fill tv.x, y, tv.w, h, theme.s2, 70 ]
+    float a = tv.x_of m.layers[l].first
+    float b = tv.x_of m.layers[l].last
+    float w = tv.largest 3.0, [b sub a]
+    float by = y add 4.0
+    float bh = 20.0
+    float round = 6.0
+    float mid = y add [h div 2.0]
+    bool hot = kit.over a, by, w, bh and not locked
+    if [picked or hot or kit.held [grip g_head] or kit.held [grip g_tail]] [ slack_right l, a, b, mid ]
+    # Where it was before it was stretched.
+    if [stretching and was_count gt 0] [
+        if [was[0].layer eq l and [kit.held [grip g_head] or kit.held [grip g_tail]]] [
+            float wa = tv.x_of was[0].first
+            rve.paint_ring wa, by, [tv.x_of was[0].last sub wa], bh, round, 1.0, theme.mu, 160
+        ]
+    ]
+    int ground = theme.bar
+    int front = theme.label tint
+    int moving = theme.label_deep tint
+    int ink = theme.tx
+    if [not theme.dark] [ moving = theme.label tint ]
+    if [picked] [
+        ground = theme.label_deep tint
+        moving = theme.label tint
+        ink = theme.label_ink
+        if [not theme.dark] [
+            ground = theme.label tint
+            moving = kit.mix [theme.label tint], 16777215, 0.42
+        ]
+        front = moving
+    ]
+    if [off] [
+        float less = 0.62
+        if [picked] [ less = 0.45 ]
+        ground = kit.mix ground, theme.s1, [less mul 0.7]
+        moving = kit.mix moving, ground, less
+        front = kit.mix front, ground, less
+        if [not picked] [ ink = theme.mu ]
+    ]
+    if [hot] [
+        ground = kit.mix ground, theme.tx, 0.07
+        moving = kit.mix moving, theme.tx, 0.07
+    ]
+    # The bar in the colour of the label, and all but its front over it.
+    float edge = tv.least 4.0, [w div 3.0]
+    if [picked] [ kit.box a, by, w, bh, round, ground ]
+    else [
+        kit.box a, by, w, bh, round, front
+        kit.clip [a add edge], by, [w sub edge], bh
+        kit.box a, by, w, bh, round, ground
+        kit.unclip []
+    ]
+    if [m.layers[l].kind eq m.l_audio or media.has_peaks m.layers[l].asset] [ wave_in l, [a add edge], b, by, bh, [kit.mix ground, ink, 0.34] ]
+    if [not open] [
+        tk.set_of_row r
+        if [tk.bunch_count gt 0] [
+            tk.find_spans [7.0 div tv.px]
+            int i = 0
+            while [i lt tk.span_count] [
+                float sa = tv.x_of tk.spans[i].a
+                float sb = tv.x_of tk.spans[i].b
+                # No slivers at the ends.
+                if [sa lt [a add 12.0]] [ sa = a ]
+                if [sb gt [b sub 6.0]] [ sb = b ]
+                if [sb gt sa] [ kit.box sa, by, [sb sub sa], bh, round, moving ]
+                i = i add 1
+            ]
+        ]
+    ]
+    bool on_marker = not locked and [marking.under l, by] ge 0
+    if [not locked] [
+        if [not on_marker] [ if [kit.double_click a, by, [b sub a], bh and m.layers[l].kind eq m.l_comp] [ rows_stop = l ] ]
+        if [kit.touch [grip g_bar], a, by, [b sub a], bh] [ press_bar l ]
+        float end = tv.least 8.0, [[b sub a] div 4.0]
+        if [kit.touch [grip g_head], [a sub 4.0], by, [end add 4.0], bh] [ press_bar l ]
+        if [kit.touch [grip g_tail], [b sub end], by, [end add 4.0], bh] [ press_bar l ]
+        bool at_a = kit.over [a sub 4.0], by, [end add 4.0], bh
+        bool at_b = kit.over [b sub end], by, [end add 4.0], bh
+        if [at_a or at_b or kit.held [grip g_head] or kit.held [grip g_tail]] [ kit.cursor rve.cursor_ew ]
+        if [at_a] [ rve.paint_round [a add 3.0], [by add 5.0], 2.5, 10.0, 1.25, ink, 240 ]
+        if [at_b] [ rve.paint_round [b sub 5.5], [by add 5.0], 2.5, 10.0, 1.25, ink, 240 ]
+    ]
+    if [not open and tk.bunch_count gt 0] [ key_row y, h, minus_one [], 9.0, ink ]
+    if [marking.on_bar l, by, bh, b, ink, [tk.bunch_count gt 0 and not open]] [ collect_snaps false, false ]
+    if [kit.right_click a, y, [b sub a], h] [ menus.layer_menu l ]
+    = 0
+]
+fn press_bar [int l] int [
+    was_picked = m.layers[l].picked
+    int mode = 0
+    if [kit.ctrl] [ mode = 1 ]
+    if [kit.shift and not was_picked] [ mode = 2 ]
+    if [not was_picked or mode eq 1] [
+        if [mode eq 0] [ s.clear_selection [] ]
+        s.pick_layer l, mode
+    ]
+    = keep_layers l
+]
+
+# The loudness of a layer's sound along the time, in the row of its own.
+fn wave_right [int l, float y, float h] int [
+    int a = m.layers[l].asset
+    if [a lt 0 or m.layers[l].kind eq m.l_comp] [ = 0 ]
+    if [not [media.peaks a]] [
+        kit.words [tv.x_of m.layers[l].first add 8.0], y, 160.0, h, 'Reading the sound…', theme.small, 400, theme.mu, 0
+        = 0
+    ]
+    = wave_in l, [tv.x_of m.layers[l].first], [tv.x_of m.layers[l].last], [y add 3.0], [h sub 6.0], [theme.label_deep m.layers[l].tint]
+]
+# The same between two places, for the bar and for the row.
+fn wave_in [int l, float x0, float x1, float y, float h, int color] int [
+    int a = m.layers[l].asset
+    if [a lt 0 or m.layers[l].kind eq m.l_comp] [ = 0 ]
+    ptr int peaks = media.peaks a
+    if [not peaks] [ = 0 ]
+    int n = media.peak_count a
+    # Three steps apart from the layer's start, so the wave does not swim when
+    # the view moves.
+    float x = x0 add 1.0
+    if [x lt tv.x] [ x = x add [[[[tv.x sub x] div 3.0] as int] mul 3.0] ]
+    float stop = tv.least [tv.x add tv.w], [x1 sub 2.0]
+    float each = 100.0 div tv.fps []
+    float mid = y add [h div 2.0]
+    while [x lt stop] [
+        int i = [m.to_layer l, [tv.frame_at x] mul each] as int
+        int end = m.low n, [[m.to_layer l, [tv.frame_at [x add 3.0]] mul each] as int]
+        int best = 0
+        i = m.high 0, i
+        while [i lt end] [
+            if [peaks[i] gt best] [ best = peaks[i] ]
+            i = i add 1
+        ]
+        float tall = tv.largest 1.5, [best div 1000.0 mul [h sub 3.0]]
+        rve.paint_round x, [mid sub [tall div 2.0]], 2.0, tall, 1.0, color, 255
+        x = x add 3.0
+    ]
+    = 0
+]
+
+# A line from keyframe to keyframe where the row's value moves.
+fn moves_right [int l, float mid, int alpha] int [
+    if [tk.bunch_count eq 0] [ = 0 ]
+    tk.find_spans 0.0
+    int i = 0
+    while [i lt tk.span_count] [
+        float a = tv.x_of tk.spans[i].a
+        float b = tv.x_of tk.spans[i].b
+        rve.paint_round a, [mid sub 1.5], [b sub a], 3.0, 1.5, [theme.label_deep m.layers[l].tint], alpha
+        i = i add 1
+    ]
+    = 0
+]
+
+fn row_right [int r, float y, float h] int [
+    int kind = rows.list[r].kind
+    int l = rows.list[r].layer
+    if [kind eq rows.r_layer] [ = bar_right r, l, y, rows.list[r].open ]
+    if [kind eq rows.r_wave] [ = wave_right l, y, h ]
+    if [kind eq rows.r_words] [ = words_right rows.list[r].prop, y, h ]
+    if [kind eq rows.r_prop] [
+        int p = rows.list[r].prop
+        if [kit.over tv.x, y, tv.w, h] [ rve.paint_fill tv.x, y, tv.w, h, theme.s2, 70 ]
+        tk.set_of_row r
+        moves_right l, [y add [h div 2.0]], 255
+        key_row y, h, p, 12.0, [kit.mix theme.mu, theme.tx, 0.5]
+        = 0
+    ]
+    if [not rows.list[r].open] [
+        tk.set_of_row r
+        moves_right l, [y add [h div 2.0]], 110
+        key_row y, h, minus_one [], 8.0, theme.mu
+    ]
+    = 0
+]
+
+fn all_drags [] int [
+    marking.drag []
+    drag_bars []
+    drag_keys []
+    drag_box []
+    drag_row []
+    drag_part []
+    drag_whip []
+    drag_work []
+    if [kit.held [grip g_ruler]] [
+        tv.push kit.mx
+        int f = head_frame []
+        if [kit.shift] [ f = tv.round [tv.snap [tv.frame_at kit.mx]] ]
+        s.go f
+    ]
+    if [kit.let_go [grip g_swipe]] [ s.done 'Change layer', 0 ]
+    if [kit.held [grip g_split]] [ columns_w = kit.mx sub ax sub grab_split ]
+    = 0
+]
+float grab_split = 0.0
+
+fn after_menus [] int [
+    if [menus.layer_to_name ge 0] [ start_name menus.layer_to_name, minus_one [] ]
+    if [menus.part_to_name ge 0] [ start_name m.parts[menus.part_to_name].layer, menus.part_to_name ]
+    if [menus.expr_to_write ge 0] [ start_writing menus.expr_to_write ]
+    menus.layer_to_name = minus_one []
+    menus.part_to_name = minus_one []
+    menus.expr_to_write = minus_one []
+    # Slots may have gone meanwhile.
+    if [name_layer ge m.layer_count] [ name_layer = minus_one [] ]
+    if [name_part ge m.part_count] [ name_part = minus_one [] ]
+    if [rows.writing ge m.prop_count] [ rows.writing = minus_one [] ]
+    = 0
+]
+
+# Something from the project panel or the library hangs on the mouse.
+fn take_drop [float h] int [
+    if [s.drag_kind eq 0] [ = 0 ]
+    if [kit.mx lt ax or kit.mx gt [tv.x add tv.w] or kit.my lt top_y or kit.my gt [top_y add h]] [ = 0 ]
+    if [s.drag_kind eq s.drag_effect or s.drag_kind eq s.drag_preset] [
+        int r = rows.at [kit.my sub top_y add down_by]
+        if [r lt 0] [ = 0 ]
+        r = rows.of_layer rows.list[r].layer
+        rve.paint_ring [ax add 4.0], [top_y sub down_by add rows.list[r].y add 1.0], [aw sub 8.0], [rows.layer_row sub 2.0], 6.0, 1.5, theme.ac, 255
+        = s.drop_in_list rows.list[r].layer, minus_one [], minus_one []
+    ]
+    find_gap []
+    gap_mark drop_y, ax, aw
+    int frame = minus_one []
+    if [kit.mx gt tv.x] [
+        frame = m.high 0, tv.round [tv.frame_at kit.mx]
+        rve.paint_fill [tv.x_of frame sub 0.75], top_y, 1.5, h, theme.ac, 160
+    ]
+    = s.drop_in_list minus_one [], drop_at, frame
+]
+fn gap_mark [float y, float x, float w] int [ = kit.box [x add 6.0], [top_y sub down_by add y sub 1.5], [w sub 12.0], 3.0, 1.5, theme.ac ]
+
+fn wheel [float h] int [
+    if [not kit.over tv.x, top_y, tv.w, h] [ = 0 ]
+    if [kit.wheel_x ne 0.0] [ tv.scroll_by [kit.wheel_x mul 60.0] ]
+    if [kit.wheel_y eq 0.0] [ = 0 ]
+    if [kit.ctrl or kit.alt] [
+        float times = 1.0 add [tv.size kit.wheel_y mul 0.2]
+        if [kit.wheel_y lt 0.0] [ times = 1.0 div times ]
+        tv.zoom_at kit.mx, times
+        kit.wheel_y = 0.0
+        = 0
+    ]
+    if [kit.shift] [
+        tv.scroll_by [0.0 sub kit.wheel_y mul 70.0]
+        kit.wheel_y = 0.0
+    ]
+    = 0
+]
+
+pub fn draw [float x, float y, float w, float h] int [
+    if [not set_up] [
+        set_up = true
+        menus.init []
+        name_layer = minus_one []
+        name_part = minus_one []
+        rows_stop = minus_one []
+        whip_row = minus_one []
+    ]
+    kit.panel x, y, w, h
+    if [not s.has_comp []] [
+        if [kit.empty_with [kit.id tl, 150], x, y, w, h, icons.comp, 'No composition is open', 'Layers and their keyframes are here.', 'New composition'] [ menus.send 'new-comp' ]
+        = 0
+    ]
+    menus.answers []
+    if [not s.has_comp []] [ = 0 ]
+    after_menus []
+    lay_out x, w
+    ruler_h = 50.0 add marking.lane []
+    top_y = y add head_h add ruler_h
+    room_h = h sub head_h sub ruler_h sub 6.0
+    tv.begin [x add aw], [w sub aw sub 6.0]
+    tv.follow []
+    tv.snapped = false
+    rows.refresh []
+    down_by = kit.scroll_at [kit.id tl, 100]
+    all_drags []
+    rows.refresh []
+    header x, y, w
+    if [not s.has_comp []] [ = 0 ]
+    left_head x, [y add head_h], aw
+
+    float wide = w sub 4.0
+    if [s.graph] [ wide = aw ]
+    down_by = kit.scroll [kit.id tl, 100], x, top_y, wide, room_h, [rows.all add 30.0]
+    if [not s.graph] [
+        if [kit.touch [grip g_box], tv.x, top_y, tv.w, room_h] [
+            box_frame = tv.frame_at kit.mx
+            box_y = kit.my sub top_y add down_by
+        ]
+    ]
+    float bottom = tv.least [top_y add room_h], [top_y add rows.all sub down_by]
+    if [kit.touch [kit.id tl, 151], x, bottom, aw, [top_y add room_h sub bottom]] [ s.clear_selection [] ]
+    int r = rows.at down_by
+    int count = rows.row_count
+    while [r ge 0 and r lt count] [
+        float ry = top_y sub down_by add rows.list[r].y
+        if [ry gt [top_y add room_h]] [ break ]
+        float rh = rows.list[r].h
+        int kind = rows.list[r].kind
+        kit.clip x, top_y, aw, room_h
+        if [kind eq rows.r_layer] [ layer_left r, rows.list[r].layer, ry, rows.list[r].open ]
+        if [kind eq rows.r_prop] [ prop_left r, rows.list[r].prop, ry, rh, rows.list[r].depth ]
+        if [kind eq rows.r_words] [ words_left rows.list[r].prop, ry, rows.list[r].depth ]
+        if [kind eq rows.r_group or kind eq rows.r_part or kind eq rows.r_section or kind eq rows.r_wave] [ folder_left r, ry, rh ]
+        kit.unclip []
+        if [not s.graph] [
+            kit.clip [tv.x sub spill], top_y, [tv.w add spill add spill], room_h
+            row_right r, ry, rh
+            kit.unclip []
+        ]
+        r = r add 1
+    ]
+    if [count eq 0] [
+        if [[str.len rows.query] gt 0] [ kit.empty x, top_y, aw, room_h, icons.search, 'Nothing found', 'No layer or property has this name.' ]
+        else [ kit.empty x, top_y, aw, room_h, icons.comp, 'No layers yet', 'Drag something here, or pick a tool and draw.' ]
+    ]
+    if [kit.right_click x, top_y, wide, room_h] [ menus.empty_menu [] ]
+    if [kit.held [grip g_row] and tv.size kit.move_y gt 5.0] [ gap_mark drop_y, ax, aw ]
+    if [kit.held [grip g_part] and kit.moved] [ gap_mark part_y, c_name, [ax add aw sub c_name] ]
+    if [not s.graph] [
+        if [tv.snapped] [ rve.paint_fill [tv.x_of tv.snap_at sub 0.5], top_y, 1.0, room_h, theme.warn, 230 ]
+        if [kit.held [grip g_box] and kit.moved] [ paint_box [] ]
+        wheel room_h
+    ]
+    take_drop room_h
+    kit.scroll_end []
+    if [kit.pressed eq 2 and [kit.over x, top_y, w, room_h]] [ kit.hold [grip g_pan] ]
+    if [kit.held [grip g_pan] and not s.graph] [
+        kit.cursor rve.cursor_grab
+        tv.scroll_by [0.0 sub kit.dx]
+        kit.scroll_to [kit.id tl, 100], [down_by sub kit.dy]
+    ]
+    if [s.graph] [ graph.draw tv.x, top_y, tv.w, room_h ]
+    ruler [y add head_h]
+    # Over the curves, not over the buttons below them.
+    float foot = top_y add room_h
+    if [s.graph] [ foot = foot sub 38.0 ]
+    playhead_mark [y add head_h], foot
+    if [not s.graph and not tv.is_fitted []] [
+        float to = kit.bar [kit.id tl, 152], [tv.x add 4.0], [top_y add room_h sub 11.0], [tv.w sub 20.0], false, [tv.first mul tv.px], [tv.w sub [tv.margin mul 2.0]], [tv.frames [] mul tv.px]
+        if [to ne [tv.first mul tv.px]] [
+            tv.first = to div tv.px
+            tv.keep []
+        ]
+    ]
+    # Between the columns and the time.
+    float sx = x add aw sub 5.0
+    if [kit.over sx, [y add head_h], 7.0, [h sub head_h] or kit.held [grip g_split]] [
+        kit.cursor rve.cursor_ew
+        kit.box [sx add 2.0], [y add head_h add 8.0], 3.0, [h sub head_h sub 16.0], 1.5, theme.s3
+    ]
+    if [kit.touch [grip g_split], sx, [y add head_h], 7.0, [h sub head_h]] [ grab_split = kit.mx sub ax sub aw ]
+    whip_line []
+    if [rows_stop ge 0] [
+        int c = m.layers[rows_stop].asset
+        rows_stop = minus_one []
+        if [c ge 0] [ s.open_comp c ]
+    ]
+    = cells.windows []
+]
+
+fn paint_box [] int [
+    float x0 = tv.x_of box_frame
+    float y0 = box_y sub down_by add top_y
+    float left = tv.least x0, kit.mx
+    float top = tv.least y0, kit.my
+    float w = tv.size [kit.mx sub x0]
+    float h = tv.size [kit.my sub y0]
+    rve.paint_round left, top, w, h, 3.0, theme.ac, 36
+    = rve.paint_ring left, top, w, h, 3.0, 1.0, theme.ac, 220
+]

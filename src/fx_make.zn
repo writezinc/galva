@@ -1,0 +1,650 @@
+# Effects that make a picture: fills, gradients, noise and patterns.
+use './pix.zn' as pix
+use './fx_base.zn' as b
+
+# Lays the colour in b.r, b.g and b.b over a row, as much as b.k says and only
+# where the layer is. With `alone` the layer itself is not kept.
+fn blended [int mode, float under, float over] float [
+    if [mode eq 1] [ = under add over ]
+    if [mode eq 2] [ = under mul over ]
+    if [mode eq 3] [ = under add [over mul b.high [1.0 sub under], 0.0] ]
+    if [mode eq 4] [
+        if [under lt 0.5] [ = 2.0 mul under mul over ]
+        = b.high [1.0 sub [2.0 mul [1.0 sub under] mul [1.0 sub over]]], 0.0
+    ]
+    if [mode eq 5] [
+        float x = b.low under, 1.0
+        = under add [[2.0 mul over sub 1.0] mul x mul [1.0 sub x]]
+    ]
+    if [mode eq 6] [ = b.fabs [under sub over] ]
+    = over
+]
+
+pub fn paint [int img, int y, int mode, bool alone] int [
+    int w = pix.imgs[img].w
+    ptr int d = pix.imgs[img].d
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    ptr float k = b.k
+    int from = y mul w mul 4
+    int x = 0
+    while [x lt w] [
+        int i = from add [x mul 4]
+        float al = d[i add 3]
+        float part = k[x]
+        if [alone] [
+            float a = al mul part
+            d[i] = [r[x] mul a add 0.5] as int
+            d[i add 1] = [g[x] mul a add 0.5] as int
+            d[i add 2] = [u[x] mul a add 0.5] as int
+            d[i add 3] = [a add 0.5] as int
+        ] else [
+            if [part gt 0.0 and al gt 0.0] [
+                float vr = r[x]
+                float vg = g[x]
+                float vu = u[x]
+                if [mode gt 0] [
+                    float back = 1.0 div al
+                    vr = blended mode, [d[i] mul back], vr
+                    vg = blended mode, [d[i add 1] mul back], vg
+                    vu = blended mode, [d[i add 2] mul back], vu
+                ]
+                d[i] = [d[i] add [[vr mul al sub d[i]] mul part] add 0.5] as int
+                d[i add 1] = [d[i add 1] add [[vg mul al sub d[i add 1]] mul part] add 0.5] as int
+                d[i add 2] = [d[i add 2] add [[vu mul al sub d[i add 2]] mul part] add 0.5] as int
+            ]
+        ]
+        x = x add 1
+    ]
+    = 0
+]
+
+# One colour for a whole row.
+pub fn plain [int w] int [
+    float r = b.cr
+    float g = b.cg
+    float u = b.cb
+    int x = 0
+    while [x lt w] [
+        b.r[x] = r
+        b.g[x] = g
+        b.b[x] = u
+        x = x add 1
+    ]
+    = 0
+]
+
+fn level [int w, float v] int [
+    int x = 0
+    while [x lt w] [
+        b.k[x] = v
+        x = x add 1
+    ]
+    = 0
+]
+
+pub fn fill [int img] int [
+    b.color 'color'
+    float part = b.part_of 'opacity'
+    int mode = b.pick 'blend'
+    int w = pix.imgs[img].w
+    b.rows w
+    plain w
+    level w, part
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        paint img, y, mode, false
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn gradient [int img] int [
+    int kind = b.pick 'kind'
+    b.point 'start'
+    float x0 = b.px
+    float y0 = b.py
+    b.color 'start_color'
+    float r0 = b.cr
+    float g0 = b.cg
+    float u0 = b.cb
+    b.point 'end'
+    float dx = b.px sub x0
+    float dy = b.py sub y0
+    b.color 'end_color'
+    float r1 = b.cr sub r0
+    float g1 = b.cg sub g0
+    float u1 = b.cb sub u0
+    float scatter = b.part_of 'scatter'
+    float part = b.part_of 'opacity'
+    int mode = b.pick 'blend'
+    float long = b.high [dx mul dx add [dy mul dy]], 0.0001
+    float back = 1.0 div long
+    float round = b.sqrt back
+    int w = pix.imgs[img].w
+    b.rows w
+    level w, part
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        float qy = pix.imgs[img].y add y add 0.5 sub y0
+        float left = pix.imgs[img].x add 0.5 sub x0
+        ptr float r = b.r
+        ptr float g = b.g
+        ptr float u = b.b
+        int x = 0
+        while [x lt w] [
+            float qx = left add x
+            float f = 0.0
+            if [kind eq 0] [ f = [qx mul dx add [qy mul dy]] mul back ]
+            else [ f = b.sqrt [qx mul qx add [qy mul qy]] mul round ]
+            if [f lt 0.0] [ f = 0.0 ]
+            if [f gt 1.0] [ f = 1.0 ]
+            r[x] = r0 add [r1 mul f]
+            g[x] = g0 add [g1 mul f]
+            u[x] = u0 add [u1 mul f]
+            x = x add 1
+        ]
+        if [scatter gt 0.0] [
+            x = 0
+            int iy = b.round_down [[qy add y0] div b.s]
+            while [x lt w] [
+                float f = [b.random [b.round_down [[left add x add x0] div b.s]], iy, 7, 1 sub 0.5] mul scatter mul 0.5
+                r[x] = b.clamp [r[x] add [r1 mul f]], 0.0, 1.0
+                g[x] = b.clamp [g[x] add [g1 mul f]], 0.0, 1.0
+                u[x] = b.clamp [u[x] add [u1 mul f]], 0.0, 1.0
+                x = x add 1
+            ]
+        ]
+        paint img, y, mode, false
+        y = y add 1
+    ]
+    = img
+]
+
+arr float 20 spots = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+fn spot [int i, str place, str key] int [
+    b.point place
+    b.color key
+    spots[i mul 5] = b.px
+    spots[i mul 5 add 1] = b.py
+    spots[i mul 5 add 2] = b.cr
+    spots[i mul 5 add 3] = b.cg
+    spots[i mul 5 add 4] = b.cb
+    = 0
+]
+
+pub fn four_colors [int img] int [
+    spot 0, 'point_1', 'color_1'
+    spot 1, 'point_2', 'color_2'
+    spot 2, 'point_3', 'color_3'
+    spot 3, 'point_4', 'color_4'
+    float smooth = b.part_of 'smooth'
+    float part = b.part_of 'opacity'
+    int mode = b.pick 'blend'
+    float size = b.sqrt [b.lw mul b.lh]
+    float near = size mul size mul [0.002 add [0.05 mul smooth mul smooth]]
+    int w = pix.imgs[img].w
+    b.rows w
+    level w, part
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        float py = pix.imgs[img].y add y add 0.5
+        int x = 0
+        while [x lt w] [
+            float px = pix.imgs[img].x add x add 0.5
+            float r = 0.0
+            float g = 0.0
+            float u = 0.0
+            float all = 0.0
+            int i = 0
+            while [i lt 20] [
+                float dx = px sub spots[i]
+                float dy = py sub spots[i add 1]
+                float k = near div [dx mul dx add [dy mul dy] add near]
+                k = k mul k
+                r = r add [spots[i add 2] mul k]
+                g = g add [spots[i add 3] mul k]
+                u = u add [spots[i add 4] mul k]
+                all = all add k
+                i = i add 5
+            ]
+            all = 1.0 div all
+            b.r[x] = r mul all
+            b.g[x] = g mul all
+            b.b[x] = u mul all
+            x = x add 1
+        ]
+        paint img, y, mode, false
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn fractal [int img] int [
+    int kind = b.pick 'kind'
+    bool flip = b.on 'invert'
+    float contrast = b.part_of 'contrast'
+    float bright = b.part_of 'brightness'
+    float scale = b.high [b.long 'scale'], 0.01
+    float stretch = b.high [b.part_of 'stretch'], 0.01
+    float angle = b.turn 'angle'
+    b.point 'offset'
+    float ox = b.px
+    float oy = b.py
+    float waves = b.num 'complexity'
+    float keep = b.part_of 'detail'
+    float z = b.num 'evolution' div 360.0 add [b.num 'speed' mul b.seconds []]
+    int seed = b.pick 'seed'
+    b.color 'dark'
+    float r0 = b.cr
+    float g0 = b.cg
+    float u0 = b.cb
+    b.color 'light'
+    float r1 = b.cr sub r0
+    float g1 = b.cg sub g0
+    float u1 = b.cb sub u0
+    float part = b.part_of 'opacity'
+    int mode = b.pick 'blend'
+    int shape = kind
+    if [kind eq 3] [ shape = 0 ]
+    float co = b.cos angle div scale
+    float si = b.sin angle div scale
+    bool straight = b.fabs si mul scale lt 0.00001
+    int w = pix.imgs[img].w
+    b.rows w
+    ptr float n = b.k2
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        float qy = pix.imgs[img].y add y add 0.5 sub oy
+        float qx = pix.imgs[img].x add 0.5 sub ox
+        if [straight] [ b.clouds n, w, [qx mul co div stretch], [co div stretch], [qy mul co], z, waves, keep, seed, shape ]
+        else [
+            int i = 0
+            while [i lt w] [
+                float px = qx add i
+                n[i] = b.cloud [[px mul co add [qy mul si]] div stretch], [qy mul co sub [px mul si]], z, [1.0 div scale], waves, keep, seed, shape
+                i = i add 1
+            ]
+        ]
+        float base = 0.5
+        float gain = contrast mul 0.9
+        if [kind eq 1] [
+            base = 0.0
+            gain = contrast mul 1.5 div b.cloud_sum
+        ]
+        if [kind eq 2] [
+            base = 0.5 sub [contrast mul 1.35]
+            gain = contrast mul 1.9 div b.cloud_sum
+        ]
+        int x = 0
+        while [x lt w] [
+            float v = n[x]
+            if [kind eq 3] [ v = b.sin [v mul 9.0 add [[qx add x] mul co mul 3.0]] mul 0.5 ]
+            v = v mul gain add base add bright
+            if [v lt 0.0] [ v = 0.0 ]
+            if [v gt 1.0] [ v = 1.0 ]
+            if [flip] [ v = 1.0 sub v ]
+            b.r[x] = r0 add [r1 mul v]
+            b.g[x] = g0 add [g1 mul v]
+            b.b[x] = u0 add [u1 mul v]
+            b.k[x] = part
+            x = x add 1
+        ]
+        paint img, y, mode, false
+        y = y add 1
+    ]
+    = img
+]
+
+# How much of the pixel around x lies in bars of the width `bar`, one each
+# `step`. Exact for any size, so fine patterns turn into an even grey.
+pub fn bars [float x, float step, float bar, float wide] float [
+    float a = [x sub [wide mul 0.5]] div step
+    float c = [x add [wide mul 0.5]] div step
+    float share = bar div step
+    float fa = b.floor a
+    float fc = b.floor c
+    float ia = fa mul share add b.low [a sub fa], share
+    float ic = fc mul share add b.low [c sub fc], share
+    = b.clamp [[ic sub ia] mul step div wide], 0.0, 1.0
+]
+
+# Checkerboard, grid and stripes are bars in one or two directions.
+fn pattern [int img, int kind, float cx, float cy, float w1, float h1, float line, float angle, float offset, float soft, float part, int mode, bool alone] int [
+    float co = b.cos angle
+    float si = b.sin angle
+    float wide = b.fabs co add b.fabs si
+    int w = pix.imgs[img].w
+    b.rows w
+    plain w
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        float qy = pix.imgs[img].y add y add 0.5 sub cy
+        float left = pix.imgs[img].x add 0.5 sub cx
+        int x = 0
+        while [x lt w] [
+            float qx = left add x
+            float u = qx mul co add [qy mul si]
+            float v = qy mul co sub [qx mul si]
+            float k = 0.0
+            if [kind eq 0] [
+                float a = bars u, [w1 mul 2.0], w1, wide
+                float c = bars v, [h1 mul 2.0], h1, wide
+                k = a mul c add [[1.0 sub a] mul [1.0 sub c]]
+            ]
+            if [kind eq 1] [
+                float a = bars [u add [line mul 0.5]], w1, line, wide
+                float c = bars [v add [line mul 0.5]], h1, line, wide
+                k = 1.0 sub [[1.0 sub a] mul [1.0 sub c]]
+            ]
+            if [kind eq 2] [ k = bars [u sub offset], w1, line, [wide add [soft mul w1]] ]
+            b.k[x] = k mul part
+            x = x add 1
+        ]
+        paint img, y, mode, alone
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn checkerboard [int img] int [
+    b.point 'anchor'
+    float w = b.high [b.long 'width'], 0.02
+    float h = b.high [b.long 'height'], 0.02
+    float angle = b.turn 'angle'
+    b.color 'color'
+    float part = b.part_of 'opacity'
+    int mode = b.pick 'blend'
+    = pattern img, 0, b.px, b.py, w, h, 0.0, angle, 0.0, 0.0, part, mode, [not b.on 'layer']
+]
+
+pub fn grid [int img] int [
+    b.point 'anchor'
+    float w = b.high [b.long 'width'], 0.02
+    float h = b.high [b.long 'height'], 0.02
+    float line = b.long 'line'
+    float angle = b.turn 'angle'
+    b.color 'color'
+    float part = b.part_of 'opacity'
+    int mode = b.pick 'blend'
+    = pattern img, 1, b.px, b.py, w, h, line, angle, 0.0, 0.0, part, mode, [not b.on 'layer']
+]
+
+pub fn stripes [int img] int [
+    float w = b.high [b.long 'width'], 0.02
+    float line = w mul b.part_of 'share'
+    float angle = b.turn 'angle'
+    float offset = w mul [b.part_of 'offset' add [b.num 'speed' mul b.seconds []]]
+    float soft = b.part_of 'softness'
+    b.color 'color'
+    float part = b.part_of 'opacity'
+    int mode = b.pick 'blend'
+    = pattern img, 2, 0.0, 0.0, w, w, line, angle, offset, soft, part, mode, [not b.on 'layer']
+]
+
+pub fn scanlines [int img] int [
+    float w = b.high [b.long 'spacing'], 0.02
+    float part = b.part_of 'opacity'
+    float line = w mul b.part_of 'share'
+    float soft = b.part_of 'softness'
+    float offset = w mul b.num 'speed' mul b.seconds []
+    b.color 'color'
+    = pattern img, 2, 0.0, 0.0, w, w, line, [b.pi div 2.0], offset, [soft mul 0.6], part, 0, false
+]
+
+pub fn circle [int img] int [
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    float radius = b.long 'radius'
+    float line = b.long 'line' mul 0.5
+    float soft = b.high [b.long 'feather'], 1.0
+    b.color 'color'
+    float part = b.part_of 'opacity'
+    int mode = b.pick 'blend'
+    bool alone = not b.on 'layer'
+    int w = pix.imgs[img].w
+    b.rows w
+    plain w
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        float dy = pix.imgs[img].y add y add 0.5 sub cy
+        int x = 0
+        while [x lt w] [
+            float dx = pix.imgs[img].x add x add 0.5 sub cx
+            float d = b.sqrt [dx mul dx add [dy mul dy]] sub radius
+            if [line gt 0.0] [ d = b.fabs d sub line ]
+            b.k[x] = part mul b.clamp [0.5 sub [d div soft]], 0.0, 1.0
+            x = x add 1
+        ]
+        paint img, y, mode, alone
+        y = y add 1
+    ]
+    = img
+]
+
+# Particles. Nothing is remembered between frames: each one's path follows
+# from its number and its age.
+
+fn dot [int img, float px, float py, float size, int shape, float angle, float turn, float r, float g, float u, float part, bool shine] int [
+    float far = size mul 1.5 add 1.5
+    if [shape eq 1] [ far = size mul 2.4 add 1.5 ]
+    if [px lt [0.0 sub 1000000.0] or px gt 1000000.0 or py lt [0.0 sub 1000000.0] or py gt 1000000.0] [ = 0 ]
+    int ox = pix.imgs[img].x
+    int oy = pix.imgs[img].y
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int x0 = b.round_down [px sub far] sub ox
+    int y0 = b.round_down [py sub far] sub oy
+    int x1 = b.round_down [px add far] add 1 sub ox
+    int y1 = b.round_down [py add far] add 1 sub oy
+    if [x0 lt 0] [ x0 = 0 ]
+    if [y0 lt 0] [ y0 = 0 ]
+    if [x1 gt w] [ x1 = w ]
+    if [y1 gt h] [ y1 = h ]
+    float co = b.cos angle
+    float si = b.sin angle
+    # sizes below a pixel get fainter instead
+    float faint = 1.0
+    if [size lt 0.6] [
+        faint = size mul size div 0.36
+        size = 0.6
+    ]
+    part = part mul faint
+    ptr int d = pix.imgs[img].d
+    int y = y0
+    while [y lt y1] [
+        int x = x0
+        while [x lt x1] [
+            float dx = ox add x add 0.5 sub px
+            float dy = oy add y add 0.5 sub py
+            float a = dx mul co add [dy mul si]
+            float c = dy mul co sub [dx mul si]
+            float k = 0.0
+            if [shape eq 0] [ k = size add 0.5 sub b.sqrt [dx mul dx add [dy mul dy]] ]
+            if [shape eq 1] [
+                float q = 1.0 sub [[dx mul dx add [dy mul dy]] div [size mul size mul 5.8]]
+                if [q gt 0.0] [ k = q mul q mul q ]
+            ]
+            if [shape eq 2] [ k = b.clamp [size add 0.5 sub b.fabs a], 0.0, 1.0 mul b.clamp [size add 0.5 sub b.fabs c], 0.0, 1.0 ]
+            if [shape eq 3] [
+                float v = b.atan2 [0.0 sub a], c div b.tau mul 5.0
+                v = b.fabs [v sub b.floor v sub 0.5] mul b.tau div 5.0
+                float q = b.sqrt [a mul a add [c mul c]]
+                float e = q mul b.cos v
+                float f = q mul b.sin v
+                k = [size mul 1.3 sub e sub [f mul 1.45]] mul 0.57 add 0.5
+            ]
+            if [shape eq 4] [ k = b.clamp [size mul 0.13 add 0.9 sub b.fabs c], 0.0, 1.0 mul b.clamp [size mul 1.2 add 0.5 sub b.fabs a], 0.0, 1.0 ]
+            if [shape eq 5] [
+                float flat = b.fabs [b.cos turn] mul size add 0.4
+                k = b.clamp [size mul 0.62 add 0.5 sub b.fabs a], 0.0, 1.0 mul b.clamp [flat add 0.5 sub b.fabs c], 0.0, 1.0
+            ]
+            if [shape eq 6] [ k = 1.0 sub [b.sqrt [dx mul dx add [dy mul dy]] div [size mul 1.3]] mul 1.6 ]
+            if [k gt 0.0] [
+                if [k gt 1.0] [ k = 1.0 ]
+                k = k mul part
+                int i = [y mul w add x] mul 4
+                float rest = 1.0 sub k
+                float under = rest
+                if [shine] [ under = 1.0 ]
+                float v = 8192.0 mul k
+                d[i] = m_low [d[i] mul under add [r mul v]]
+                d[i add 1] = m_low [d[i add 1] mul under add [g mul v]]
+                d[i add 2] = m_low [d[i add 2] mul under add [u mul v]]
+                d[i add 3] = [d[i add 3] mul rest add v add 0.5] as int
+            ]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = 0
+]
+
+fn m_low [float v] int [
+    if [v gt b.cap] [ = b.cap ]
+    = [v add 0.5] as int
+]
+
+arr float 9 inks = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+fn ink [int i, str key] int [
+    b.color key
+    inks[i mul 3] = b.cr
+    inks[i mul 3 add 1] = b.cg
+    inks[i mul 3 add 2] = b.cb
+    = 0
+]
+
+pub fn particles [int img] int [
+    float at = b.seconds []
+    b.point 'center'
+    float ex = b.px
+    float ey = b.py
+    float area_w = b.long 'area_w'
+    float area_h = b.long 'area_h'
+    float rate = b.num 'rate'
+    float life = b.high [b.num 'life'], 0.02
+    float before = b.num 'before'
+    float direction = b.turn 'direction'
+    float spread = b.turn 'spread'
+    float speed = b.long 'speed'
+    float speed_random = b.part_of 'speed_random'
+    float gravity = b.long 'gravity'
+    float drag = b.num 'drag'
+    float swirl = b.long 'swirl'
+    int shape = b.pick 'shape'
+    float size = b.long 'size' mul 0.5
+    float size_random = b.part_of 'size_random'
+    float size_end = b.part_of 'size_end'
+    float spin = b.turn 'spin'
+    ink 0, 'color_1'
+    ink 1, 'color_2'
+    ink 2, 'color_3'
+    bool mixed = b.pick 'color_by' eq 1
+    float opacity = b.part_of 'opacity'
+    float fade = b.part_of 'fade'
+    bool shine = b.pick 'blend' eq 1
+    int seed = b.pick 'seed'
+    bool keep = b.on 'layer'
+    img = b.cover img
+    if [not keep] [ pix.wipe img ]
+    if [rate lt 0.001] [ = img ]
+    # never more than this many at once
+    if [rate mul life gt 30000.0] [ rate = 30000.0 div life ]
+    int first = b.round_down [[at sub life] mul rate]
+    int last = b.round_down [at mul rate]
+    int least = b.round_down [0.0 sub [before mul rate]]
+    if [first lt least] [ first = least ]
+    int i = first
+    while [i le last] [
+        float born = [i add b.random i, 0, 1, seed] div rate
+        float age = at sub born
+        float mine = life mul [1.0 sub [0.35 mul b.random i, 0, 2, seed]]
+        if [age ge 0.0 and age lt mine] [
+            float u = age div mine
+            float way = direction add [[b.random i, 0, 3, seed sub 0.5] mul spread]
+            float v = speed mul [1.0 sub [speed_random mul b.random i, 0, 4, seed]]
+            float slow = age
+            float fall = age mul age mul 0.5
+            if [drag gt 0.001] [
+                slow = [1.0 sub b.exp [0.0 sub [drag mul age]]] div drag
+                fall = [age sub slow] div drag
+            ]
+            float dx = b.sin way
+            float dy = 0.0 sub b.cos way
+            float x = ex add [[b.random i, 0, 5, seed sub 0.5] mul area_w] add [dx mul v mul slow]
+            float y = ey add [[b.random i, 0, 6, seed sub 0.5] mul area_h] add [dy mul v mul slow] add [gravity mul fall]
+            if [swirl gt 0.0] [
+                float grown = b.low [age mul 1.5], 1.0 mul swirl
+                x = x add [grown mul b.noise [i mul 0.731], [age mul 0.7], 0.5, seed]
+                y = y add [grown mul b.noise [i mul 0.731], [age mul 0.7], 9.5, seed]
+            ]
+            float mass = size mul [1.0 sub [size_random mul b.random i, 0, 7, seed]] mul b.mix 1.0, size_end, u
+            float angle = b.random i, 0, 8, seed mul b.tau add [spin mul age mul [b.random i, 0, 9, seed mul 2.0 sub 1.0]]
+            float tumble = angle mul 1.7 add [age mul 5.0]
+            if [shape eq 4] [ angle = b.atan2 [dy mul v mul b.exp [0.0 sub [drag mul age]] add [gravity mul slow]], [dx mul v mul b.exp [0.0 sub [drag mul age]]] ]
+            float at_ink = u mul 2.0
+            if [mixed] [ at_ink = b.floor [b.random i, 0, 10, seed mul 2.999] ]
+            int c = [b.low [b.floor at_ink], 1.0] as int
+            float f = at_ink sub c
+            c = c mul 3
+            float light = 1.0
+            if [shape eq 5] [ light = 0.72 add [0.28 mul b.fabs [b.sin [tumble mul 0.5]]] ]
+            float r = b.mix inks[c], inks[c add 3], f mul light
+            float g = b.mix inks[c add 1], inks[c add 4], f mul light
+            float bl = b.mix inks[c add 2], inks[c add 5], f mul light
+            float seen = opacity mul b.low [age mul 12.0], 1.0 mul b.low [[mine sub age] mul 8.0], 1.0
+            seen = seen mul b.mix 1.0, [1.0 sub u], fade
+            dot img, x, y, mass, shape, angle, tumble, r, g, bl, seen, shine
+        ]
+        i = i add 1
+    ]
+    = img
+]
+
+# Flying towards the viewer through endless stars.
+pub fn stars [int img] int [
+    int count = b.pick 'count'
+    float travel = b.num 'speed' mul b.seconds []
+    float speed = b.num 'speed'
+    float size = b.long 'size' mul 0.5
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    float streak = b.part_of 'streak'
+    b.color 'color'
+    float cr = b.cr
+    float cg = b.cg
+    float cu = b.cb
+    float vary = b.part_of 'variation'
+    int seed = b.pick 'seed'
+    bool keep = b.on 'layer'
+    img = b.cover img
+    if [not keep] [ pix.wipe img ]
+    float wide = b.high b.lw, b.lh mul 0.75
+    int i = 0
+    while [i lt count] [
+        float z = b.random i, 1, 1, seed sub travel
+        float turn = b.floor z
+        z = z sub turn
+        int again = b.round_down turn
+        float ax = [b.random i, again, 2, seed sub 0.5] mul 2.0 mul wide
+        float ay = [b.random i, again, 3, seed sub 0.5] mul 2.0 mul wide
+        float near = 1.0 div [z mul 1.5 add 0.08]
+        float x = cx add [ax mul near]
+        float y = cy add [ay mul near]
+        float bright = b.low [[1.0 sub z] mul 2.5], 1.0 mul b.low [z mul 12.0], 1.0
+        float warm = [b.random i, again, 4, seed sub 0.5] mul vary
+        float r = cr mul [1.0 add warm]
+        float u = cu mul [1.0 sub warm]
+        float mass = size mul b.low near, 4.0 mul 0.3 mul [0.4 add b.random i, again, 5, seed]
+        dot img, x, y, mass, 1, 0.0, 0.0, r, cg, u, bright, true
+        dot img, x, y, [mass mul 0.5], 0, 0.0, 0.0, 1.0, 1.0, 1.0, bright, true
+        float long = b.sqrt [[x sub cx] mul [x sub cx] add [[y sub cy] mul [y sub cy]]] mul streak mul b.fabs speed mul near mul 0.12
+        if [long gt 1.0] [ dot img, x, y, long, 4, [b.atan2 [y sub cy], [x sub cx]], 0.0, r, cg, u, [bright mul 0.5], true ]
+        i = i add 1
+    ]
+    = img
+]

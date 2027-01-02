@@ -1,0 +1,353 @@
+# Finished frames made small, without losing anything, and quick to open again.
+#
+# A frame is a line of 32-bit pixels, taken sixteen at a time. Such a block is
+# the same as the one above it, or one colour, or its values lie close together
+# and only the differences are written down, or it is copied as it is. Drawings
+# shrink to a few hundredths and grainy film to about half.
+#
+# Every step begins with a word that says what follows in its two upper bits:
+#   0  so many blocks like those a row above
+#   1  so many blocks of the colour in the next word
+#   2  one block of differences: how many bits each value has, then what they
+#      are added to, then sixteen times the values
+#   3  so many blocks as they are
+# Green is written down as itself, red and blue as their distance to it. When 15
+# is given for alpha, the block has few colours, as at the edge of a letter:
+# they follow, then which of them every pixel has.
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+use './shared.zn' as sh
+
+# The kinds 1, 2 and 3 in the two upper bits.
+int low_30 = 1073741823
+
+fn bits_for [int range] int [
+    int n = 0
+    while [range gt 0] [
+        range = range shr 1
+        n = n add 1
+    ]
+    = n
+]
+
+# The colours of a block, up to eight, and which one each pixel has.
+ptr int few = null
+int few_count = 0
+int which = 0
+int which_more = 0
+fn few_colors [ptr int from, int at] bool [
+    if [not few] [ few = sys.alloc 8 ]
+    few_count = 0
+    which = 0
+    which_more = 0
+    int k = 0
+    while [k lt 16] [
+        int p = from[at add k]
+        int i = few_count sub 1
+        while [i ge 0 and few[i band 7] ne p] [ i = i sub 1 ]
+        if [i lt 0] [
+            if [few_count eq 8] [ = false ]
+            few[few_count] = p
+            i = few_count
+            few_count = few_count add 1
+        ]
+        if [k lt 8] [ which = which bor [i shl [k mul 4]] ]
+        else [ which_more = which_more bor [i shl [[k sub 8] mul 4]] ]
+        k = k add 1
+    ]
+    = true
+]
+
+# Packs n pixels of rows of w. Returns the words written, or 0 when they do not
+# get by with `room` words.
+pub fn pack [ptr int from, int w, int n, ptr int to, int room] int [
+    if [w lt 16 or n lt 16] [ = 0 ]
+    int blocks = n div 16
+    int out = 0
+    # The step being written, and how many blocks are in it.
+    int kind = 0 sub 1
+    int head = 0
+    int run = 0
+    int color = 0
+    int b = 0
+    while [b lt blocks] [
+        int at = b mul 16
+        int next = 2
+        int first = from[at]
+        int k = 1
+        # One colour?
+        while [k lt 16 and from[at add k] eq first] [ k = k add 1 ]
+        if [k eq 16] [ next = 1 ]
+        if [at ge w] [
+            int up = at sub w
+            if [from[up] eq first] [
+                k = 1
+                while [k lt 16 and from[at add k] eq from[up add k]] [ k = k add 1 ]
+                if [k eq 16] [ next = 0 ]
+            ]
+        ]
+        if [out add 40 gt room] [ = 0 ]
+        # A run of one colour goes on rather than looking up.
+        if [kind eq 1 and next ne 2 and first eq color] [ if [from[at add 15] eq color] [
+            k = 1
+            while [k lt 15 and from[at add k] eq color] [ k = k add 1 ]
+            if [k eq 15] [ next = 1 ]
+        ] ]
+        if [next eq 0 and kind eq 0] [
+            run = run add 1
+            to[head] = run
+            b = b add 1
+            continue
+        ]
+        if [next eq 1 and kind eq 1 and first eq color] [
+            run = run add 1
+            to[head] = run bor [1 shl 30]
+            b = b add 1
+            continue
+        ]
+        if [next lt 2] [
+            kind = next
+            head = out
+            run = 1
+            out = out add 1
+            to[head] = 1
+            if [next eq 1] [
+                to[head] = 1 bor [1 shl 30]
+                to[out] = first
+                out = out add 1
+                color = first
+            ]
+            b = b add 1
+            continue
+        ]
+        # The least and the most of each value.
+        int a0 = 255
+        int a1 = 0
+        int g0 = 255
+        int g1 = 0
+        int r0 = 512
+        int r1 = 0
+        int b0 = 512
+        int b1 = 0
+        k = 0
+        while [k lt 16] [
+            int p = from[at add k]
+            int a = [p shr 24] band 255
+            int g = [p shr 8] band 255
+            int r = [[p shr 16] band 255] sub g add 255
+            int c = [p band 255] sub g add 255
+            if [a lt a0] [ a0 = a ]
+            if [a gt a1] [ a1 = a ]
+            if [g lt g0] [ g0 = g ]
+            if [g gt g1] [ g1 = g ]
+            if [r lt r0] [ r0 = r ]
+            if [r gt r1] [ r1 = r ]
+            if [c lt b0] [ b0 = c ]
+            if [c gt b1] [ b1 = c ]
+            k = k add 1
+        ]
+        int na = bits_for [a1 sub a0]
+        int ng = bits_for [g1 sub g0]
+        int nr = bits_for [r1 sub r0]
+        int nb = bits_for [b1 sub b0]
+        int each = na add ng add nr add nb
+        # Four colours need two bits a pixel, eight take four.
+        if [each gt 5] [ if [[few_colors from, at]] [
+            int cost = few_count add 2
+            if [few_count gt 4] [ cost = few_count add 3 ]
+            if [cost lt 2 add [each div 2]] [
+                kind = 2
+                to[out] = [1 shl 31] bor [15 shl 26] bor few_count
+                out = out add 1
+                k = 0
+                while [k lt few_count] [
+                    to[out add k] = few[k]
+                    k = k add 1
+                ]
+                out = out add few_count
+                if [few_count gt 4] [
+                    to[out] = which
+                    to[out add 1] = which_more
+                    out = out add 2
+                ] else [
+                    int all = 0
+                    k = 0
+                    while [k lt 8] [
+                        all = all bor [[[which shr [k mul 4]] band 3] shl [k mul 2]]
+                        all = all bor [[[which_more shr [k mul 4]] band 3] shl [k mul 2 add 16]]
+                        k = k add 1
+                    ]
+                    to[out] = all
+                    out = out add 1
+                ]
+                b = b add 1
+                continue
+            ]
+        ] ]
+        if [each le 26] [
+            kind = 2
+            to[out] = [1 shl 31] bor [na shl 26] bor [ng shl 22] bor [nr shl 18] bor [nb shl 14] bor r0
+            to[out add 1] = [a0 shl 24] bor [g0 shl 16] bor b0
+            out = out add 2
+            int store = 0
+            int have = 0
+            k = 0
+            while [k lt 16 and each gt 0] [
+                int p = from[at add k]
+                int g = [p shr 8] band 255
+                int v = [[p shr 24] band 255] sub a0
+                v = [v shl ng] bor [g sub g0]
+                v = [v shl nr] bor [[[p shr 16] band 255] sub g add 255 sub r0]
+                v = [v shl nb] bor [[p band 255] sub g add 255 sub b0]
+                store = store bor [v shl have]
+                have = have add each
+                if [have ge 32] [
+                    to[out] = store
+                    out = out add 1
+                    have = have sub 32
+                    store = 0
+                    if [have gt 0] [ store = v shr [each sub have] ]
+                ]
+                k = k add 1
+            ]
+            if [have gt 0] [
+                to[out] = store
+                out = out add 1
+            ]
+            b = b add 1
+            continue
+        ]
+        if [kind ne 3] [
+            kind = 3
+            head = out
+            run = 0
+            out = out add 1
+        ]
+        run = run add 1
+        to[head] = run bor [1 shl 31] bor [1 shl 30]
+        k = 0
+        while [k lt 16] [
+            to[out add k] = from[at add k]
+            k = k add 1
+        ]
+        out = out add 16
+        b = b add 1
+    ]
+    # The last few pixels, less than a block.
+    int i = blocks mul 16
+    if [out add 16 gt room] [ = 0 ]
+    while [i lt n] [
+        to[out] = from[i]
+        out = out add 1
+        i = i add 1
+    ]
+    = out
+]
+
+# The n pixels again.
+pub fn unpack [ptr int from, ptr int to, int w, int n] int [
+    int end = n div 16 mul 16
+    int at = 0
+    int in = 0
+    while [at lt end] [
+        int word = from[in]
+        in = in add 1
+        int kind = [word shr 30] band 3
+        if [kind eq 0] [
+            int left = [word band low_30] mul 16
+            while [left gt 0] [
+                int part = left
+                if [part gt w] [ part = w ]
+                memcpy [sh.at to, at], [sh.at to, [at sub w]], [part mul 4]
+                at = at add part
+                left = left sub part
+            ]
+            continue
+        ]
+        if [kind eq 1] [
+            int stop = at add [[word band low_30] mul 16]
+            int color = from[in]
+            in = in add 1
+            while [at lt stop] [
+                to[at] = color
+                at = at add 1
+            ]
+            continue
+        ]
+        if [kind eq 3] [
+            int many = [word band low_30] mul 16
+            memcpy [sh.at to, at], [sh.at from, in], [many mul 4]
+            at = at add many
+            in = in add many
+            continue
+        ]
+        int na = [word shr 26] band 15
+        if [na eq 15] [
+            int many = word band 15
+            int all = from[in add many]
+            int k = 0
+            if [many le 4] [
+                while [k lt 16] [
+                    to[at add k] = from[in add [[all shr [k mul 2]] band 3]]
+                    k = k add 1
+                ]
+                in = in add many add 1
+            ] else [
+                int rest = from[in add many add 1]
+                while [k lt 8] [
+                    to[at add k] = from[in add [[all shr [k mul 4]] band 7]]
+                    to[at add k add 8] = from[in add [[rest shr [k mul 4]] band 7]]
+                    k = k add 1
+                ]
+                in = in add many add 2
+            ]
+            at = at add 16
+            continue
+        ]
+        int ng = [word shr 22] band 15
+        int nr = [word shr 18] band 15
+        int nb = [word shr 14] band 15
+        int r0 = [word band 16383] sub 255
+        word = from[in]
+        in = in add 1
+        int a0 = [word shr 24] band 255
+        int g0 = [word shr 16] band 255
+        int b0 = [word band 65535] sub 255
+        int each = na add ng add nr add nb
+        int mask_b = [1 shl nb] sub 1
+        int mask_r = [1 shl nr] sub 1
+        int mask_g = [1 shl ng] sub 1
+        int mask_a = [1 shl na] sub 1
+        int at_g = nb add nr
+        int at_a = at_g add ng
+        int all = [1 shl each] sub 1
+        int stop = at add 16
+        int bit = 0
+        while [at lt stop] [
+            int v = 0
+            if [each gt 0] [
+                int sub_bit = bit band 31
+                int place = in add [bit shr 5]
+                v = from[place] shr sub_bit
+                if [sub_bit gt 0] [
+                    # `shr` fills up with the sign.
+                    v = v band [[1 shl [32 sub sub_bit]] sub 1]
+                    if [sub_bit add each gt 32] [ v = v bor [from[place add 1] shl [32 sub sub_bit]] ]
+                ]
+                v = v band all
+            ]
+            int g = g0 add [[v shr at_g] band mask_g]
+            int r = r0 add g add [[v shr nb] band mask_r]
+            int c = b0 add g add [v band mask_b]
+            to[at] = [[a0 add [[v shr at_a] band mask_a]] shl 24] bor [r shl 16] bor [g shl 8] bor c
+            bit = bit add each
+            at = at add 1
+        ]
+        in = in add [[each mul 16 add 31] shr 5]
+    ]
+    while [at lt n] [
+        to[at] = from[in]
+        in = in add 1
+        at = at add 1
+    ]
+    = in
+]

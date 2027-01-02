@@ -1,0 +1,249 @@
+# Following a piece of a picture, against movements that are known exactly.
+use '../src/finder.zn' as finder
+link 'm'
+extern fn sin [float x] float
+extern fn cos [float x] float
+extern fn sqrt [float x] float
+extern fn floor [float x] float
+
+int bad = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+
+int w = 240
+int h = 200
+ptr int px = null
+
+fn hash [int x, int y] float [
+    int n = [x mul 374761393] add [y mul 668265263]
+    n = [n bxor [[n shr 13] band 524287]] mul 1274126177
+    = [[n bxor [[n shr 16] band 65535]] band 1023] div 1023.0
+]
+# Soft blotches, about six pixels each.
+fn blotches [float x, float y] float [
+    x = x div 6.0
+    y = y div 6.0
+    int ix = [floor x] as int
+    int iy = [floor y] as int
+    float u = x sub floor x
+    float v = y sub floor y
+    u = u mul u mul [3.0 sub [2.0 mul u]]
+    v = v mul v mul [3.0 sub [2.0 mul v]]
+    float a = [hash ix, iy] mul [1.0 sub u] add [[hash [ix add 1], iy] mul u]
+    float b = [hash ix, [iy add 1]] mul [1.0 sub u] add [[hash [ix add 1], [iy add 1]] mul u]
+    = a mul [1.0 sub v] add [b mul v]
+]
+
+# Where the thing is, how it is turned and how large it is.
+float at_x = 0.0
+float at_y = 0.0
+float turn = 0.0
+float grown = 1.0
+float bright = 1.0
+float raised = 0.0
+float noise = 0.0
+# 0 the whole picture moves, 1 a disc in front of a still ground, 2 a second
+# disc like it stands near by, 3 a dark bar is in front of it, 4 all one colour,
+# 5 only an edge.
+int scene = 0
+int seed = 1
+
+fn seen [float x, float y] float [
+    if [scene eq 4] [ = 0.4 ]
+    if [scene eq 5] [
+        if [x gt at_x add 0.5] [ = 0.9 ]
+        if [x lt at_x sub 0.5] [ = 0.1 ]
+        = 0.1 add [0.8 mul [x sub at_x add 0.5]]
+    ]
+    float dx = x sub at_x
+    float dy = y sub at_y
+    float u = [[dx mul cos turn] add [dy mul sin turn]] div grown
+    float v = [[dy mul cos turn] sub [dx mul sin turn]] div grown
+    if [scene eq 3 and dx gt 0.0 sub 40.0 and dx lt 40.0] [ = 0.05 ]
+    if [scene ge 1 and [u mul u add [v mul v]] gt 700.0] [
+        if [scene eq 2] [
+            u = x sub 175.0
+            v = y sub 100.0
+            if [u mul u add [v mul v] lt 700.0] [ = 0.15 add [0.7 mul [blotches [u add 306.0], [v add 300.0]]] ]
+        ]
+        = 0.3 add [0.25 mul [blotches [x add 900.0], [y add 77.0]]]
+    ]
+    = blotches [u add 300.0], [v add 300.0]
+]
+
+fn paint [] int [
+    int y = 0
+    while [y lt h] [
+        int x = 0
+        while [x lt w] [
+            float all = 0.0
+            int i = 0
+            while [i lt 4] [
+                all = all add [seen [x add 0.25 add [[i mod 2] mul 0.5]], [y add 0.25 add [[i div 2] mul 0.5]]]
+                i = i add 1
+            ]
+            all = all div 4.0 mul bright add raised
+            if [noise gt 0.0] [
+                seed = seed add 1
+                all = all add [[[hash seed, x] sub 0.5] mul noise]
+            ]
+            int c = [all mul 8192.0] as int
+            int at = [y mul w add x] mul 4
+            px[at] = c
+            px[at add 1] = c
+            px[at add 2] = c
+            px[at add 3] = 8192
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = 0
+]
+fn look [float x, float y, float reach] int [
+    paint []
+    int far = [finder.margin piece_wide, reach] as int
+    int x0 = [x as int] sub far
+    int y0 = [y as int] sub far
+    = finder.show 0, x0, y0, [far mul 2 add 1], [far mul 2 add 1], px, 0, 0, w, h, 0
+]
+
+float piece_wide = 30.0
+float worst = 0.0
+float total = 0.0
+int frames = 0
+fn reset [int kind] int [
+    scene = kind
+    turn = 0.0
+    grown = 1.0
+    bright = 1.0
+    raised = 0.0
+    noise = 0.0
+    at_x = 100.0
+    at_y = 90.0
+    worst = 0.0
+    total = 0.0
+    frames = 0
+    = 0
+]
+fn start [float wide, bool turns] int [
+    piece_wide = wide
+    look at_x, at_y, 60.0
+    = finder.begin 0, at_x, at_y, wide, turns
+]
+# One frame later; starts to look where it was last.
+fn step [float x, float y, float reach] bool [
+    look x, y, reach
+    if [not [finder.follow 0, x, y, reach, 0.6]] [ = false ]
+    float dx = finder.found_x sub at_x
+    float dy = finder.found_y sub at_y
+    float off = sqrt [[dx mul dx] add [dy mul dy]]
+    if [off gt worst] [ worst = off ]
+    total = total add off
+    frames = frames add 1
+    = true
+]
+fn say [str what, float most] int [
+    int a = [worst mul 1000.0] as int
+    int b = [total mul 1000.0 div frames] as int
+    if [frames eq 0 or worst gt most] [
+        io.print 'FAIL [what]: worst [a], mean [b] thousandths of a pixel in [frames] frames'
+        bad = bad add 1
+    ]
+    = 0
+]
+
+fn moving [int kind, float wide, bool turns, float speed, str what, float most] int [
+    float x = finder.found_x
+    float y = 0.0
+    start wide, turns
+    x = at_x
+    y = at_y
+    int i = 1
+    bool all = true
+    while [i le 24] [
+        if [kind eq 0] [
+            at_x = 100.0 add [speed mul i]
+            at_y = 90.0 add [speed mul 0.37 mul i]
+        ]
+        if [kind eq 1] [
+            turn = 0.02 mul i
+            grown = 1.0 add [0.015 mul i]
+        ]
+        if [kind eq 2] [
+            at_x = 100.0 add [20.0 mul sin [i mul 0.45]]
+            at_y = 90.0 add [14.0 mul sin [i mul 0.3]]
+            bright = 1.0 sub [0.02 mul i]
+            raised = 0.01 mul i
+        ]
+        if [step x, y, 30.0] [
+            x = finder.found_x
+            y = finder.found_y
+        ] else [ all = false ]
+        i = i add 1
+    ]
+    if [not all] [ check false, what ]
+    = say what, most
+]
+
+fn main [] int [
+    px = sys.alloc [w mul h mul 4]
+    reset 0
+    moving 0, 30.0, true, 0.23, 'slow', 0.06
+    reset 0
+    moving 0, 30.0, false, 0.23, 'slow, place only', 0.06
+    reset 0
+    moving 0, 80.0, true, 2.61, 'a large piece', 0.06
+    reset 0
+    moving 0, 12.0, true, 1.13, 'a small piece', 0.12
+    reset 0
+    noise = 0.12
+    moving 0, 36.0, true, 1.07, 'with noise', 0.2
+    reset 0
+    moving 1, 40.0, true, 0.0, 'turning and growing', 0.15
+    reset 0
+    moving 2, 36.0, true, 0.0, 'getting darker', 0.1
+    reset 1
+    moving 0, 34.0, true, 3.4, 'in front of something else', 0.12
+    # Another one just like it does not draw it away.
+    reset 2
+    at_x = 70.0
+    at_y = 100.0
+    start 34.0, true
+    float x = at_x
+    int i = 0
+    while [i lt 10] [
+        at_x = at_x add 2.5
+        check [step x, 100.0, 40.0], 'still there'
+        x = finder.found_x
+        i = i add 1
+    ]
+    say 'beside another', 0.15
+    # Something comes in front, and goes.
+    reset 0
+    start 30.0, true
+    at_x = 101.5
+    check [step 100.0, 90.0, 20.0], 'before'
+    scene = 3
+    at_x = 103.0
+    check [not [step 101.5, 90.0, 20.0]], 'hidden'
+    at_x = 104.5
+    check [not [step 101.5, 90.0, 20.0]], 'still hidden'
+    scene = 0
+    at_x = 106.0
+    check [step 101.5, 90.0, 20.0], 'found again'
+    say 'found again', 0.06
+    # Nothing to hold on to.
+    reset 4
+    check [start 30.0, true eq 1], 'one colour'
+    reset 5
+    check [start 30.0, true eq 2], 'an edge'
+    reset 0
+    check [start 30.0, true eq 0], 'enough to see'
+    if [bad eq 0] [ io.print 'finder ok' ]
+    = bad
+]

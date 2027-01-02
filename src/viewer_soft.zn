@@ -1,0 +1,179 @@
+# Two handles beside a selected mask in the viewer: the near one makes it
+# larger or smaller, the far one softens its edge.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './value.zn' as value
+use './session.zn' as s
+use './kit.zn' as kit
+use './viewer_eye.zn' as eye
+use './viewer_geo.zn' as geo
+use './viewer_path.zn' as draft
+
+# The mask they belong to, or -1.
+pub int soft_part = 0
+# The side they are on, and where the mask ends there on the screen.
+float side_x = 1.0
+float side_y = 0.0
+float edge_x = 0.0
+float edge_y = 0.0
+# Units of the mask for one pixel of the screen.
+float unit = 1.0
+# How far they stand off when nothing is set.
+float off = 20.0
+int held = 0
+float from = 0.0
+float start = 0.0
+
+fn there [str key] int [ = m.prop m.parts[soft_part].layer, soft_part, key ]
+fn now_of [str key] float [ = value.num [there key], [s.now m.parts[soft_part].layer] ]
+
+fn on_view [float x, float y] bool [
+    = x gt eye.eye_x add 6.0 and y gt eye.eye_y add 6.0 and x lt eye.eye_x add eye.eye_w sub 6.0 and y lt eye.eye_y add eye.eye_h sub 6.0
+]
+
+# The outermost place of the line on the screen towards the side.
+fn outermost [] int [
+    float best = 0.0
+    int i = 0
+    while [i lt eye.line_count] [
+        float x = eye.line_xy[i mul 2]
+        float y = eye.line_xy[i mul 2 add 1]
+        float far = [x mul side_x] add [y mul side_y]
+        if [i eq 0 or far gt best] [
+            best = far
+            edge_x = x
+            edge_y = y
+        ]
+        i = i add 1
+    ]
+    # In the middle of a straight side.
+    float low = 0.0
+    float high = 0.0
+    int have = 0
+    i = 0
+    while [i lt eye.line_count] [
+        float x = eye.line_xy[i mul 2]
+        float y = eye.line_xy[i mul 2 add 1]
+        if [[x mul side_x] add [y mul side_y] gt best sub 0.5] [
+            float along = [x mul side_y] add [y mul side_x]
+            if [have eq 0 or along lt low] [ low = along ]
+            if [have eq 0 or along gt high] [ high = along ]
+            have = 1
+        ]
+        i = i add 1
+    ]
+    float mid = [low add high] div 2.0
+    if [side_x ne 0.0] [ edge_y = mid mul side_x ]
+    else [ edge_x = mid mul side_y ]
+    = 0
+]
+
+# Finds the mask and the side. Call it at the start of every frame.
+pub fn soft_find [] int [
+    if [held ne 0] [ = place_edge [] ]
+    soft_part = 0 sub 1
+    int p = draft.path_now
+    if [p lt 0 or draft.pen_open] [ = 0 ]
+    int part = m.props[p].part
+    if [part lt 0] [ = 0 ]
+    if [[m.part_space part] ne cat.in_mask] [ = 0 ]
+    soft_part = part
+    int side = 0
+    while [side lt 4] [
+        side_x = 0.0
+        side_y = 0.0
+        if [side eq 0] [ side_x = 1.0 ]
+        if [side eq 1] [ side_y = 0.0 sub 1.0 ]
+        if [side eq 2] [ side_x = 0.0 sub 1.0 ]
+        if [side eq 3] [ side_y = 1.0 ]
+        if [place_edge [] eq 1] [
+            if [on_view [spot_x 1], [spot_y 1] and on_view [spot_x 2], [spot_y 2]] [ = 1 ]
+        ]
+        side = side add 1
+    ]
+    soft_part = 0 sub 1
+    = 0
+]
+
+fn place_edge [] int [
+    int p = draft.path_now
+    if [p lt 0] [ = 0 ]
+    if [not [draft.path_view p]] [ = 0 ]
+    value.at p, [s.now draft.path_layer]
+    int path = value.path_slot
+    if [path le 0] [ = 0 ]
+    if [not m.paths[path].closed or m.paths[path].n lt 2] [ = 0 ]
+    draft.trace path
+    if [eye.line_count lt 2] [ = 0 ]
+    outermost []
+    if [not [draft.take [eye.comp_x edge_x], [eye.comp_y edge_y]]] [ = 0 ]
+    float x = geo.got_x
+    float y = geo.got_y
+    if [not [draft.take [eye.comp_x [edge_x add side_x]], [eye.comp_y [edge_y add side_y]]]] [ = 0 ]
+    unit = eye.distance x, y, geo.got_x, geo.got_y
+    if [not [unit gt 0.00001]] [ = 0 ]
+    = 1
+]
+
+# How far out a handle is: 1 the expansion, 2 the feather.
+fn reach [int which] float [
+    float far = off add [[now_of 'expansion'] div unit]
+    if [which eq 2] [ far = far add off add [[now_of 'feather'] div unit div 2.0] ]
+    = far
+]
+fn spot_x [int which] float [ = edge_x add [side_x mul [reach which]] ]
+fn spot_y [int which] float [ = edge_y add [side_y mul [reach which]] ]
+
+# Which one is under the mouse, 0 for none.
+pub fn soft_near [float sx, float sy] int [
+    if [soft_part lt 0] [ = 0 ]
+    int which = 1
+    while [which le 2] [
+        if [eye.distance sx, sy, [spot_x which], [spot_y which] lt 8.0] [ = which ]
+        which = which add 1
+    ]
+    = 0
+]
+
+pub fn soft_paint [int hot, int color] int [
+    if [soft_part lt 0] [ = 0 ]
+    eye.stroke edge_x, edge_y, [spot_x 2], [spot_y 2], 1.0, color
+    eye.dot_mark [spot_x 1], [spot_y 1], 3.5, color, [hot eq 1]
+    = eye.dot_mark [spot_x 2], [spot_y 2], 5.0, color, [hot eq 2]
+]
+
+pub fn soft_words [int which] str [
+    if [which eq 1] [ = kit.join3 'Expansion ', [kit.number_text [now_of 'expansion'], 1], ' px' ]
+    = kit.join3 'Feather ', [kit.number_text [now_of 'feather'], 1], ' px'
+]
+fn key_of [int which] str [
+    if [which eq 1] [ = 'expansion' ]
+    = 'feather'
+]
+
+pub fn soft_start [int which, float sx, float sy] bool [
+    if [soft_part lt 0] [ = false ]
+    if [m.props[there [key_of which]].expr_on] [
+        s.say 'An expression sets this value.', true
+        = false
+    ]
+    held = which
+    from = [sx mul side_x] add [sy mul side_y]
+    start = now_of [key_of which]
+    = true
+]
+
+pub fn soft_drag [float sx, float sy] int [
+    if [held eq 0 or soft_part lt 0] [ = 0 ]
+    float by = [[sx mul side_x] add [sy mul side_y] sub from] mul unit
+    if [held eq 2] [ by = by mul 2.0 ]
+    float to = eye.nearest_whole [start add by]
+    if [held eq 2 and to lt 0.0] [ to = 0.0 ]
+    m.set [there [key_of held]], [s.now m.parts[soft_part].layer], to, 0.0, 0.0, 0.0
+    = 1
+]
+
+pub fn soft_end [] int [
+    held = 0
+    = 0
+]

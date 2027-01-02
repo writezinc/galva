@@ -1,0 +1,396 @@
+# Finished pictures of layers, shared by all processes that draw.
+#
+# Most layers only move: what is inside them stays the same for many frames, so
+# it is drawn once and kept, together with its smaller sizes. All workers look
+# on the same shelf, so a picture is there once and not once for each of them.
+#
+# A picture is known by its key: the layer, a fingerprint of everything it is
+# made of, its scale and its place. `find` and `keep` return a pix slot that
+# must not be changed; `back` gives it back. What nobody holds goes when the
+# room is needed, or when many frames were drawn without it.
+use './pix.zn' as pix
+use './shared.zn' as sh
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+
+# The key that `find` and `keep` go by.
+pub int k_layer = 0
+pub int k_sig0 = 0
+pub int k_sig1 = 0
+pub float k_scale = 0.0
+pub int k_x0 = 0
+pub int k_y0 = 0
+pub int k_x1 = 0
+pub int k_y1 = 0
+# Which of the smaller sizes, 0 is the picture itself.
+pub int k_floor = 0
+# What was remembered with the picture found last.
+pub bool found_hard = false
+
+# Words of the table: the lock, the frames drawn so far, then the entries.
+ptr int table = null
+int at_lock = 0
+int at_frames = 1
+int first_entry = 64
+int most = 768
+int each = 24
+# 0 empty, 1 there, 2 being filled by the process that holds it.
+int e_state = 0
+int e_layer = 1
+int e_sig0 = 2
+int e_sig1 = 3
+int e_scale = 4
+int e_x0 = 5
+int e_y0 = 6
+int e_x1 = 7
+int e_y1 = 8
+int e_floor = 9
+int e_hard = 10
+int e_first = 11
+int e_units = 12
+int e_x = 13
+int e_y = 14
+int e_w = 15
+int e_h = 16
+# The frame that used it last, and one bit for every process that holds it.
+int e_used = 17
+int e_low = 18
+int e_high = 19
+int e_times = 20
+fn at_entry [int i, int what] int [ = first_entry add [i mul each] add what ]
+
+# The pixels, handed out in units of 64 KB.
+ptr int store = null
+int unit = 16384
+int units = 0
+# What is known of every unit: 1 taken, 2 free but may still cost memory. The
+# second is in the table, the first worked out while the lock is held.
+ptr bool taken = null
+int at_warm = 2
+int warm_most = 1024
+int first_warm = 0
+# This process, 0 to 63.
+int me = 0
+# A picture goes when so many frames were drawn without it, and sooner when it
+# was never needed a second time.
+int stale = 40
+int unproven = 10
+
+fn none [] int [ = 0 sub 1 ]
+
+pub fn is_open [] bool [ = store ne null ]
+
+# Shared memory for that many megabytes. Call it before the processes split.
+# It costs only what is used.
+pub fn open [int megabytes] bool [
+    if [store] [ = true ]
+    if [megabytes lt 16] [ megabytes = 16 ]
+    if [megabytes gt 2000] [ megabytes = 2000 ]
+    if [not table] [ table = sh.memory [first_entry add [most mul each] add 32000] ]
+    if [not table] [ = false ]
+    units = megabytes mul 16
+    first_warm = first_entry add [most mul each]
+    store = sh.memory [units mul unit]
+    if [not store] [ = false ]
+    taken = sys.alloc units
+    = true
+]
+
+fn lock [] int [
+    ptr int door = sh.at table, at_lock
+    int pid = sh.me []
+    int naps = 0
+    while [not [sh.swap door, 0, pid]] [
+        naps = naps add 1
+        if [naps gt 50] [ sh.rest 50 ]
+        if [[naps mod 2000] eq 0] [
+            # Whoever died with the key in hand does not need it any more.
+            int other = sh.load door
+            if [other ne 0 and not [sh.alive other]] [ sh.swap door, other, 0 ]
+        ]
+    ]
+    = 0
+]
+fn unlock [] int [ = sh.store [sh.at table, at_lock], 0 ]
+
+fn hold [int i, bool on] int [
+    int what = e_low
+    int bit = me
+    if [bit ge 32] [
+        what = e_high
+        bit = bit sub 32
+    ]
+    int mask = 1 shl bit
+    int old = table[at_entry i, what]
+    if [on] [ old = old bor mask ]
+    else [ if [[old band mask] ne 0] [ old = old bxor mask ] ]
+    table[at_entry i, what] = old
+    = 0
+]
+fn is_held [int i] bool [ = table[at_entry i, e_low] ne 0 or table[at_entry i, e_high] ne 0 ]
+
+# This process is number `k`. What an earlier one with this number held when it
+# died is free again.
+pub fn enter [int k] int [
+    me = k band 63
+    if [not store] [ = 0 ]
+    lock []
+    int i = 0
+    while [i lt most] [
+        hold i, false
+        i = i add 1
+    ]
+    unlock []
+    = 0
+]
+
+# The scale as the bits it is made of: a hair more is another picture.
+ptr int one_word = null
+fn scale_word [] int [
+    if [not one_word] [ one_word = sys.alloc 1 ]
+    ptr float f = one_word as ptr float
+    f[0] = k_scale
+    = one_word[0]
+]
+
+fn same_key [int i] bool [
+    int at = at_entry i, 0
+    if [table[at add e_state] ne 1 or table[at add e_sig0] ne k_sig0 or table[at add e_sig1] ne k_sig1] [ = false ]
+    if [table[at add e_layer] ne k_layer or table[at add e_floor] ne k_floor or table[at add e_scale] ne [scale_word []]] [ = false ]
+    if [table[at add e_x0] ne k_x0 or table[at add e_y0] ne k_y0] [ = false ]
+    = table[at add e_x1] eq k_x1 and table[at add e_y1] eq k_y1
+]
+
+fn lookup [] int [
+    int i = 0
+    while [i lt most] [
+        if [same_key i] [ = i ]
+        i = i add 1
+    ]
+    = none []
+]
+
+fn lend [int i] int [
+    int at = at_entry i, 0
+    hold i, true
+    table[at add e_used] = table[at_frames]
+    table[at add e_times] = table[at add e_times] add 1
+    found_hard = table[at add e_hard] ne 0
+    = pix.lend [sh.at store, [table[at add e_first] mul unit]], table[at add e_x], table[at add e_y], table[at add e_w], table[at add e_h], [i add 1]
+]
+
+# The picture with this key, or -1.
+pub fn find [] int [
+    if [not store] [ = none [] ]
+    lock []
+    int i = lookup []
+    int img = none []
+    if [i ge 0] [ img = lend i ]
+    unlock []
+    = img
+]
+
+fn empty [int i] int [
+    int at = at_entry i, 0
+    table[at add e_state] = 0
+    # Its memory waits for the next picture. Getting it anew takes time.
+    int k = table[at add e_first]
+    int end = k add table[at add e_units]
+    table[at_warm] = table[at_warm] add end sub k
+    while [k lt end] [
+        table[first_warm add k] = 1
+        k = k add 1
+    ]
+    if [table[at_warm] gt warm_most] [ cool_down [] ]
+    = 0
+]
+# Gives the memory nobody uses back to the computer.
+fn cool_down [] int [
+    int k = 0
+    while [k lt units] [
+        int from = k
+        while [k lt units and table[first_warm add k] ne 0] [
+            table[first_warm add k] = 0
+            k = k add 1
+        ]
+        if [k gt from] [ sh.give_back [sh.at store, [from mul unit]], [[k sub from] mul unit] ]
+        else [ k = k add 1 ]
+    ]
+    table[at_warm] = 0
+    = 0
+]
+
+# The first of `n` free units in a row, or -1.
+fn room_for [int n] int [
+    int i = 0
+    while [i lt units] [
+        taken[i] = false
+        i = i add 1
+    ]
+    i = 0
+    while [i lt most] [
+        int at = at_entry i, 0
+        if [table[at add e_state] ne 0] [
+            int k = table[at add e_first]
+            int end = k add table[at add e_units]
+            while [k lt end] [
+                taken[k] = true
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    int run = 0
+    i = 0
+    while [i lt units] [
+        if [taken[i]] [ run = 0 ] else [ run = run add 1 ]
+        if [run eq n] [ = i sub n add 1 ]
+        i = i add 1
+    ]
+    = none []
+]
+
+# Puts a picture on the shelf and returns it from there. `img` is given up for
+# that. When there is no room it stays what it is and is returned itself.
+pub fn keep [int img, bool hard] int [
+    if [not store] [ = img ]
+    int words = pix.imgs[img].w mul pix.imgs[img].h mul 4
+    int need = [words add unit sub 1] div unit
+    # One picture alone must not clear the shelf.
+    if [need gt units div 3] [ = img ]
+    lock []
+    int now = table[at_frames]
+    int i = 0
+    while [i lt most] [
+        int at = at_entry i, 0
+        if [table[at add e_state] ne 0] [
+            int age = now sub table[at add e_used]
+            bool old = age gt stale or [age gt unproven and table[at add e_times] lt 2]
+            if [old and not [is_held i]] [ empty i ]
+        ]
+        i = i add 1
+    ]
+    # Another process may have been faster.
+    i = lookup []
+    if [i lt 0] [
+        int place = room_for need
+        int free = none []
+        while [true] [
+            int old = none []
+            free = none []
+            i = 0
+            while [i lt most] [
+                int at = at_entry i, 0
+                if [table[at add e_state] eq 0] [ free = i ]
+                else [ if [not [is_held i]] [
+                    if [old lt 0] [ old = i ]
+                    else [ if [table[at add e_used] lt table[at_entry old, e_used]] [ old = i ] ]
+                ] ]
+                i = i add 1
+            ]
+            if [place ge 0 and free ge 0] [ break ]
+            if [old lt 0] [
+                unlock []
+                = img
+            ]
+            empty old
+            place = room_for need
+        ]
+        i = free
+        int at = at_entry i, 0
+        table[at add e_layer] = k_layer
+        table[at add e_sig0] = k_sig0
+        table[at add e_sig1] = k_sig1
+        table[at add e_scale] = scale_word []
+        table[at add e_x0] = k_x0
+        table[at add e_y0] = k_y0
+        table[at add e_x1] = k_x1
+        table[at add e_y1] = k_y1
+        table[at add e_floor] = k_floor
+        table[at add e_hard] = 0
+        if [hard] [ table[at add e_hard] = 1 ]
+        table[at add e_first] = place
+        int k = place
+        while [k lt place add need] [
+            table[at_warm] = table[at_warm] sub table[first_warm add k]
+            table[first_warm add k] = 0
+            k = k add 1
+        ]
+        table[at add e_units] = need
+        table[at add e_x] = pix.imgs[img].x
+        table[at add e_y] = pix.imgs[img].y
+        table[at add e_w] = pix.imgs[img].w
+        table[at add e_h] = pix.imgs[img].h
+        table[at add e_low] = 0
+        table[at add e_high] = 0
+        table[at add e_times] = 0
+        # Nobody has to wait for the copying.
+        hold i, true
+        table[at add e_used] = now
+        table[at add e_state] = 2
+        unlock []
+        memcpy [sh.at store, [place mul unit]], pix.imgs[img].d, [words mul 4]
+        lock []
+        table[at add e_state] = 1
+    ]
+    int out = lend i
+    unlock []
+    pix.drop img
+    = out
+]
+
+# The picture is not needed any more, wherever it lies.
+pub fn back [int img] int [
+    if [img lt 0] [ = 0 ]
+    int who = pix.imgs[img].lent
+    if [who le 0] [ = pix.drop img ]
+    lock []
+    hold [who sub 1], false
+    unlock []
+    = pix.hand_back img
+]
+
+# A frame was drawn.
+pub fn turn_page [] int [
+    if [not store] [ = 0 ]
+    = sh.bump [sh.at table, at_frames], 1
+]
+
+# Empties the shelf, except for what is being used.
+pub fn clear [] int [
+    if [not store] [ = 0 ]
+    lock []
+    int i = 0
+    while [i lt most] [
+        if [table[at_entry i, e_state] ne 0 and not [is_held i]] [ empty i ]
+        i = i add 1
+    ]
+    cool_down []
+    unlock []
+    = 0
+]
+# Gives back what is only kept to be quick.
+pub fn rest [] int [
+    if [not store] [ = 0 ]
+    lock []
+    cool_down []
+    unlock []
+    = 0
+]
+
+# Pictures on the shelf, and their megabytes.
+pub int many = 0
+pub int megabytes = 0
+pub fn count [] int [
+    many = 0
+    int sum = 0
+    int i = 0
+    while [store and i lt most] [
+        if [table[at_entry i, e_state] ne 0] [
+            many = many add 1
+            sum = sum add table[at_entry i, e_units]
+        ]
+        i = i add 1
+    ]
+    megabytes = sum div 16
+    = many
+]

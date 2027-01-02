@@ -1,0 +1,1419 @@
+# The windows over the editor: a new composition, export, settings, shortcuts,
+# the welcome window, the command palette and a few small ones. `draw` comes
+# after all panels; it also carries out what was dragged from the project
+# panel and the library.
+use 'rve' as rve
+use './kit.zn' as kit
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './catalog.zn' as cat
+use './model.zn' as m
+use './session.zn' as s
+use './commands.zn' as cmd
+use './engine.zn' as engine
+use './export.zn' as export
+use './presets.zn' as presets
+use './arrange.zn' as arrange
+use './track.zn' as track
+use './calm.zn' as calm
+use './hunt.zn' as hunt
+use './latch.zn' as latch
+use './library.zn' as library
+use './project.zn' as project
+use './controls.zn' as controls
+use './demo.zn' as demo
+use './cards.zn' as cards
+extern fn floor [float x] float
+
+int me = 1600
+# A command picked in the palette, by its place in commands.list, or -1.
+# main.zn carries it out.
+pub int chosen = 0
+extern fn realpath [str path, ptr char room] str
+bool ready = false
+int nothing = 0
+
+int w_comp = 1
+int w_export = 2
+int w_precompose = 3
+int w_settings = 4
+int w_shortcuts = 5
+int w_welcome = 6
+int w_palette = 7
+int w_stretch = 8
+int w_go_to = 9
+int w_about = 10
+int w_tracking = 11
+int w_calm = 12
+int w_marker = 13
+
+str name = ''
+str query = ''
+
+fn start [] int [
+    if [ready] [ = 0 ]
+    ready = true
+    nothing = 0 sub 1
+    chosen = nothing
+    name = m.own ''
+    query = m.own ''
+    export_file = m.own ''
+    choice_names = m.own ''
+    choices = sys.alloc 200
+    = 0
+]
+
+fn set_name [str text] int [
+    str old = name
+    name = m.own text
+    sys.free old
+    = 0
+]
+fn set_query [str text] int [
+    str old = query
+    query = m.own text
+    sys.free old
+    row_at = 0
+    = 0
+]
+
+fn window [int which] int [ = kit.id me, which ]
+fn part [int which, int number] int [ = kit.id [me add which], number ]
+fn open [int which] int [
+    # No panel hears the keys that are meant for the window.
+    kit.focus_on 0
+    = kit.dialog_open [window which]
+]
+fn close [int which] int [ = kit.dialog_close [window which] ]
+# A window without buttons has their place too. Escape closes it at once, even
+# while its search field has the keyboard.
+float foot = 50.0
+fn escape [int which] bool [
+    if [kit.key ne kit.key_escape or not kit.dialog_shown [window which]] [ = false ]
+    kit.use_key []
+    close which
+    = true
+]
+# Enter in a field takes the whole window, not only the field.
+bool enter = false
+fn buttons [str main, str other] int [
+    int said = kit.dialog_buttons main, other
+    if [enter and said eq 0] [ = 1 ]
+    = said
+]
+fn whole [float x] int [ = [floor [x add 0.5]] as int ]
+
+pub fn busy [] bool [
+    int i = 1
+    while [i le 13] [
+        if [kit.dialog_shown [window i]] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+# A label with the place for its control on the right. Returns where that is.
+float side = 116.0
+float step = 42.0
+fn label [float y, str text] float [
+    kit.label kit.in_x, y, side, text
+    = kit.in_x add side
+]
+
+# Composition settings.
+
+int comp = 0
+int comp_w = 1920
+int comp_h = 1080
+float comp_fps = 30.0
+int comp_frames = 300
+int comp_back = 0
+bool comp_locked = false
+
+str sizes = 'Custom
+HD 1920 × 1080
+4K 3840 × 2160
+2.5K 2560 × 1440
+Small 1280 × 720
+Vertical 1080 × 1920
+Square 1080 × 1080
+Portrait 1080 × 1350
+Cinema 4096 × 1716'
+arr int 9 size_w = [0, 1920, 3840, 2560, 1280, 1080, 1080, 1080, 4096]
+arr int 9 size_h = [0, 1080, 2160, 1440, 720, 1920, 1080, 1350, 1716]
+
+pub fn open_comp_settings [int c] int [
+    start []
+    comp = c
+    comp_locked = false
+    if [c ge 0] [
+        set_name m.comps[c].name
+        comp_w = m.comps[c].w
+        comp_h = m.comps[c].h
+        comp_fps = m.comps[c].fps
+        comp_frames = m.comps[c].frames
+        comp_back = m.comps[c].background
+    ] else [ set_name '' ]
+    open w_comp
+    = kit.focus_on [part 20, 0]
+]
+
+fn comp_window [] int [
+    str title = 'New composition'
+    str main = 'Create'
+    if [comp ge 0] [
+        title = 'Composition settings'
+        main = 'Save'
+    ]
+    if [not kit.dialog [window w_comp], title, 460.0, 390.0] [ = 0 ]
+    float w = kit.in_w sub side
+    float y = kit.in_y
+    float x = label y, 'Name'
+    if [kit.field [part 20, 0], x, y, w, name, 'Composition'] [ set_name kit.text ]
+    y = y add step
+    label y, 'Preset'
+    int size = 0
+    int i = 1
+    while [i lt 9] [
+        if [size_w[i] eq comp_w and size_h[i] eq comp_h] [ size = i ]
+        i = i add 1
+    ]
+    int next = kit.choice [part 20, 1], x, y, w, size, sizes
+    if [next ne size and next gt 0] [
+        comp_w = size_w[next]
+        comp_h = size_h[next]
+    ]
+    y = y add step
+    label y, 'Size'
+    float half = [w sub 44.0] div 2.0
+    float shape = [comp_w mul 1.0] div comp_h
+    kit.lead = 'W'
+    int to = whole [kit.number [part 20, 2], x, y, half, comp_w, 4.0, 16384.0, 1.0, '']
+    if [to ne comp_w] [
+        comp_w = to
+        if [comp_locked] [ comp_h = m.high 4, [whole [to div shape]] ]
+    ]
+    kit.lead = 'H'
+    to = whole [kit.number [part 20, 3], [x add half add 6.0], y, half, comp_h, 4.0, 16384.0, 1.0, '']
+    if [to ne comp_h] [
+        comp_h = to
+        if [comp_locked] [ comp_w = m.high 4, [whole [to mul shape]] ]
+    ]
+    kit.lead = null
+    str lock = 'unlink'
+    if [comp_locked] [ lock = 'link' ]
+    if [kit.icon_toggle [part 20, 4], [x add w sub 30.0], y, 28.0, [icons.named lock], comp_locked, 'Keep proportions', ''] [ comp_locked = not comp_locked ]
+    y = y add step
+    label y, 'Frame rate'
+    int rate = 5
+    if [comp_fps eq 24.0] [ rate = 0 ]
+    if [comp_fps eq 25.0] [ rate = 1 ]
+    if [comp_fps eq 30.0] [ rate = 2 ]
+    if [comp_fps eq 50.0] [ rate = 3 ]
+    if [comp_fps eq 60.0] [ rate = 4 ]
+    next = kit.segments [part 20, 5], x, y, [w sub 86.0], rate, '24,25,30,50,60'
+    float fps = comp_fps
+    if [next ne rate] [
+        if [next eq 0] [ fps = 24.0 ]
+        if [next eq 1] [ fps = 25.0 ]
+        if [next eq 2] [ fps = 30.0 ]
+        if [next eq 3] [ fps = 50.0 ]
+        if [next eq 4] [ fps = 60.0 ]
+    ]
+    fps = kit.number [part 20, 6], [x add w sub 80.0], y, 80.0, fps, 1.0, 240.0, 0.1, 'fps'
+    if [fps ne comp_fps] [
+        comp_frames = m.high 1, [whole [comp_frames mul fps div comp_fps]]
+        comp_fps = fps
+    ]
+    y = y add step
+    label y, 'Length'
+    comp_frames = m.high 1, [whole [kit.time_field [part 20, 7], x, y, 130.0, comp_frames, comp_fps]]
+    kit.label [x add 142.0], y, [w sub 142.0], [kit.seconds_text [comp_frames div comp_fps]]
+    y = y add step
+    label y, 'Background'
+    comp_back = kit.color_int [part 20, 8], x, y, w, comp_back
+    int said = buttons main, 'Cancel'
+    if [said eq 2] [ close w_comp ]
+    if [said eq 1] [
+        save_comp []
+        close w_comp
+    ]
+    = kit.dialog_end []
+]
+
+fn save_comp [] int [
+    int before = s.steps_done []
+    int c = comp
+    str label = 'Composition settings'
+    if [c lt 0] [
+        c = s.new_comp comp_w, comp_h, comp_fps, comp_frames
+        label = 'New composition'
+    ] else [
+        if [not m.comps[c].used] [ = 0 ]
+        arrange.resize_comp c, comp_w, comp_h
+        arrange.set_fps c, comp_fps
+        arrange.set_length c, comp_frames
+    ]
+    m.comps[c].background = comp_back
+    str plain = str.trim name
+    if [[str.len plain] gt 0] [
+        sys.free m.comps[c].name
+        m.comps[c].name = plain
+    ] else [ sys.free plain ]
+    s.done label, 0
+    = s.join_steps before, label
+]
+
+# Export.
+
+int export_kind = 0
+int export_part = 0
+int export_size = 0
+float export_quality = 80.0
+bool export_sound = true
+bool export_clear = false
+str export_file = ''
+bool exporting = false
+bool export_over = false
+bool export_failed = false
+int export_since = 0
+
+str kinds = 'Video for everything (MP4)
+Small video for websites (WebM)
+Video for editing (ProRes MOV)
+Animated picture (GIF)
+One picture for each frame (PNG)
+Only the sound (WAV)'
+
+fn ending [] str [
+    = match export_kind [
+        is 0 [ 'mp4' ]
+        is 1 [ 'webm' ]
+        is 2 [ 'mov' ]
+        is 3 [ 'gif' ]
+        is 4 [ 'png' ]
+        else [ 'wav' ]
+    ]
+]
+fn kind_name [] str [
+    = match export_kind [
+        is 0 [ 'MP4 video' ]
+        is 1 [ 'WebM video' ]
+        is 2 [ 'ProRes video' ]
+        is 3 [ 'GIF' ]
+        is 4 [ 'PNG pictures' ]
+        else [ 'WAV sound' ]
+    ]
+]
+fn can_be_clear [] bool [ = export_kind ge 1 and export_kind le 4 ]
+fn has_sound [] bool [ = export_kind le 2 ]
+fn first_frame [] int [
+    if [export_part eq 0] [ = m.comps[s.comp].work_first ]
+    = 0
+]
+fn end_frame [] int [
+    if [export_part eq 0] [ = m.comps[s.comp].work_last ]
+    = m.comps[s.comp].frames
+]
+
+pub fn open_export [] int [
+    start []
+    if [not s.has_comp []] [ = s.say 'Make a composition first.', true ]
+    if [not exporting] [
+        export_over = false
+        export_failed = false
+    ]
+    = open w_export
+]
+
+fn start_export [str file] int [
+    sys.free export_file
+    str end = kit.join '.', [ending []]
+    int n = str.len file
+    int e = str.len end
+    bool has = n gt e
+    int i = 0
+    while [i lt e and has] [
+        if [library.lower [str.at file, [n sub e add i]] ne [str.at end, i]] [ has = false ]
+        i = i add 1
+    ]
+    if [has] [ export_file = m.own file ] else [ export_file = str.concat file, end ]
+    str text = m.save_text []
+    export.clear = export_clear and can_be_clear []
+    s.playing = false
+    exporting = export.start text, s.comp, [first_frame []], [end_frame []], [export_size add 1], [whole export_quality], [export_sound and has_sound []], export_file
+    sys.free text
+    export_failed = not exporting
+    export_over = export_failed
+    export_since = s.ticks []
+    = 0
+]
+
+# Runs in every frame while something is exported, with or without its window.
+fn pump_export [] int [
+    if [not exporting] [ = 0 ]
+    export.pump []
+    kit.later 100
+    if [export.stage eq export.st_running] [ = 0 ]
+    exporting = false
+    export_over = true
+    export_failed = export.stage eq export.st_failed
+    if [export.stage eq export.st_cancelled] [
+        export_over = false
+        = 0
+    ]
+    if [not kit.dialog_shown [window w_export]] [
+        if [export_failed] [ kit.problem export.problem ] else [ kit.toast_with [part 21, 30], 'Export is ready', 'Show' ]
+    ]
+    = 0
+]
+
+fn export_window [] int [
+    if [kit.toast_pressed [part 21, 30]] [ project.show_in_folder export_file ]
+    str file = kit.picked_file [part 21, 31]
+    if [file] [ start_export file ]
+    if [not kit.dialog [window w_export], 'Export', 480.0, 420.0] [ = 0 ]
+    if [exporting] [ = export_progress [] ]
+    if [export_over] [ = export_result [] ]
+    if [not s.has_comp []] [
+        close w_export
+        = kit.dialog_end []
+    ]
+    float w = kit.in_w sub side
+    float y = kit.in_y
+    float x = label y, 'Make a'
+    export_kind = kit.choice [part 21, 0], x, y, w, export_kind, kinds
+    y = y add step
+    label y, 'Part'
+    export_part = kit.segments [part 21, 1], x, y, w, export_part, 'Work area,Everything'
+    y = y add step
+    if [export_kind ne 5] [
+        label y, 'Size'
+        export_size = kit.segments [part 21, 2], x, y, w, export_size, 'Full,Half,Third,Quarter'
+        y = y add step
+    ]
+    if [export_kind le 1] [
+        label y, 'Quality'
+        export_quality = kit.slider [part 21, 3], x, y, [w sub 54.0], export_quality, 10.0, 100.0
+        kit.words [x add w sub 48.0], y, 48.0, kit.tall, [kit.join [kit.number_text export_quality, 0], '%'], theme.text, 400, theme.tx, 2
+        y = y add step
+    ]
+    if [has_sound []] [
+        label y, 'Sound'
+        export_sound = kit.switch [part 21, 4], x, y, export_sound
+        y = y add step
+    ]
+    if [can_be_clear []] [
+        label y, 'Transparent'
+        export_clear = kit.switch [part 21, 5], x, y, export_clear
+        y = y add step
+    ]
+    int c = s.comp
+    int div = export_size add 1
+    float seconds = [end_frame [] sub first_frame []] div m.comps[c].fps
+    str facts = kit.seconds_text seconds
+    if [export_kind ne 5] [
+        str size = kit.join3 [kit.temp [int.str [m.comps[c].w div div]]], ' × ', [kit.temp [int.str [m.comps[c].h div div]]]
+        facts = kit.join3 size, ', ', facts
+    ]
+    kit.words x, y, w, 20.0, facts, theme.small, 400, theme.mu, 0
+    int said = kit.dialog_buttons 'Export…', 'Cancel'
+    if [said eq 2] [ close w_export ]
+    if [said eq 1] [
+        str whole_name = kit.join3 m.comps[c].name, '.', [ending []]
+        str types = kit.join3 [kind_name []], ':', [ending []]
+        kit.save_file [part 21, 31], 'Export', types, whole_name
+    ]
+    = kit.dialog_end []
+]
+
+fn export_progress [] int [
+    float y = kit.in_y add 70.0
+    int all = m.high 1, export.total
+    float share = [export.done mul 1.0] div all
+    str percent = kit.join [kit.temp [int.str [[share mul 100.0] as int]]], '%'
+    kit.words kit.in_x, y, kit.in_w, 48.0, percent, 40.0, 700, theme.tx, 1
+    y = y add 66.0
+    kit.progress [kit.in_x add 40.0], y, [kit.in_w sub 80.0], share
+    y = y add 20.0
+    str left = 'Getting ready'
+    int since = s.ticks [] sub export_since
+    if [export.done gt 0 and since gt 1500] [
+        float rest = [since div 1000.0] mul [all sub export.done] div export.done
+        left = kit.join [kit.seconds_text [floor [rest add 1.0]]], ' left'
+    ]
+    kit.words kit.in_x, y, kit.in_w, 20.0, left, theme.text, 400, theme.mu, 1
+    int said = kit.dialog_buttons 'Keep working', 'Stop'
+    if [said eq 1] [ close w_export ]
+    if [said eq 2] [ export.cancel [] ]
+    = kit.dialog_end []
+]
+
+fn export_result [] int [
+    float y = kit.in_y add 60.0
+    float x = kit.in_x add [[kit.in_w sub 40.0] div 2.0]
+    str title = 'Ready'
+    str text = kit.temp [path.basename export_file]
+    if [export_failed] [
+        kit.icon icons.warning, x, y, 40.0, theme.bad
+        title = 'That did not work'
+        text = export.problem
+    ] else [ kit.icon icons.check, x, y, 40.0, theme.good ]
+    kit.words kit.in_x, [y add 52.0], kit.in_w, 26.0, title, 18.0, 600, theme.tx, 1
+    if [export_failed] [ kit.paragraph kit.in_x, [y add 86.0], kit.in_w, text, theme.text, theme.mu ]
+    else [ kit.words kit.in_x, [y add 82.0], kit.in_w, 20.0, text, theme.text, 400, theme.mu, 1 ]
+    str main = 'Show in folder'
+    if [export_failed] [ main = 'Try again' ]
+    int said = kit.dialog_buttons main, 'Close'
+    if [said eq 1 and not export_failed] [ project.show_in_folder export_file ]
+    if [said ne 0] [
+        export_over = false
+        if [said eq 2 or not export_failed] [ close w_export ]
+    ]
+    = kit.dialog_end []
+]
+
+# Small ones.
+
+pub fn open_precompose [] int [
+    start []
+    if [s.picked_count [] eq 0] [ = s.say 'Select the layers first.', true ]
+    int l = s.first_picked []
+    if [s.picked_count [] eq 1] [ set_name [kit.join m.layers[l].name, ' comp'] ] else [ set_name 'Group' ]
+    open w_precompose
+    = kit.focus_on [part 22, 0]
+]
+
+bool go_inside = false
+fn precompose_window [] int [
+    if [not kit.dialog [window w_precompose], 'Put in a composition', 420.0, 224.0] [ = 0 ]
+    float y = kit.in_y
+    float x = label y, 'Name'
+    if [kit.field [part 22, 0], x, y, [kit.in_w sub side], name, 'Name'] [ set_name kit.text ]
+    y = y add step
+    go_inside = kit.check [part 22, 1], x, y, 'Open it afterwards', go_inside
+    int said = buttons 'Create', 'Cancel'
+    if [said eq 1] [
+        if [[str.len name] eq 0] [ set_name 'Group' ]
+        int inner = s.precompose name
+        if [go_inside] [ s.open_comp inner ]
+    ]
+    if [said ne 0] [ close w_precompose ]
+    = kit.dialog_end []
+]
+
+float percent = 100.0
+int stretched = 0
+pub fn open_stretch [] int [
+    start []
+    stretched = s.first_picked []
+    if [stretched lt 0] [ = s.say 'Select a layer first.', true ]
+    percent = m.layers[stretched].stretch
+    open w_stretch
+    = kit.focus_on [part 23, 0]
+]
+
+fn stretch_window [] int [
+    escape w_stretch
+    if [not kit.dialog [window w_stretch], 'Time stretch', 400.0, 240.0] [ = 0 ]
+    if [stretched ge m.layer_count] [
+        close w_stretch
+        = kit.dialog_end []
+    ]
+    float w = kit.in_w sub side
+    float y = kit.in_y
+    float x = label y, 'Stretch'
+    percent = kit.number [part 23, 0], x, y, w, percent, 1.0, 10000.0, 1.0, '%'
+    y = y add step
+    label y, 'New length'
+    float fps = m.comps[m.layers[stretched].comp].fps
+    float per = [m.layers[stretched].last sub m.layers[stretched].first] div m.layers[stretched].stretch
+    float long = kit.time_field [part 23, 1], x, y, w, [per mul percent], fps
+    if [kit.changed and long ge 1.0 and per gt 0.0] [ percent = long div per ]
+    int said = buttons 'Stretch', 'Cancel'
+    if [said eq 1] [
+        int i = 0
+        while [s.picked_layer i ge 0] [
+            if [not m.layers[s.picked_layer i].locked] [ arrange.stretch [s.picked_layer i], percent ]
+            i = i add 1
+        ]
+        s.done 'Stretch time', 0
+    ]
+    if [said ne 0] [ close w_stretch ]
+    = kit.dialog_end []
+]
+
+# What to do with tracked points.
+int tracked = 0
+# 0 a layer follows, 1 hold still, 2 between four corners.
+int use_for = 0
+int use_layer = 0
+bool use_turn = true
+bool use_scale = true
+bool use_cover = true
+int use_way = 1
+float use_smooth = 0.5
+# The layers that can be chosen, and their names with line breaks between.
+ptr int choices = null
+int choice_count = 0
+str choice_names = ''
+
+pub fn open_tracking [] int [
+    start []
+    tracked = hunt.layer []
+    if [tracked lt 0] [ = s.say 'Add a track point first.', true ]
+    if [track.running] [ hunt.stop [] ]
+    use_layer = 0
+    # Four points and something to put between them: that is what they are for.
+    bool corners = hunt.count_on tracked eq 4 and [list_layers false] gt 0
+    if [corners] [ use_for = 2 ]
+    if [use_for eq 2 and not corners] [ use_for = 0 ]
+    = open w_tracking
+]
+
+fn list_layers [bool with_null] int [
+    str text = str.slice '', 0, 0
+    choice_count = 0
+    if [with_null] [
+        sys.free text
+        text = str.concat 'New null', ''
+        choices[0] = nothing
+        choice_count = 1
+    ]
+    int c = m.layers[tracked].comp
+    int i = 0
+    while [i lt m.comps[c].count and choice_count lt 200] [
+        int l = m.comps[c].order[i]
+        i = i add 1
+        int kind = m.layers[l].kind
+        if [l eq tracked or kind eq m.l_audio or kind eq m.l_adjust] [ continue ]
+        if [not with_null and [kind eq m.l_null or [m.looks_on kind]]] [ continue ]
+        choices[choice_count] = l
+        choice_count = choice_count add 1
+        str line = kit.join3 [kit.temp [int.str i]], '  ', m.layers[l].name
+        if [[str.len text] gt 0] [ line = kit.join '\n', line ]
+        str longer = str.concat text, line
+        sys.free text
+        text = longer
+    ]
+    # One entry alone still has to read as a list with line breaks.
+    sys.free choice_names
+    choice_names = text
+    = choice_count
+]
+
+fn tracking_window [] int [
+    if [not kit.dialog [window w_tracking], 'Use tracking', 460.0, 366.0] [ = 0 ]
+    bool there = tracked lt m.layer_count
+    if [there] [ there = m.layers[tracked].used and m.layers[tracked].comp eq s.comp ]
+    if [not there] [
+        close w_tracking
+        = kit.dialog_end []
+    ]
+    float w = kit.in_w sub side
+    float y = kit.in_y
+    int points = track.collect tracked, hunt.only_picked
+    int before_use = use_for
+    use_for = kit.segments [part 31, 0], kit.in_x, y, kit.in_w, use_for, 'Follow,Hold still,Corner pin'
+    if [use_for ne before_use] [ use_layer = 0 ]
+    y = y add 48.0
+    float x = kit.in_x add side
+    if [use_for eq 0] [
+        list_layers true
+        label y, 'Layer'
+        use_layer = kit.choice [part 31, 1], x, y, w, [m.low use_layer, [choice_count sub 1]], choice_names
+        y = y add step
+    ]
+    if [use_for eq 1] [
+        label y, 'Movement'
+        use_way = kit.segments [part 31, 2], x, y, w, use_way, 'None,Smooth'
+        y = y add step
+        if [use_way eq 1] [
+            label y, 'Smoothness'
+            use_smooth = kit.number [part 31, 3], x, y, w, use_smooth, 0.05, 10.0, 0.01, 's'
+            y = y add step
+        ]
+    ]
+    if [use_for ne 2] [
+        if [points gt 1] [
+            use_turn = kit.check [part 31, 4], x, y, 'Rotation', use_turn
+            use_scale = kit.check [part 31, 5], [x add 130.0], y, 'Scale', use_scale
+        ] else [ kit.paragraph x, [y add 5.0], w, 'With two points or more it can also turn and grow.', theme.small, theme.mu ]
+        y = y add step
+        if [use_for eq 1] [ use_cover = kit.check [part 31, 6], x, y, 'Enlarge to hide the edges', use_cover ]
+        else [ kit.paragraph kit.in_x, [y add 10.0], kit.in_w, 'The layer goes along with the points from where it is at the playhead. A new null starts right on them; give it to other layers as their parent.', theme.small, theme.mu ]
+    ] else [
+        if [points ne 4] [ kit.paragraph kit.in_x, [y add 5.0], kit.in_w, 'Track four points first, one on each corner of what the layer should cover.', theme.text, theme.mu ]
+        else [
+            list_layers false
+            label y, 'Layer'
+            if [choice_count eq 0] [ kit.words x, y, w, theme.control_big, 'There is no other layer', theme.text, 400, theme.mu, 0 ]
+            else [ use_layer = kit.choice [part 31, 7], x, y, w, [m.low use_layer, [choice_count sub 1]], choice_names ]
+            kit.paragraph kit.in_x, [y add step add 10.0], kit.in_w, 'The corners of the layer are pinned to the four points, with the effect Corner pin.', theme.small, theme.mu
+        ]
+    ]
+    int said = buttons 'Apply', 'Cancel'
+    if [said eq 1] [ if [not [use_tracking points]] [ said = 0 ] ]
+    if [said ne 0] [ close w_tracking ]
+    = kit.dialog_end []
+]
+
+fn use_tracking [int points] bool [
+    int before = s.steps_done []
+    str what = 'Follow tracking'
+    bool ok = false
+    bool turn = use_turn and points gt 1
+    bool scale = use_scale and points gt 1
+    if [use_for eq 0] [
+        int target = nothing
+        if [use_layer lt choice_count] [ target = choices[use_layer] ]
+        bool fresh = target lt 0
+        if [fresh] [
+            s.pick_layer tracked, 0
+            target = s.add_null []
+        ]
+        ok = latch.attach tracked, target, s.playhead, turn, scale, fresh, hunt.only_picked
+        if [ok] [ s.pick_layer target, 0 ]
+        else [
+            if [fresh] [
+                # The new null is of no use then.
+                s.undo []
+                = tell_problem []
+            ]
+        ]
+    ]
+    if [use_for eq 1] [
+        what = 'Hold still'
+        float smooth = use_smooth
+        if [use_way eq 0] [ smooth = 0.0 ]
+        ok = latch.steady tracked, s.playhead, turn, scale, smooth, use_cover, hunt.only_picked
+    ]
+    if [use_for eq 2] [
+        if [points ne 4 or choice_count eq 0] [ = false ]
+        what = 'Corner pin'
+        ok = latch.pin tracked, choices[use_layer], s.playhead, hunt.only_picked
+    ]
+    if [not ok] [ = tell_problem [] ]
+    s.done what, 0
+    s.join_steps before, what
+    if [use_for eq 1 and latch.zoomed gt 199.0] [ s.say 'The picture moves too much to hide all of its edges.', false ]
+    = true
+]
+fn tell_problem [] bool [
+    s.say latch.problem, true
+    = false
+]
+
+# Taking the shaking out of a shot without any points.
+int calmed = 0
+bool calming = false
+int calm_way = 1
+float calm_smooth = 1.0
+bool calm_cover = true
+pub fn open_calm [] int [
+    start []
+    calmed = s.first_picked []
+    if [calmed lt 0] [ = s.say 'Select a video first.', true ]
+    if [m.layers[calmed].locked] [ = s.say 'This layer is locked.', true ]
+    if [not [calm.fits calmed]] [ = s.say calm.problem, true ]
+    if [calm.running] [ = s.say 'Another shot is still being steadied.', true ]
+    calming = false
+    = open w_calm
+]
+
+fn calm_window [] int [
+    # Closed in any other way: then nobody waits for it.
+    if [calming and not [kit.dialog_shown [window w_calm]]] [
+        calming = false
+        calm.abandon []
+    ]
+    if [not kit.dialog [window w_calm], 'Steady the shot', 440.0, 306.0] [ = 0 ]
+    bool there = calmed lt m.layer_count
+    if [there] [ there = m.layers[calmed].used and m.layers[calmed].comp eq s.comp ]
+    if [not there] [
+        calm.abandon []
+        calming = false
+        close w_calm
+        = kit.dialog_end []
+    ]
+    if [calming] [ = calm_progress [] ]
+    float w = kit.in_w sub side
+    float y = kit.in_y
+    float x = label y, 'Movement'
+    calm_way = kit.segments [part 32, 0], x, y, w, calm_way, 'None,Smooth'
+    y = y add step
+    if [calm_way eq 1] [
+        label y, 'Smoothness'
+        calm_smooth = kit.number [part 32, 1], x, y, w, calm_smooth, 0.05, 10.0, 0.01, 's'
+        y = y add step
+    ]
+    calm_cover = kit.check [part 32, 2], x, y, 'Enlarge to hide the edges', calm_cover
+    kit.paragraph kit.in_x, [y add step add 4.0], kit.in_w, 'Galva looks for the movement of the camera by itself. The layer gets keyframes that take it back; its own movement is replaced.', theme.small, theme.mu
+    int said = buttons 'Steady', 'Cancel'
+    if [said eq 1] [
+        if [calm.start calmed] [
+            calming = true
+            s.playing = false
+            kit.later 30
+        ] else [ s.say calm.problem, true ]
+    ]
+    if [said eq 2] [ close w_calm ]
+    = kit.dialog_end []
+]
+fn calm_progress [] int [
+    int news = calm.pump []
+    kit.later 30
+    float y = kit.in_y add 40.0
+    float share = [calm.done mul 1.0] div [m.high 1, calm.total]
+    kit.words kit.in_x, y, kit.in_w, 48.0, [kit.join [kit.temp [int.str [[share mul 100.0] as int]]], '%'], 40.0, 700, theme.tx, 1
+    kit.progress [kit.in_x add 40.0], [y add 66.0], [kit.in_w sub 80.0], share
+    int said = kit.dialog_buttons 'Stop', null
+    if [said ne 0 or not calm.running] [
+        calm.abandon []
+        calming = false
+        close w_calm
+    ]
+    if [news eq 2 and said eq 0] [
+        if [[str.len calm.problem] gt 0] [ s.say calm.problem, true ]
+        else [
+            float smooth = calm_smooth
+            if [calm_way eq 0] [ smooth = 0.0 ]
+            if [latch.calm calmed, s.playhead, calm.first, calm.total, calm.steps, smooth, calm_cover] [
+                s.done 'Steady the shot', 0
+                if [latch.zoomed gt 199.0] [ s.say 'The picture moves too much to hide all of its edges.', false ]
+                else [ s.say 'The shot is steady.', false ]
+            ] else [ tell_problem [] ]
+        ]
+    ]
+    = kit.dialog_end []
+]
+
+float target = 0.0
+pub fn open_go_to [] int [
+    start []
+    if [not s.has_comp []] [ = 0 ]
+    target = s.playhead
+    open w_go_to
+    = kit.focus_on [part 24, 0]
+]
+
+fn go_to_window [] int [
+    escape w_go_to
+    if [not kit.dialog [window w_go_to], 'Go to time', 340.0, 190.0] [ = 0 ]
+    if [s.has_comp []] [ target = kit.time_field [part 24, 0], kit.in_x, kit.in_y, kit.in_w, target, m.comps[s.comp].fps ]
+    int said = buttons 'Go', 'Cancel'
+    if [said eq 1] [ s.go [whole target] ]
+    if [said ne 0] [ close w_go_to ]
+    = kit.dialog_end []
+]
+
+# One marker: what it says, where it is, how long, its color. Without a selected
+# one it is the one at the playhead, or a new one there.
+float mark_at = 0.0
+float mark_long = 0.0
+int mark_tint = 0
+bool mark_new = false
+pub fn open_marker [] int [
+    start []
+    if [not s.has_comp []] [ = 0 ]
+    int i = s.picked_marker []
+    if [i lt 0] [
+        if [s.first_picked [] ge 0] [ i = s.marked nothing, [s.first_picked []] ]
+        else [ i = s.marked s.comp, nothing ]
+        if [i ge 0] [ m.markers[i].picked = true ]
+    ]
+    mark_new = i lt 0
+    if [mark_new] [
+        set_name ''
+        mark_at = s.playhead
+        mark_long = 0.0
+        mark_tint = 2
+    ] else [
+        set_name m.markers[i].words
+        mark_at = s.marker_at i
+        mark_long = m.markers[i].long
+        if [m.markers[i].layer ge 0] [ mark_long = mark_long mul m.layers[m.markers[i].layer].stretch div 100.0 ]
+        mark_tint = m.markers[i].tint
+    ]
+    open w_marker
+    = kit.focus_on [part 28, 0]
+]
+
+fn marker_window [] int [
+    escape w_marker
+    str title = 'Marker'
+    if [mark_new] [ title = 'New marker' ]
+    if [not kit.dialog [window w_marker], title, 440.0, 330.0] [ = 0 ]
+    int i = s.picked_marker []
+    if [not s.has_comp [] or [i lt 0 and not mark_new]] [
+        close w_marker
+        = kit.dialog_end []
+    ]
+    float fps = m.comps[s.comp].fps
+    float w = kit.in_w sub side
+    float y = kit.in_y
+    float x = label y, 'Text'
+    if [kit.field [part 28, 0], x, y, w, name, 'What happens here'] [ set_name kit.text ]
+    y = y add step
+    label y, 'Time'
+    mark_at = kit.time_field [part 28, 1], x, y, w, mark_at, fps
+    y = y add step
+    label y, 'Length'
+    mark_long = kit.time_field [part 28, 2], x, y, w, mark_long, fps
+    if [mark_long lt 0.0] [ mark_long = 0.0 ]
+    y = y add step
+    label y, 'Color'
+    int k = 0
+    while [k lt theme.label_count] [
+        float kx = x add [[k mod 6] mul 34.0]
+        float ky = y add [[k div 6] mul 30.0]
+        if [kit.click [part 29, k], kx, ky, 26.0, 26.0] [ mark_tint = k ]
+        kit.tip_on kx, ky, 26.0, 26.0, [kit.temp [cat.item theme.label_names, k]], ''
+        kit.box kx, ky, 26.0, 26.0, 8.0, [theme.label k]
+        if [mark_tint eq k] [ kit.icon icons.check, [kx add 5.0], [ky add 5.0], 16.0, theme.label_ink ]
+        k = k add 1
+    ]
+    str main = 'Done'
+    if [mark_new] [ main = 'Add' ]
+    int said = buttons main, 'Cancel'
+    if [said eq 1] [ keep_marker i ]
+    if [said ne 0] [ close w_marker ]
+    = kit.dialog_end []
+]
+fn keep_marker [int i] int [
+    if [mark_new] [
+        int first = s.first_picked []
+        int c = s.comp
+        float t = mark_at
+        float long = mark_long
+        if [first ge 0] [
+            c = nothing
+            t = m.to_layer first, t
+            long = long mul 100.0 div m.layers[first].stretch
+        ]
+        m.new_marker c, first, t, long, mark_tint, name
+        = s.done 'Add marker', 0
+    ]
+    sys.free m.markers[i].words
+    m.markers[i].words = m.own name
+    m.markers[i].tint = mark_tint
+    m.markers[i].long = mark_long
+    if [m.markers[i].layer ge 0] [ m.markers[i].long = mark_long mul 100.0 div m.layers[m.markers[i].layer].stretch ]
+    s.put_marker i, mark_at
+    m.sort_markers []
+    = s.done 'Change marker', 0
+]
+
+pub fn open_settings [] int [
+    start []
+    = open w_settings
+]
+
+# How Claude Code gets to know this program, for a terminal.
+fn copy_connect [] int [
+    str self = realpath '/proc/self/exe', null
+    if [not self] [ = 0 ]
+    str line = kit.join3 'claude mcp add galva -- \'', self, '\' mcp'
+    rve.stage_set_clipboard line
+    = s.say 'Copied. Run it in a terminal, and Claude can work here.', false
+]
+
+fn settings_window [] int [
+    if [not kit.dialog [window w_settings], 'Settings', 480.0, 382.0] [ = 0 ]
+    float w = kit.in_w sub side sub 24.0
+    float x = kit.in_x add side add 24.0
+    float y = kit.in_y
+    label y, 'Look'
+    int look = kit.segments [part 25, 0], x, y, w, s.theme, 'Dark,Light'
+    if [look ne s.theme] [
+        s.theme = look
+        if [look eq 1] [ theme.set_light [] ] else [ theme.set_dark [] ]
+        kit.again []
+    ]
+    y = y add step
+    label y, 'Preview memory'
+    s.memory = whole [kit.number [part 25, 1], x, y, w, s.memory, 128.0, 65536.0, 16.0, 'MB']
+    y = y add step
+    label y, 'Render with'
+    str list = 'As fast as possible,1 process,2 processes,3 processes,4 processes,6 processes,8 processes,12 processes,16 processes'
+    arr int 9 counts = [0, 1, 2, 3, 4, 6, 8, 12, 16]
+    int old = 0
+    int i = 0
+    while [i lt 9] [
+        if [counts[i] eq s.workers] [ old = i ]
+        i = i add 1
+    ]
+    s.workers = counts[kit.choice [part 25, 2], x, y, w, old, list]
+    y = y add step
+    label y, 'Assistants'
+    s.guests = kit.check [part 25, 3], x, y, 'May work in this window', s.guests
+    y = y add 38.0
+    if [kit.button [part 25, 4], x, y, 226.0, 'Copy command for Claude Code'] [ copy_connect [] ]
+    y = y add step add 4.0
+    kit.paragraph kit.in_x, y, kit.in_w, 'Memory and processes count from the next start. Unsaved work is kept safe every ten seconds and offered again after a crash.', theme.small, theme.mu
+    if [kit.dialog_buttons 'Done', '' ne 0] [ close w_settings ]
+    = kit.dialog_end []
+]
+
+pub fn open_about [] int [
+    start []
+    = open w_about
+]
+
+fn about_window [] int [
+    if [not kit.dialog [window w_about], '', 380.0, 300.0] [ = 0 ]
+    kit.icon icons.mark, [kit.in_x add [[kit.in_w sub 64.0] div 2.0]], kit.in_y, 64.0, theme.ac
+    float y = kit.in_y add 78.0
+    kit.words kit.in_x, y, kit.in_w, 30.0, 'Galva', 22.0, 700, theme.tx, 1
+    kit.words kit.in_x, [y add 32.0], kit.in_w, 20.0, 'Motion graphics for Linux', theme.text, 400, theme.mu, 1
+    kit.words kit.in_x, [y add 54.0], kit.in_w, 20.0, 'Version 0.14.0, written in Zinc', theme.small, 400, theme.mu, 1
+    if [kit.dialog_buttons 'Close', '' ne 0] [ close w_about ]
+    = kit.dialog_end []
+]
+
+# Shortcuts.
+
+int row_at = 0
+
+pub fn open_shortcuts [] int [
+    start []
+    cmd.init []
+    set_query ''
+    open w_shortcuts
+    = kit.focus_on [part 26, 0]
+]
+
+str extra = 'Hold Space and drag|Move the picture;Wheel|Zoom the picture;Shift and drag|Keep it straight, or in proportion;Alt and click a stopwatch|Add an expression;Shift+P, S, R, T, A|Add these rows to the others;Alt+Left, Alt+Right|Move keyframes by a frame;Arrows|Move layers by a pixel;Shift and arrows|Move layers by ten pixels'
+
+fn key_line [float y, str label, str keys] int [
+    kit.words [kit.in_x add 8.0], y, [kit.in_w sub 220.0], 28.0, label, theme.text, 400, theme.tx, 0
+    if [[str.len keys] eq 0] [ = 0 ]
+    float w = kit.width keys, theme.small, 500 add 16.0
+    float x = kit.in_x add kit.in_w sub 14.0 sub w
+    kit.box x, [y add 3.0], w, 22.0, 6.0, theme.s2
+    kit.words x, [y add 3.0], w, 22.0, keys, theme.small, 500, theme.tx, 1
+    = 0
+]
+
+float list_h = 100.0
+fn shortcuts_window [] int [
+    escape w_shortcuts
+    if [not kit.dialog [window w_shortcuts], 'Keyboard shortcuts', 560.0, 600.0] [ = 0 ]
+    if [kit.search [part 26, 0], kit.in_x, kit.in_y, kit.in_w, query, 'Search'] [
+        set_query kit.text
+        kit.scroll_to [part 26, 1], 0.0
+    ]
+    float top = kit.in_y add 42.0
+    float h = kit.in_h add foot sub 42.0
+    float down = kit.scroll [part 26, 1], kit.in_x, top, kit.in_w, h, list_h
+    float y = top sub down
+    str menu = ''
+    int i = 0
+    while [i lt cmd.count] [
+        str keys = cmd.list[i].keys
+        str label = cmd.list[i].label
+        bool fits = [str.len keys] gt 0
+        if [fits] [ fits = library.matches [kit.join3 label, ' ', [kit.join3 keys, ' ', cmd.list[i].menu]], query ]
+        if [fits] [
+            if [not str.eq menu, cmd.list[i].menu] [
+                menu = cmd.list[i].menu
+                kit.words [kit.in_x add 8.0], [y add 10.0], 200.0, 24.0, menu, theme.small, 600, theme.mu, 0
+                y = y add 36.0
+            ]
+            if [y add 28.0 gt top and y lt [top add h]] [ key_line y, label, keys ]
+            y = y add 28.0
+        ]
+        i = i add 1
+    ]
+    bool headed = false
+    i = 0
+    int from = 0
+    int middle = 0
+    while [i le [str.len extra]] [
+        int c = 59
+        if [i lt [str.len extra]] [ c = str.at extra, i ]
+        if [c eq 124] [ middle = i ]
+        if [c eq 59] [
+            str keys = kit.temp [str.slice extra, from, middle]
+            str label = kit.temp [str.slice extra, [middle add 1], i]
+            from = i add 1
+            if [library.matches [kit.join3 label, ' ', keys], query] [
+                if [not headed] [
+                    headed = true
+                    kit.words [kit.in_x add 8.0], [y add 10.0], 200.0, 24.0, 'Mouse and more', theme.small, 600, theme.mu, 0
+                    y = y add 36.0
+                ]
+                if [y add 28.0 gt top and y lt [top add h]] [ key_line y, label, keys ]
+                y = y add 28.0
+            ]
+        ]
+        i = i add 1
+    ]
+    list_h = y add down sub top add 8.0
+    if [list_h lt 10.0] [ kit.words [kit.in_x add 8.0], top, kit.in_w, 28.0, 'Nothing like that.', theme.text, 400, theme.mu, 0 ]
+    kit.scroll_end []
+    = kit.dialog_end []
+]
+
+# The welcome window.
+
+int welcome_work = 0
+pub fn open_welcome [] int [
+    start []
+    welcome_work = s.work
+    = open w_welcome
+]
+
+int waiting = 0
+
+# Opens a recent file (0 and up) or an example (100 and up).
+fn begin_with [int what] int [
+    waiting = what
+    if [not s.changed []] [ = really_begin [] ]
+    = kit.ask [part 27, 50], 'Close this project?', 'It has changes that are not saved yet.', 'Close without saving', '', true
+]
+
+fn really_begin [] int [
+    int what = waiting
+    close w_welcome
+    if [what ge 100] [
+        s.new_project []
+        int c = demo.build [what sub 100]
+        if [c lt 0] [ = 0 ]
+        s.open_comp c
+        s.clear_selection []
+        = s.restart_history []
+    ]
+    if [what ge s.recent_count] [ = 0 ]
+    str file = m.own s.recent[what]
+    s.open_file file
+    sys.free file
+    = 0
+]
+
+fn command [str what] int [
+    cmd.init []
+    chosen = cmd.find what
+    = 0
+]
+
+fn example_name [int i] str [
+    = match i [
+        is 0 [ 'Hello Galva' ]
+        is 1 [ 'Logo reveal' ]
+        else [ 'Orbit' ]
+    ]
+]
+fn example_icon [int i] str [
+    = match i [
+        is 0 [ icons.text ]
+        is 1 [ icons.mark ]
+        else [ icons.orbit ]
+    ]
+]
+
+fn welcome_window [] int [
+    # Something was opened from elsewhere, by an assistant for example.
+    if [welcome_work ne s.work and [kit.dialog_shown [window w_welcome]]] [ close w_welcome ]
+    if [kit.answer [part 27, 50] eq 1] [ really_begin [] ]
+    if [not kit.dialog [window w_welcome], '', 860.0, 498.0] [
+        cards.let_go []
+        = 0
+    ]
+    float x = kit.in_x
+    float y = kit.in_y sub 24.0
+    kit.icon icons.mark, x, y, 40.0, theme.ac
+    kit.words [x add 52.0], [y sub 2.0], 300.0, 26.0, 'Galva', 20.0, 700, theme.tx, 0
+    kit.words [x add 52.0], [y add 22.0], 300.0, 18.0, 'What do you want to make?', theme.text, 400, theme.mu, 0
+    y = y add 68.0
+    float col = 220.0
+    if [kit.main_button [part 27, 0], x, y, col, 'New composition'] [
+        close w_welcome
+        open_comp_settings nothing
+    ]
+    if [kit.button [part 27, 1], x, [y add 40.0], col, 'Open project…'] [
+        close w_welcome
+        command 'open'
+    ]
+    if [kit.button [part 27, 2], x, [y add 80.0], col, 'Import files…'] [
+        close w_welcome
+        command 'import'
+    ]
+    float rx = x add col add 36.0
+    float rw = kit.in_w sub col sub 36.0
+    kit.words rx, [y sub 4.0], rw, 20.0, 'Recent', theme.text, 600, theme.tx, 0
+    if [s.recent_count eq 0] [ kit.words rx, [y add 24.0], rw, 20.0, 'Projects you save show here.', theme.text, 400, theme.mu, 0 ]
+    int i = 0
+    while [i lt s.recent_count and i lt 5] [
+        float ry = y add 22.0 add [i mul 30.0]
+        str base = kit.temp [path.basename s.recent[i]]
+        str dir = kit.temp [path.dirname s.recent[i]]
+        bool pressed = kit.row [part 27, [10 add i]], [rx sub 8.0], ry, [rw add 8.0], 30.0, null, '', 0.0, false
+        kit.icon icons.comp, rx, [ry add 7.0], 16.0, theme.tx
+        float w = kit.words [rx add 26.0], ry, [rw mul 0.6], 30.0, base, theme.text, 500, theme.tx, 0
+        kit.words [rx add 38.0 add w], ry, [rw sub 46.0 sub w], 30.0, dir, theme.small, 400, theme.mu, 0
+        if [pressed] [ begin_with i ]
+        i = i add 1
+    ]
+    float card = [kit.in_w sub 24.0] div 3.0
+    float tall = card mul 0.5625
+    y = kit.in_y add kit.in_h add foot sub tall sub 62.0
+    kit.words x, y, 200.0, 20.0, 'Examples', theme.text, 600, theme.tx, 0
+    i = 0
+    while [i lt 3] [
+        float cx = x add [i mul [card add 12.0]]
+        float cy = y add 30.0
+        bool near = kit.over cx, cy, card, [tall add 28.0]
+        if [near] [ kit.cursor rve.cursor_hand ]
+        if [kit.click [part 27, [20 add i]], cx, cy, card, [tall add 28.0]] [ begin_with [100 add i] ]
+        if [not [cards.show i, cx, cy, card, tall, 10.0, near]] [
+            int color = theme.s2
+            if [near] [ color = theme.s3 ]
+            kit.box cx, cy, card, tall, 10.0, color
+            kit.icon [example_icon i], [cx add [[card sub 28.0] div 2.0]], [cy add [[tall sub 28.0] div 2.0]], 28.0, theme.tx
+        ]
+        kit.words cx, [cy add tall add 6.0], card, 22.0, [example_name i], theme.text, 600, theme.tx, 0
+        i = i add 1
+    ]
+    = kit.dialog_end []
+]
+
+# The command palette: everything that has a name.
+
+int found_room = 200
+ptr int found_kind = null
+ptr int found_item = null
+int found = 0
+int found_revision = 0
+
+# Kinds: 0 command, 1 effect, 2 preset, 3 layer, 4 composition.
+pub fn open_palette [] int [
+    start []
+    cmd.init []
+    set_query ''
+    found_revision = nothing
+    open w_palette
+    = kit.focus_on [part 28, 0]
+]
+
+fn find [int fit, int kind, int item, str text] int [
+    if [found eq found_room] [ = 0 ]
+    if [library.score text, query ne fit] [ = 0 ]
+    found_kind[found] = kind
+    found_item[found] = item
+    found = found add 1
+    = 0
+]
+
+fn find_all [] int [
+    if [not found_kind] [
+        found_kind = sys.alloc found_room
+        found_item = sys.alloc found_room
+    ]
+    if [found_revision eq m.revision] [ = 0 ]
+    found_revision = m.revision
+    found = 0
+    int fit = 3
+    bool some = [str.len query] gt 0
+    while [fit gt 0] [
+        int i = 0
+        while [i lt cmd.count] [
+            if [not str.eq cmd.list[i].name, 'recent' and not str.eq cmd.list[i].name, 'palette'] [ find fit, 0, i, cmd.list[i].label ]
+            i = i add 1
+        ]
+        if [some and s.has_comp []] [
+            i = 0
+            while [i lt m.comps[s.comp].count] [
+                int l = m.comps[s.comp].order[i]
+                find fit, 3, l, m.layers[l].name
+                i = i add 1
+            ]
+        ]
+        if [some] [
+            i = 0
+            while [i lt cat.entry_count] [
+                if [cat.entries[i].space eq cat.in_effect] [ find fit, 1, i, cat.entries[i].label ]
+                i = i add 1
+            ]
+            i = 0
+            while [i lt presets.count] [
+                find fit, 2, i, [presets.name i]
+                i = i add 1
+            ]
+            i = 0
+            while [i lt m.comp_count] [
+                if [m.comps[i].used] [ find fit, 4, i, m.comps[i].name ]
+                i = i add 1
+            ]
+        ]
+        fit = fit sub 1
+    ]
+    if [row_at ge found] [ row_at = m.high 0, [found sub 1] ]
+    = 0
+]
+
+fn take_found [int i] int [
+    if [i lt 0 or i ge found] [ = 0 ]
+    int kind = found_kind[i]
+    int item = found_item[i]
+    close w_palette
+    if [kind eq 0] [ chosen = item ]
+    if [kind eq 1] [ library.apply s.drag_effect, item ]
+    if [kind eq 2] [ library.apply s.drag_preset, item ]
+    if [kind eq 3] [ s.pick_layer item, 0 ]
+    if [kind eq 4] [ s.open_comp item ]
+    = 1
+]
+
+fn palette_window [] int [
+    escape w_palette
+    if [not kit.dialog [window w_palette], '', 560.0, 440.0] [ = 0 ]
+    int wanted = nothing
+    int way = 0
+    if [kit.key eq kit.key_down] [ way = 1 ]
+    if [kit.key eq kit.key_up] [ way = 0 sub 1 ]
+    if [way ne 0] [ kit.use_key [] ]
+    if [kit.key eq kit.key_enter] [
+        wanted = row_at
+        kit.use_key []
+    ]
+    float top = kit.in_y sub 36.0
+    if [kit.search [part 28, 0], kit.in_x, top, [kit.in_w sub 34.0], query, 'Find a command, effect, preset or layer'] [
+        set_query kit.text
+        found_revision = nothing
+        kit.scroll_to [part 28, 1], 0.0
+    ]
+    find_all []
+    float row = 32.0
+    if [way ne 0 and found gt 0] [
+        row_at = [row_at add way add found] mod found
+        kit.scroll_show [part 28, 1], [row_at mul row], row
+    ]
+    top = top add 46.0
+    float h = kit.in_h add foot sub 10.0
+    float down = kit.scroll [part 28, 1], kit.in_x, top, kit.in_w, h, [found mul row]
+    int i = [down div row] as int
+    while [i lt found] [
+        float y = top add [i mul row] sub down
+        if [y gt [top add h]] [ break ]
+        if [kit.row [part 29, i], kit.in_x, y, kit.in_w, row, null, '', 0.0, [i eq row_at]] [ wanted = i ]
+        int item = found_item[i]
+        str icon = 'right'
+        str text = ''
+        str more = ''
+        if [found_kind[i] eq 0] [
+            text = cmd.list[item].label
+            more = cmd.list[item].keys
+            if [[str.len more] eq 0] [ more = cmd.list[item].menu ]
+        ]
+        if [found_kind[i] eq 1] [
+            text = cat.entries[item].label
+            icon = library.group_icon cat.entries[item].group
+            more = 'Effect'
+        ]
+        if [found_kind[i] eq 2] [
+            text = presets.name item
+            icon = library.group_icon [presets.group item]
+            more = 'Preset'
+        ]
+        if [found_kind[i] eq 3] [
+            text = m.layers[item].name
+            icon = controls.kind_icon m.layers[item].kind
+            more = 'Layer'
+        ]
+        if [found_kind[i] eq 4] [
+            text = m.comps[item].name
+            icon = 'comp'
+            more = 'Composition'
+        ]
+        kit.icon [icons.named icon], [kit.in_x add 10.0], [y add 8.0], 16.0, theme.mu
+        kit.words [kit.in_x add 38.0], y, [kit.in_w sub 220.0], row, text, theme.text, 500, theme.tx, 0
+        kit.words [kit.in_x add kit.in_w sub 190.0], y, 176.0, row, more, theme.small, 400, theme.mu, 2
+        i = i add 1
+    ]
+    if [found eq 0] [ kit.words [kit.in_x add 10.0], top, kit.in_w, row, 'Nothing has that name.', theme.text, 400, theme.mu, 0 ]
+    kit.scroll_end []
+    if [wanted ge 0] [ take_found wanted ]
+    = kit.dialog_end []
+]
+
+# What hangs on the mouse while it is dragged over the window, and the end.
+fn dragging [] int [
+    if [s.drag_kind eq 0] [ = 0 ]
+    bool file = s.drag_kind eq s.drag_asset or s.drag_kind eq s.drag_comp
+    bool over = s.drop_here
+    # An empty project takes files anywhere in the middle.
+    if [kit.key eq kit.key_escape] [
+        kit.use_key []
+        s.drag_kind = 0
+    ] else [
+        if [kit.down eq 0] [
+            if [over] [ if [file] [ project.drop [] ] else [ library.drop [] ] ]
+            s.drag_kind = 0
+        ] else [
+            str text = ''
+            str icon = ''
+            if [file] [
+                text = project.drag_name []
+                icon = project.drag_icon []
+                int n = project.drag_count []
+                if [n gt 1] [ text = kit.join [kit.temp [int.str n]], ' things' ]
+            ] else [
+                text = library.drag_name []
+                icon = library.drag_icon []
+            ]
+            float w = kit.width text, theme.text, 500 add 44.0
+            if [w gt 260.0] [ w = 260.0 ]
+            float x = kit.mx add 12.0
+            float y = kit.my add 10.0
+            int back = theme.s3
+            int front = theme.tx
+            if [over] [
+                back = theme.ac
+                front = theme.on_ac
+            ]
+            rve.paint_shadow x, y, w, 30.0, 8.0, 16.0, 0, 90
+            kit.box x, y, w, 30.0, 8.0, back
+            kit.icon [icons.named icon], [x add 9.0], [y add 7.0], 16.0, front
+            kit.words [x add 32.0], y, [w sub 42.0], 30.0, text, theme.text, 500, front, 0
+        ]
+    ]
+    s.drop_here = false
+    s.drop_placed = false
+    s.drop_layer = nothing
+    s.drop_index = nothing
+    s.drop_frame = nothing
+    = 0
+]
+
+pub fn draw [] int [
+    start []
+    if [s.wants_tracking] [
+        s.wants_tracking = false
+        open_tracking []
+    ]
+    if [project.wants_settings ge nothing] [
+        open_comp_settings project.wants_settings
+        project.wants_settings = 0 sub 2
+    ]
+    dragging []
+    pump_export []
+    s.keep_settings []
+    kit.tall = theme.control_big
+    enter = kit.typing and [kit.key eq kit.key_enter or kit.key eq kit.key_num_enter]
+    welcome_window []
+    comp_window []
+    export_window []
+    precompose_window []
+    stretch_window []
+    go_to_window []
+    marker_window []
+    tracking_window []
+    calm_window []
+    settings_window []
+    shortcuts_window []
+    about_window []
+    palette_window []
+    kit.tall = theme.control
+    = 0
+]

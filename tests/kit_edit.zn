@@ -1,0 +1,142 @@
+# Text editing, numbers and times without a window.
+use io
+use '../src/kit_core.zn' as core
+use '../src/kit_edit.zn' as e
+
+int bad = 0
+fn is [str what, str got, str want] int [
+    if [str.eq got, want] [ = 0 ]
+    bad = bad add 1
+    io.print what
+    io.print got
+    io.print want
+    = 1
+]
+fn num [str what, float got, float want] int [
+    float d = got sub want
+    if [d lt 0.00001 and d gt [0.0 sub 0.00001]] [ = 0 ]
+    bad = bad add 1
+    io.print what
+    io.print [float.str got]
+    io.print [float.str want]
+    = 1
+]
+fn at [str what, int caret, int anchor] int [
+    num what, e.caret, caret
+    = num what, e.anchor, anchor
+]
+fn value [str s, float now] float [
+    if [e.parse_number s, now] [ = core.parsed ]
+    = 0.0 sub 777.0
+]
+
+fn main [] int [
+    float none = 0.0 sub 777.0
+    e.open 'hello big world'
+    at 'open', 15, 15
+    e.press core.key_left, false, true, false
+    at 'ctrl left', 10, 10
+    e.press core.key_left, true, true, false
+    at 'ctrl shift left', 6, 10
+    e.insert 'X', false
+    is 'typed over', e.buffer, 'hello Xworld'
+    e.insert 'y', false
+    e.insert 'z', false
+    is 'typed', e.buffer, 'hello Xyzworld'
+    e.undo []
+    is 'one word is one step', e.buffer, 'hello big world'
+    at 'undo has the selection', 6, 10
+    e.redo []
+    is 'redo', e.buffer, 'hello Xyzworld'
+    e.press core.key_home, false, false, false
+    e.press core.key_delete, false, false, false
+    is 'delete', e.buffer, 'ello Xyzworld'
+    e.press core.key_delete, false, true, false
+    is 'ctrl delete', e.buffer, 'Xyzworld'
+    e.undo []
+    is 'deletes in a row are one step', e.buffer, 'hello Xyzworld'
+    e.select_word 2
+    at 'word', 5, 0
+    e.press 120, false, true, false
+    is 'cut', e.buffer, ' Xyzworld'
+    is 'pocket', e.pocket, 'hello'
+    e.press core.key_end, false, false, false
+    e.press 118, false, true, false
+    is 'pasted', e.buffer, ' Xyzworldhello'
+    e.press 97, false, true, false
+    at 'all', 14, 0
+    e.press core.key_back, false, false, false
+    is 'empty', e.buffer, ''
+    e.press core.key_back, false, false, false
+    e.press core.key_left, false, true, false
+    e.press core.key_right, false, true, false
+    at 'nothing to do', 0, 0
+    e.insert 'a\nb\r\nc', false
+    is 'one line', e.buffer, 'a b c'
+    e.open 'Өнгө é'
+    e.press core.key_back, false, false, false
+    is 'two bytes', e.buffer, 'Өнгө '
+    e.press core.key_home, false, false, false
+    e.press core.key_right, false, false, false
+    at 'over one letter', 2, 2
+    e.open 'one\ntwo three\nfour'
+    e.move_to 8, false
+    e.press core.key_home, false, false, true
+    at 'line start', 4, 4
+    e.press core.key_end, true, false, true
+    at 'line end', 13, 4
+    e.press 13, false, false, true
+    is 'enter', e.buffer, 'one\n\n\nfour'
+
+    num 'half', [value '1920/2', 0.0], 960.0
+    num 'sum', [value '2 + 3*4 - 1', 0.0], 13.0
+    num 'brackets', [value '(2+3)*4', 0.0], 20.0
+    num 'more', [value '+=10', 5.0], 15.0
+    num 'less', [value '-= 2.5', 5.0], 2.5
+    num 'times', [value '*=3', 5.0], 15.0
+    num 'part', [value '/=2', 5.0], 2.5
+    num 'minus', [value '-12.5', 5.0], [0.0 sub 12.5]
+    num 'unit', [value '50%', 5.0], 50.0
+    num 'degrees', [value '90°', 5.0], 90.0
+    num 'pixels', [value '12 px', 5.0], 12.0
+    num 'comma', [value '1,5', 5.0], 1.5
+    num 'words', [value 'abc', 5.0], none
+    num 'nothing', [value '', 5.0], none
+    num 'half a sum', [value '3+', 5.0], none
+    num 'by zero', [value '3/0', 5.0], none
+    num 'by zero too', [value '/=0', 5.0], none
+    num 'open bracket', [value '(3', 5.0], none
+    num 'two numbers', [value '3 4', 5.0], none
+
+    is 'plain', [core.number_text 12.5, 2], '12.5'
+    is 'rounded', [core.number_text 12.996, 2], '13'
+    is 'small', [core.number_text 0.05, 2], '0.05'
+    is 'minus', [core.number_text [0.0 sub 3.25], 1], '-3.3'
+    is 'no minus zero', [core.number_text [0.0 sub 0.001], 1], '0'
+    is 'big', [core.number_text 12345678901.0, 1], '12345678901'
+    is 'hundred', [core.number_text 100.0, 1], '100'
+    is 'time', [core.timecode 42.0, 30.0], '0:00:01:12'
+    is 'hour', [core.timecode 108000.0, 30.0], '1:00:00:00'
+    is 'film', [core.timecode 24.0, 23.976], '0:00:01:00'
+    is 'before', [core.timecode [0.0 sub 30.0], 30.0], '-0:00:01:00'
+    is 'seconds', [core.seconds_text 1.48], '1.48 s'
+    is 'minutes', [core.seconds_text 125.0], '2:05'
+
+    num 'frames', [e.parse_time '1:12', 30.0], 42.0
+    num 'full', [e.parse_time '0:01:00:05', 30.0], 1805.0
+    num 'few', [e.parse_time '45', 30.0], 45.0
+    num 'pairs', [e.parse_time '200', 30.0], 60.0
+    num 'seconds', [e.parse_time '2.5s', 30.0], 75.0
+    num 'whole seconds', [e.parse_time '2s', 30.0], 60.0
+    num 'no time', [e.parse_time 'x', 30.0], [0.0 sub 1.0]
+
+    is 'entry', [core.entry '-Dark,Darken,Multiply,-Light,Screen', 2], 'Screen'
+    num 'entries', [core.entries '-Dark,Darken,Multiply,-Light,Screen'], 3.0
+    is 'lines', [core.entry 'a, b\nc', 1], 'c'
+    num 'none', [core.entries ''], 0.0
+    if [not core.has_words 'Gaussian blur', 'BLUR'] [ is 'has', 'no', 'yes' ]
+    if [core.has_words 'Glow', 'blur'] [ is 'has not', 'yes', 'no' ]
+    if [bad gt 0] [ = 1 ]
+    io.print 'kit_edit ok'
+    = 0
+]

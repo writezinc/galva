@@ -1,0 +1,174 @@
+# Workers, the frame cache, a killed worker, and drawing without workers.
+use '../src/engine.zn' as engine
+use '../src/model.zn' as m
+use '../src/render.zn' as render
+use '../src/shared.zn' as sh
+int bad = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+
+# Ticks like the main loop until the frame is there. Milliseconds, or -1.
+fn test_await [int c, int f, int div] int [
+    int t = sh.now []
+    engine.view c, div, f, false
+    while [[sh.now []] sub t lt 30000] [
+        engine.pump []
+        if [engine.cached c, f, div] [ = [sh.now []] sub t ]
+        sh.rest 2000
+    ]
+    = 0 sub 1
+]
+fn count_cached [int c, int n] int [
+    int have = 0
+    int i = 0
+    while [i lt n] [
+        if [engine.cached c, i, 1] [ have = have add 1 ]
+        i = i add 1
+    ]
+    = have
+]
+fn test_fill [int c, int n] int [
+    int t = sh.now []
+    while [[sh.now []] sub t lt 60000] [
+        engine.pump []
+        if [[count_cached c, n] eq n and not [engine.busy []]] [ = [sh.now []] sub t ]
+        engine.wait 12
+    ]
+    = 0 sub 1
+]
+
+# The picture made here must be the one a worker made.
+fn test_equal [int c, int f, int div] bool [
+    ptr int a = engine.frame c, f, div
+    if [not a] [ = false ]
+    int w = render.size_w c, div
+    int h = render.size_h c, div
+    ptr int b = sys.alloc [w mul h]
+    render.frame c, f, div, b, 0, 0, w, h
+    int wrong = 0
+    int i = 0
+    while [i lt [w mul h]] [
+        if [a[i] ne b[i]] [ wrong = wrong add 1 ]
+        i = i add 1
+    ]
+    sys.free b
+    = wrong eq 0
+]
+
+fn main [] int [
+    m.init []
+    render.init []
+    int none = 0 sub 1
+    int c = m.new_comp 'Test', 640, 360, 30.0, 120
+    int l = m.new_layer c, m.l_solid, 'Box', none
+    int p = m.prop l, none, 'position'
+    m.add_key p, 0.0
+    m.set p, 119.0, 500.0, 300.0, 0.0, 0.0
+    m.touch []
+    check [engine.start 3, 256], 'starts'
+    int ms = test_await c, 0, 1
+    check [ms ge 0], 'first frame'
+    io.print 'first frame [ms] ms'
+    check [test_equal c, 0, 1], 'worker draws the same picture'
+    check [engine.frame_w eq 640 and engine.frame_h eq 360], 'size'
+    ms = test_fill c, 120
+    io.print '120 frames in [ms] ms'
+    int n = engine.ready_count []
+    check [n eq 120], 'whole work area is made'
+    check [engine.cached c, 119, 1], 'green line'
+    check [test_equal c, 77, 1], 'later frame is right'
+    # Nothing to do means nothing done.
+    check [not [engine.busy []]], 'rests'
+
+    # Dragging: there is always something to show, and the last state wins.
+    int i = 0
+    int seen = 0
+    while [i lt 40] [
+        m.set p, 0.0, [100.0 add i], 100.0, 0.0, 0.0
+        m.touch []
+        engine.sync []
+        engine.view c, 1, 10.0, false
+        engine.pump []
+        if [engine.nearest c, 10, 1] [ seen = seen add 1 ]
+        sh.rest 5000
+        i = i add 1
+    ]
+    check [seen eq 40], 'something to show while dragging'
+    ms = test_await c, 10, 1
+    check [ms ge 0 and [test_equal c, 10, 1]], 'last state wins'
+
+    # A killed worker is replaced and its frame made again.
+    int victim = engine.worker_pid 0
+    int round = 0
+    while [round lt 5] [
+        m.set p, 0.0, [300.0 add round], 100.0, 0.0, 0.0
+        m.touch []
+        engine.sync []
+        engine.view c, 1, 0.0, true
+        engine.pump []
+        sh.rest 3000
+        sh.hit [engine.worker_pid [round mod 3]]
+        round = round add 1
+    ]
+    ms = test_fill c, 120
+    check [ms ge 0], 'all frames after kills'
+    check [[engine.worker_pid 0] ne victim], 'a new worker'
+
+    # More frames than fit: the ones after the playhead win.
+    int big = m.new_comp 'Large', 1920, 1080, 30.0, 200
+    int bl = m.new_layer big, m.l_solid, 'Box', none
+    int bp = m.prop bl, none, 'position'
+    m.add_key bp, 0.0
+    m.set bp, 199.0, 1500.0, 900.0, 0.0, 0.0
+    m.touch []
+    engine.sync []
+    engine.view big, 1, 50.0, true
+    int t = sh.now []
+    while [[sh.now []] sub t lt 4000] [
+        engine.pump []
+        engine.wait 12
+    ]
+    int near = 0
+    i = 50
+    while [i lt 75] [
+        if [engine.cached big, i, 1] [ near = near add 1 ]
+        i = i add 1
+    ]
+    n = engine.ready_count []
+    io.print 'full HD in 256 MB: [n] kept, [near] of the next 25'
+    check [near ge 24], 'keeps what comes next'
+
+    # Another project has the same numbers for its compositions. Nothing of the
+    # one before may stand in for its frames, also nothing that comes in late.
+    engine.view c, 1, 0.0, false
+    ms = test_fill c, 40
+    check [ms ge 0], 'frames before the other project'
+    engine.view c, 1, 60.0, false
+    engine.other_project []
+    check [[engine.ready_count []] eq 0], 'lets go of the last project'
+    ptr int leftover = engine.nearest c, 10, 1
+    check [not leftover], 'shows nothing of the last project'
+    m.set bp, 0.0, 700.0, 500.0, 0.0, 0.0
+    m.touch []
+    engine.sync []
+    ms = test_fill c, 40
+    check [ms ge 0], 'frames of the other project'
+    check [test_equal c, 10, 1], 'the right ones'
+
+    int pid = engine.worker_pid 1
+    engine.stop []
+    sh.rest 200000
+    check [not [sh.living pid]], 'no process stays behind'
+
+    # The same without workers.
+    check [engine.start 0, 64], 'starts alone'
+    ms = test_await c, 5, 2
+    check [ms ge 0 and [test_equal c, 5, 2]], 'draws alone'
+    if [bad eq 0] [ io.print 'engine ok' ]
+    = bad
+]

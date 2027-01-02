@@ -1,0 +1,2674 @@
+# After Effects projects (.aep), rewritten as the description that lottie.zn
+# reads: the same members a Lottie file has, and a few more for what Lottie
+# does not know. So keyframes, groups and gradients are understood in one place.
+#
+# The file is made of chunks: a name of four letters, a size, then that many
+# bytes, with the high byte first. A chunk called LIST has another name and more
+# chunks inside. A chunk is known here by where it begins, -1 is none.
+#
+# A layer holds a tree of properties. Each has a name that is the same in every
+# language ("ADBE Position"), in a chunk "tdmn", and its value in the next one.
+#
+# Whatever a broken file says, nothing outside of it is read.
+use './json.zn' as json
+use './shared.zn' as sh
+extern fn ldexp [float x, int e] float
+extern fn memcmp [ptr int a, ptr int b, long n] int
+
+int none = -1
+
+pub str problem = ''
+
+bytes b = null
+int size = 0
+
+fn byte [int at] int [
+    if [at lt 0 or at ge size] [ = 0 ]
+    = [bytes.at b, at] band 255
+]
+fn two [int at] int [ = [[byte at] shl 8] add byte [at add 1] ]
+fn four [int at] int [ = [[two at] mul 65536] add two [at add 2] ]
+# Signed: in frames and seconds before the start.
+fn whole [int at] int [
+    int n = [two at] 
+    if [n ge 32768] [ n = n sub 65536 ]
+    = n mul 65536 add two [at add 2]
+]
+# A number of eight bytes. One that is none, or beyond all sense, is 0.
+bytes turned = null
+fn real [int at] float [
+    if [at lt 0 or at add 8 gt size] [ = 0.0 ]
+    if [not turned] [ turned = bytes.alloc 8 ]
+    int i = 0
+    while [i lt 8] [
+        bytes.set turned, i, [byte [at add 7 sub i]]
+        i = i add 1
+    ]
+    ptr float seen = [bytes.ptr turned] as ptr float
+    float x = seen[0]
+    if [not [x gt [0.0 sub 1000000000.0] and x lt 1000000000.0]] [ = 0.0 ]
+    = x
+]
+# And one of four bytes.
+fn small [int at] float [
+    int high = two at
+    int e = [high shr 7] band 255
+    if [e eq 0 or e gt 157] [ = 0.0 ]
+    int m = [[high band 127] add 128] mul 65536 add two [at add 2]
+    float x = ldexp [m mul 1.0], [e sub 150]
+    if [high ge 32768] [ x = 0.0 sub x ]
+    = x
+]
+
+# Chunks.
+
+fn letters [int at, str name] bool [
+    = at ge 0 and [byte at] eq [str.at name, 0] and [byte [at add 1]] eq [str.at name, 1] and [byte [at add 2]] eq [str.at name, 2] and [byte [at add 3]] eq [str.at name, 3]
+]
+fn is_list [int p] bool [ = letters p, 'LIST' ]
+fn isa [int p, str name] bool [
+    if [is_list p] [ = letters [p add 8], name ]
+    = letters p, name
+]
+fn inside [int p] int [
+    if [is_list p] [ = p add 12 ]
+    = p add 8
+]
+fn end_of [int p] int [
+    int n = four [p add 4]
+    if [n lt 0 or n gt [size sub p sub 8]] [ = size ]
+    = p add 8 add n
+]
+fn first [int p] int [
+    if [p lt 0] [ = none ]
+    int at = inside p
+    if [at add 8 gt end_of p] [ = none ]
+    = at
+]
+fn next [int p, int up] int [
+    int at = end_of p
+    at = at add [[at sub p] band 1]
+    if [at add 8 gt end_of up] [ = none ]
+    = at
+]
+fn child [int p, str name] int [
+    int at = first p
+    while [at ge 0] [
+        if [isa at, name] [ = at ]
+        at = next at, p
+    ]
+    = none
+]
+fn list_in [int p, str name] int [
+    int at = first p
+    while [at ge 0] [
+        if [is_list at and [isa at, name]] [ = at ]
+        at = next at, p
+    ]
+    = none
+]
+
+# Bytes as words, the caller frees them. Lines end as they do here.
+fn words [int from, int to] str [
+    if [from lt 0 or to gt size or to le from] [ = str.slice '', 0, 0 ]
+    bytes copy = bytes.alloc [to sub from]
+    int n = 0
+    while [from lt to] [
+        int ch = byte from
+        if [ch eq 0] [ break ]
+        if [ch eq 13] [
+            ch = 10
+            if [[byte [from add 1]] eq 10] [ from = from add 1 ]
+        ]
+        bytes.set copy, n, ch
+        n = n add 1
+        from = from add 1
+    ]
+    bytes part = bytes.slice copy, 0, n
+    str made = bytes.to_str part
+    bytes.free part
+    bytes.free copy
+    = made
+]
+# What a chunk says. "-_0_/-" is written where a name was never changed.
+fn text_of [int p] str [
+    if [p lt 0] [ = str.slice '', 0, 0 ]
+    str made = words [inside p], [end_of p]
+    if [str.eq made, '-_0_/-'] [
+        sys.free made
+        = str.slice '', 0, 0
+    ]
+    = made
+]
+# A chunk that holds the name, in a chunk of its own or (before 2017) as it is.
+fn name_in [int p] str [
+    if [p lt 0] [ = str.slice '', 0, 0 ]
+    int own = child p, 'Utf8'
+    if [own ge 0] [ = text_of own ]
+    = text_of p
+]
+
+# Properties.
+
+int g_place = 0
+# Does the chunk "tdmn" say this name?
+fn says [int p, str name] bool [
+    int n = str.len name
+    int at = inside p
+    if [at add n ge size] [ = false ]
+    if [[byte [at add n]] ne 0] [ = false ]
+    = [memcmp [sh.byte_at [[bytes.ptr b] as ptr int], at], [name as ptr int], n] eq 0
+]
+fn begins [int p, str name] bool [
+    int n = str.len name
+    int at = inside p
+    if [at add n gt size] [ = false ]
+    = [memcmp [sh.byte_at [[bytes.ptr b] as ptr int], at], [name as ptr int], n] eq 0
+]
+# The value with this name in a group.
+fn prop [int group, str name] int [
+    int at = first group
+    while [at ge 0] [
+        if [isa at, 'tdmn'] [ if [says at, name] [ = value_after at, group ] ]
+        at = next at, group
+    ]
+    = none
+]
+# The lists after a name; a mask has its settings in between.
+fn value_after [int at, int group] int [
+    at = next at, group
+    while [at ge 0] [
+        if [isa at, 'tdmn'] [ = none ]
+        if [is_list at] [ = at ]
+        at = next at, group
+    ]
+    = none
+]
+# The small numbers about a group or property: 1 is switched on.
+fn flags_of [int p] int [
+    int at = child p, 'tdsb'
+    if [at lt 0] [ = 1 ]
+    = four [at add 8]
+]
+fn is_on [int p] bool [ = [[flags_of p] band 1] eq 1 ]
+
+int p_dims = 0
+int p_value = -1
+int p_keys = -1
+int p_count = 0
+int p_size = 0
+int p_words = -1
+bool p_place = false
+bool p_color = false
+bool p_bare = false
+fn open_prop [int at] int [
+    p_dims = 0
+    p_value = none
+    p_keys = none
+    p_count = 0
+    p_words = none
+    p_place = false
+    p_color = false
+    p_bare = false
+    if [at lt 0] [ = 0 ]
+    if [not isa at, 'tdbs'] [ at = list_in at, 'tdbs' ]
+    if [at lt 0] [ = 0 ]
+    int kid = first at
+    while [kid ge 0] [
+        if [isa kid, 'tdb4'] [
+            # Colors have four. More is damage.
+            p_dims = m_low [two [kid add 10]], 4
+            p_place = [[byte [kid add 13]] band 8] ne 0
+            p_bare = [[byte [kid add 65]] band 1] ne 0
+            p_color = [[byte [kid add 67]] band 1] ne 0
+        ]
+        if [isa kid, 'cdat'] [
+            p_value = kid add 8
+            p_dims = m_low p_dims, [[end_of kid sub p_value] div 8]
+        ]
+        if [isa kid, 'Utf8'] [ p_words = kid ]
+        if [isa kid, 'list'] [
+            int about = child kid, 'lhd3'
+            int data = child kid, 'ldat'
+            if [about ge 0 and data ge 0] [
+                p_count = two [about add 18]
+                p_size = two [about add 26]
+                p_keys = data add 8
+                if [p_size lt 8] [ p_count = 0 ]
+                else [ p_count = m_low p_count, [[end_of data sub p_keys] div p_size] ]
+            ]
+        ]
+        kid = next kid, at
+    ]
+    = 0
+]
+fn m_low [int x, int y] int [
+    if [x lt y] [ = x ]
+    = y
+]
+fn most_of [float x, float y] float [
+    if [x gt y] [ = x ]
+    = y
+]
+fn size_of [float x] float [
+    if [x lt 0.0] [ = 0.0 sub x ]
+    = x
+]
+
+# The composition that is written: frames a second, how long one is in the
+# file, and the layer's place in it.
+float rate = 30.0
+float ticks = 512.0
+float began = 0.0
+float slow = 1.0
+
+# What is done to a value on the way, and what it is when the file is silent.
+arr float 4 by = [1.0, 1.0, 1.0, 1.0]
+arr float 4 other = [0.0, 0.0, 0.0, 0.0]
+float more = 0.0
+# Added to each number: where the space begins.
+arr float 4 aside = [0.0, 0.0, 0.0, 0.0]
+fn start_with [float a, float c, float d] int [
+    other[0] = a
+    other[1] = c
+    other[2] = d
+    other[3] = 0.0
+    = 0
+]
+fn times [float x] int [
+    by[0] = x
+    by[1] = x
+    by[2] = x
+    by[3] = x
+    more = 0.0
+    = 0
+]
+
+# One number there is two here.
+bool both_same = false
+int as_it_is = 0
+int as_color = 1
+int as_path = 2
+int as_ramp = 3
+int as_turns = 4
+
+# One value. Colors have their opacity first there, 0 to 255.
+fn put_value [str key, int at, int dims, int how, int have] int [
+    if [how eq as_color] [
+        json.list key
+        int i = 0
+        while [i lt 3] [
+            if [at lt 0 or have lt 4] [ json.exact '', other[i] ]
+            else [ json.exact '', [[real [at add 8 add [i mul 8]]] div 255.0] ]
+            i = i add 1
+        ]
+        json.exact '', 1.0
+        = json.end []
+    ]
+    if [dims eq 1] [
+        float x = other[0]
+        if [at ge 0 and have gt 0] [ x = [real at] mul by[0] add more ]
+        = json.exact key, x
+    ]
+    json.list key
+    int i = 0
+    while [i lt dims] [
+        float x = other[i]
+        int from = i
+        if [both_same] [ from = 0 ]
+        if [at ge 0 and from lt have] [ x = [real [at add [from mul 8]]] mul by[i] add more add aside[i] ]
+        json.exact '', x
+        i = i add 1
+    ]
+    = json.end []
+]
+fn put_numbers [str key, int at, int n, float times_, bool scaled] int [
+    json.list key
+    int i = 0
+    while [i lt n] [
+        float x = [real [at add [i mul 8]]] mul times_
+        if [scaled] [ x = x mul by[i] ]
+        json.exact '', x
+        i = i add 1
+    ]
+    = json.end []
+]
+
+fn put_turns [str key, int at] int [
+    json.list key
+    int i = 0
+    while [i lt 3] [
+        float x = 0.0
+        if [at ge 0] [ x = real [at add 8 add [i mul 8]] ]
+        json.exact '', x
+        i = i add 1
+    ]
+    = json.end []
+]
+
+# A property with everything it has. `box` are the shapes or gradients of one
+# that has its values outside of its keyframes.
+fn put_prop [str key, int at, int dims, int how, int box] int [
+    open_prop at
+    json.object key
+    if [p_words ge 0 and how ne as_path and how ne as_ramp] [
+        str text = text_of p_words
+        if [[str.len text] gt 0] [ json.text 'x', text ]
+        sys.free text
+    ]
+    if [p_count gt 0] [
+        json.list 'k'
+        int i = 0
+        int thing = first box
+        while [i lt p_count] [
+            put_key i, dims, how, thing
+            if [thing ge 0] [
+                int then = next thing, box
+                if [then ge 0] [ thing = then ]
+            ]
+            i = i add 1
+        ]
+        json.end []
+    ] else [
+        if [how eq as_path] [ put_path 'k', [first box] ]
+        if [how eq as_ramp] [ put_ramp 'k', [first box] ]
+        if [how eq as_turns] [ put_turns 'k', [first box] ]
+        if [how ne as_path and how ne as_ramp and how ne as_turns] [ put_value 'k', p_value, dims, how, p_dims ]
+    ]
+    = json.end []
+]
+
+# A keyframe is its time, how it is entered and left, and numbers whose order
+# depends on the kind of value. Speeds are for a second. Those of places, colors
+# and paths are one number, along the way.
+fn put_key [int i, int dims, int how, int thing] int [
+    int at = p_keys add [i mul p_size]
+    int have = p_dims
+    bool single = p_place or p_color or p_bare or how ge as_color
+    int value = at add 8
+    int speeds = value add [have mul 8]
+    int n = have
+    if [single] [
+        speeds = at add 24
+        value = at add 56
+        n = 1
+    ]
+    # What does not fit is not there.
+    int room = [p_size sub [value sub at]] div 8
+    have = m_low have, room
+    json.object ''
+    json.exact 't', [began add [[whole at] div ticks mul slow]]
+    if [how eq as_turns] [ put_turns 's', thing ]
+    else [ if [how eq as_path or how eq as_ramp] [
+        json.list 's'
+        if [how eq as_path] [ put_path '', thing ]
+        else [ put_ramp_numbers thing ]
+        json.end []
+    ] else [
+        # A single number is a list too, that is how keyframes are written.
+        if [dims eq 1] [
+            json.list 's'
+            put_value '', value, 1, how, have
+            json.end []
+        ] else [ put_value 's', value, dims, how, have ]
+    ] ]
+    int out = byte [at add 5]
+    if [out eq 3] [ json.whole 'h', 1 ]
+    float unit = 1.0 div rate
+    if [how eq as_path or how eq as_ramp or how eq as_turns] [ unit = 1.0 ]
+    if [how eq as_color] [ unit = unit div 255.0 ]
+    # The way of two equal numbers is longer than that of one.
+    if [both_same] [ unit = unit mul 1.41421356 ]
+    bool scaled = how eq as_it_is
+    if [out eq 2] [
+        put_numbers 'os', [speeds add [n mul 16]], n, unit, scaled
+        put_numbers 'oi', [speeds add [n mul 24]], n, 1.0, false
+    ]
+    # The arrival at the next one belongs to this way.
+    if [i add 1 lt p_count] [
+        int then = at add p_size
+        int after = speeds add p_size
+        if [[byte [then add 4]] eq 2] [
+            put_numbers 'is', after, n, unit, scaled
+            put_numbers 'ii', [after add [n mul 8]], n, 1.0, false
+        ]
+        if [p_place and how ne as_turns and p_size ge [56 add [have mul 24]] and dims gt 1] [
+            put_numbers 'to', [value add [have mul 16]], [m_low have, 4], 1.0, true
+            put_numbers 'ti', [value add p_size add [have mul 8]], [m_low have, 4], 1.0, true
+        ]
+    ]
+    = json.end []
+]
+
+# Short ways to write the usual ones.
+fn number [str key, int at, float start] int [
+    times 1.0
+    start_with start, 0.0, 0.0
+    = put_prop key, at, 1, as_it_is, none
+]
+fn percent [str key, int at, float start] int [
+    times 100.0
+    start_with [start], 0.0, 0.0
+    = put_prop key, at, 1, as_it_is, none
+]
+fn pair [str key, int at, float x, float y] int [
+    times 1.0
+    start_with x, y, 0.0
+    = put_prop key, at, 2, as_it_is, none
+]
+fn color [str key, int at, float r, float g, float blue] int [
+    start_with r, g, blue
+    = put_prop key, at, 4, as_color, none
+]
+# A choice that never moves, as a bare number.
+fn choice [str key, int at, int start] int [
+    open_prop at
+    float x = start mul 1.0
+    if [p_value ge 0] [ x = real p_value ]
+    if [p_count gt 0] [ x = real [p_keys add 8] ]
+    = json.exact key, x
+]
+fn value_of [int at, float start] float [
+    open_prop at
+    if [p_value ge 0] [ = real p_value ]
+    if [p_count gt 0] [ = real [p_keys add 8] ]
+    = start
+]
+
+# Paths: places inside a box, the point, its outgoing handle, then the incoming
+# one of the next. Masks of pictures are measured in parts of the picture.
+float wide = 1.0
+float high = 1.0
+int points = -1
+int point_count = 0
+float box_x = 0.0
+float box_y = 0.0
+float box_w = 0.0
+float box_h = 0.0
+fn across [int i] float [ = [box_x add [[small [points add [i mul 8]]] mul box_w]] mul wide ]
+fn down [int i] float [ = [box_y add [[small [points add [i mul 8] add 4]] mul box_h]] mul high ]
+fn put_path [str key, int shape] int [
+    points = none
+    int n = 0
+    bool closed = true
+    int about = child shape, 'shph'
+    int list = child shape, 'list'
+    int data = child list, 'ldat'
+    if [about ge 0 and data ge 0] [
+        closed = [[byte [about add 11]] band 8] eq 0
+        box_x = small [about add 12]
+        box_y = small [about add 16]
+        box_w = [small [about add 20]] sub box_x
+        box_h = [small [about add 24]] sub box_y
+        points = data add 8
+        point_count = [end_of data sub points] div 8
+        n = [point_count add 2] div 3
+    ]
+    json.object key
+    json.flag 'c', closed
+    int part = 0
+    while [part lt 3] [
+        if [part eq 0] [ json.list 'v' ]
+        if [part eq 1] [ json.list 'o' ]
+        if [part eq 2] [ json.list 'i' ]
+        int i = 0
+        while [i lt n] [
+            int me = i mul 3
+            int to = me
+            if [part eq 1 and me add 1 lt point_count] [ to = me add 1 ]
+            if [part eq 2] [
+                to = me sub 1
+                if [i eq 0] [ to = n mul 3 sub 1 ]
+                if [to ge point_count] [ to = me ]
+            ]
+            float x = across to
+            float y = down to
+            if [part gt 0] [
+                x = x sub across me
+                y = y sub down me
+            ]
+            json.list ''
+            json.exact '', x
+            json.exact '', y
+            json.end []
+            i = i add 1
+        ]
+        json.end []
+        part = part add 1
+    ]
+    = json.end []
+]
+
+# Gradients are written as XML: lists of numbers between <array> and </array>,
+# those with three are opacities and those with six are colors.
+arr float 6 stop = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+ptr float stops = null
+int stop_count = 0
+int stop_room = 0
+fn find [int from, int to, str text] int [
+    int n = str.len text
+    int start = str.at text, 0
+    while [from add n le to] [
+        if [[byte from] eq start] [ if [[memcmp [sh.byte_at [[bytes.ptr b] as ptr int], from], [text as ptr int], n] eq 0] [ = from ] ]
+        from = from add 1
+    ]
+    = none
+]
+fn read_number [int at, int to] float [
+    bool under = false
+    if [[byte at] eq 45] [
+        under = true
+        at = at add 1
+    ]
+    float x = 0.0
+    float unit = 0.0
+    int up = 0
+    while [at lt to] [
+        int ch = byte at
+        if [ch eq 101 or ch eq 69] [
+            up = [read_number [at add 1], to] as int
+            break
+        ]
+        if [ch eq 46 and unit eq 0.0] [ unit = 1.0 ]
+        else [
+            if [ch lt 48 or ch gt 57] [ break ]
+            x = x mul 10.0 add [ch sub 48]
+            if [unit gt 0.0] [ unit = unit mul 10.0 ]
+        ]
+        at = at add 1
+    ]
+    if [unit gt 0.0] [ x = x div unit ]
+    if [under] [ x = 0.0 sub x ]
+    while [up gt 0 and up lt 300] [
+        x = x mul 10.0
+        up = up sub 1
+    ]
+    while [up lt 0 and up gt -300] [
+        x = x div 10.0
+        up = up add 1
+    ]
+    if [not [x gt [0.0 sub 1000000000.0] and x lt 1000000000.0]] [ = 0.0 ]
+    = x
+]
+fn read_ramp [int p, int width] int [
+    stop_count = 0
+    int at = inside p
+    int to = end_of p
+    while [p ge 0] [
+        at = find at, to, '<array>'
+        if [at lt 0] [ break ]
+        int last = find at, to, '</array>'
+        if [last lt 0] [ break ]
+        int n = 0
+        at = find at, last, '<float>'
+        while [at ge 0] [
+            if [n lt 6] [ stop[n] = read_number [at add 7], last ]
+            n = n add 1
+            at = find [at add 7], last, '<float>'
+        ]
+        if [n eq width] [ add_stop width ]
+        at = last
+    ]
+    = stop_count
+]
+# Sorted by place. With a middle that is not in the middle, half of the way is
+# a stop of its own.
+fn add_stop [int width] int [
+    if [stop_count add 1 ge stop_room] [
+        stop_room = stop_room mul 2 add 32
+        if [stops] [ stops = sys.realloc stops, [stop_room mul 6] ]
+        else [ stops = sys.alloc [stop_room mul 6] ]
+    ]
+    int at = stop_count
+    while [at gt 0] [
+        if [stops[at mul 6 sub 6] le stop[0]] [ break ]
+        int k = 0
+        while [k lt 6] [
+            stops[at mul 6 add k] = stops[at mul 6 sub 6 add k]
+            k = k add 1
+        ]
+        at = at sub 1
+    ]
+    int k = 0
+    while [k lt 6] [
+        stops[at mul 6 add k] = stop[k]
+        k = k add 1
+    ]
+    stop_count = stop_count add 1
+    = at
+]
+fn is_uneven [int i] bool [
+    if [i add 1 ge stop_count] [ = false ]
+    = [size_of [stops[i mul 6 add 1] sub 0.5]] gt 0.005
+]
+fn put_stops [int width] int [
+    int i = 0
+    while [i lt stop_count] [
+        int at = i mul 6
+        json.exact '', stops[at]
+        int k = 2
+        while [k lt width and k lt 5] [
+            json.exact '', stops[at add k]
+            k = k add 1
+        ]
+        if [is_uneven i] [
+            json.exact '', [stops[at] add [[stops[at add 6] sub stops[at]] mul stops[at add 1]]]
+            k = 2
+            while [k lt width and k lt 5] [
+                json.exact '', [[stops[at add k] add stops[at add 6 add k]] div 2.0]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+# How many colors, with those in the middle.
+fn count_colors [int p] int [
+    read_ramp p, 6
+    int n = stop_count
+    int i = 0
+    while [i lt stop_count] [
+        if [is_uneven i] [ n = n add 1 ]
+        i = i add 1
+    ]
+    = n
+]
+fn put_ramp_numbers [int p] int [
+    read_ramp p, 6
+    put_stops 6
+    read_ramp p, 3
+    = put_stops 3
+]
+fn put_ramp [str key, int p] int [
+    json.list key
+    put_ramp_numbers p
+    = json.end []
+]
+fn put_gradient [int group] int [
+    int at = prop group, 'ADBE Vector Grad Colors'
+    int box = child at, 'GCky'
+    json.object 'g'
+    json.whole 'p', [count_colors [first box]]
+    if [box ge 0] [ put_prop 'k', at, 1, as_ramp, box ]
+    = json.end []
+]
+
+# Shapes. The members are those of Lottie.
+
+fn shape [str ty, int group] int [
+    json.object ''
+    json.text 'ty', ty
+    str name = name_in [child group, 'tdsn']
+    json.text 'nm', name
+    sys.free name
+    if [not is_on group] [ json.flag 'hd', true ]
+    = 0
+]
+fn put_dashes [int group] int [
+    int at = first group
+    bool open = false
+    while [at ge 0] [
+        if [isa at, 'tdmn'] [
+            str kind = ''
+            if [begins at, 'ADBE Vector Stroke Dash '] [ kind = 'd' ]
+            if [begins at, 'ADBE Vector Stroke Gap '] [ kind = 'g' ]
+            if [says at, 'ADBE Vector Stroke Offset'] [ kind = 'o' ]
+            int value = value_after at, group
+            if [[str.len kind] gt 0 and value ge 0] [
+                if [not open] [ json.list 'd' ]
+                open = true
+                json.object ''
+                json.text 'n', kind
+                number 'v', value, 0.0
+                json.end []
+            ]
+        ]
+        at = next at, group
+    ]
+    if [open] [ json.end [] ]
+    = 0
+]
+fn put_stroke [int g] int [
+    percentage 'o', [prop g, 'ADBE Vector Stroke Opacity']
+    number 'w', [prop g, 'ADBE Vector Stroke Width'], 2.0
+    choice 'lc', [prop g, 'ADBE Vector Stroke Line Cap'], 1
+    choice 'lj', [prop g, 'ADBE Vector Stroke Line Join'], 1
+    choice 'ml', [prop g, 'ADBE Vector Stroke Miter Limit'], 4
+    put_dashes [prop g, 'ADBE Vector Stroke Dashes']
+    int taper = prop g, 'ADBE Vector Stroke Taper'
+    int wave = prop g, 'ADBE Vector Stroke Wave'
+    if [[value_of [prop taper, 'ADBE Vector Taper Length Units'], 1.0] gt 1.5] [ json.whole 'taper_unit', 1 ]
+    given 'taper_start', taper, 'ADBE Vector Taper Start Length', 1
+    given 'taper_end', taper, 'ADBE Vector Taper End Length', 1
+    given 'taper_start_width', taper, 'ADBE Vector Taper Start Width', 1
+    given 'taper_end_width', taper, 'ADBE Vector Taper End Width', 1
+    given 'taper_start_ease', taper, 'ADBE Vector Taper Start Ease', 1
+    given 'taper_end_ease', taper, 'ADBE Vector Taper End Ease', 1
+    if [[value_of [prop wave, 'ADBE Vector Taper Wave Units'], 1.0] gt 1.5] [ json.whole 'wave_unit', 1 ]
+    given 'wave', wave, 'ADBE Vector Taper Wave Amount', 1
+    given 'wave_length', wave, 'ADBE Vector Taper Wavelength', 1
+    given 'wave_phase', wave, 'ADBE Vector Taper Wave Phase', 1
+    = 0
+]
+fn percentage [str key, int at] int [ = number key, at, 100.0 ]
+fn put_ramp_ends [int g] int [
+    choice 't', [prop g, 'ADBE Vector Grad Type'], 1
+    pair 's', [prop g, 'ADBE Vector Grad Start Pt'], 0.0, 0.0
+    pair 'e', [prop g, 'ADBE Vector Grad End Pt'], 100.0, 0.0
+    number 'h', [prop g, 'ADBE Vector Grad HiLite Length'], 0.0
+    number 'a', [prop g, 'ADBE Vector Grad HiLite Angle'], 0.0
+    = put_gradient g
+]
+fn put_shapes [int group, int depth] int [
+    int at = first group
+    while [at ge 0] [
+        if [isa at, 'tdmn'] [
+            int g = value_after at, group
+            if [g ge 0] [ put_shape at, g, depth ]
+        ]
+        at = next at, group
+    ]
+    = 0
+]
+fn put_shape [int at, int g, int depth] int [
+    if [says at, 'ADBE Vector Group'] [
+        if [depth gt 20] [ = 0 ]
+        shape 'gr', g
+        json.list 'it'
+        put_shapes [prop g, 'ADBE Vectors Group'], [depth add 1]
+        int t = prop g, 'ADBE Vector Transform Group'
+        json.object ''
+        json.text 'ty', 'tr'
+        int anchor = prop t, 'ADBE Vector Anchor'
+        if [anchor lt 0] [ anchor = prop t, 'ADBE Vector Anchor Point' ]
+        pair 'a', anchor, 0.0, 0.0
+        pair 'p', [prop t, 'ADBE Vector Position'], 0.0, 0.0
+        pair 's', [prop t, 'ADBE Vector Scale'], 100.0, 100.0
+        number 'r', [prop t, 'ADBE Vector Rotation'], 0.0
+        number 'sk', [prop t, 'ADBE Vector Skew'], 0.0
+        number 'sa', [prop t, 'ADBE Vector Skew Axis'], 0.0
+        percentage 'o', [prop t, 'ADBE Vector Group Opacity']
+        json.end []
+        json.end []
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Shape - Group'] [
+        shape 'sh', g
+        choice 'd', [prop g, 'ADBE Vector Shape Direction'], 1
+        int path = prop g, 'ADBE Vector Shape'
+        wide = 1.0
+        high = 1.0
+        put_prop 'ks', path, 1, as_path, [child path, 'omks']
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Shape - Rect'] [
+        shape 'rc', g
+        choice 'd', [prop g, 'ADBE Vector Shape Direction'], 1
+        pair 's', [prop g, 'ADBE Vector Rect Size'], 100.0, 100.0
+        pair 'p', [prop g, 'ADBE Vector Rect Position'], 0.0, 0.0
+        number 'r', [prop g, 'ADBE Vector Rect Roundness'], 0.0
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Shape - Ellipse'] [
+        shape 'el', g
+        choice 'd', [prop g, 'ADBE Vector Shape Direction'], 1
+        pair 's', [prop g, 'ADBE Vector Ellipse Size'], 100.0, 100.0
+        pair 'p', [prop g, 'ADBE Vector Ellipse Position'], 0.0, 0.0
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Shape - Star'] [
+        shape 'sr', g
+        choice 'd', [prop g, 'ADBE Vector Shape Direction'], 1
+        choice 'sy', [prop g, 'ADBE Vector Star Type'], 1
+        number 'pt', [prop g, 'ADBE Vector Star Points'], 5.0
+        pair 'p', [prop g, 'ADBE Vector Star Position'], 0.0, 0.0
+        number 'r', [prop g, 'ADBE Vector Star Rotation'], 0.0
+        number 'ir', [prop g, 'ADBE Vector Star Inner Radius'], 50.0
+        number 'or', [prop g, 'ADBE Vector Star Outer Radius'], 100.0
+        number 'is', [prop g, 'ADBE Vector Star Inner Roundess'], 0.0
+        number 'os', [prop g, 'ADBE Vector Star Outer Roundess'], 0.0
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Graphic - Fill'] [
+        shape 'fl', g
+        color 'c', [prop g, 'ADBE Vector Fill Color'], 1.0, 0.0, 0.0
+        percentage 'o', [prop g, 'ADBE Vector Fill Opacity']
+        choice 'r', [prop g, 'ADBE Vector Fill Rule'], 1
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Graphic - Stroke'] [
+        shape 'st', g
+        color 'c', [prop g, 'ADBE Vector Stroke Color'], 1.0, 1.0, 1.0
+        put_stroke g
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Graphic - G-Fill'] [
+        shape 'gf', g
+        put_ramp_ends g
+        percentage 'o', [prop g, 'ADBE Vector Fill Opacity']
+        choice 'r', [prop g, 'ADBE Vector Fill Rule'], 1
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Graphic - G-Stroke'] [
+        shape 'gs', g
+        put_ramp_ends g
+        put_stroke g
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Filter - Merge'] [
+        shape 'mm', g
+        choice 'mm', [prop g, 'ADBE Vector Merge Type'], 1
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Filter - Trim'] [
+        shape 'tm', g
+        number 's', [prop g, 'ADBE Vector Trim Start'], 0.0
+        percentage 'e', [prop g, 'ADBE Vector Trim End']
+        number 'o', [prop g, 'ADBE Vector Trim Offset'], 0.0
+        choice 'm', [prop g, 'ADBE Vector Trim Type'], 1
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Filter - RC'] [
+        shape 'rd', g
+        number 'r', [prop g, 'ADBE Vector RoundCorner Radius'], 10.0
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Filter - Offset'] [
+        shape 'op', g
+        number 'a', [prop g, 'ADBE Vector Offset Amount'], 10.0
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Filter - PB'] [
+        shape 'pb', g
+        number 'a', [prop g, 'ADBE Vector PuckerBloat Amount'], 0.0
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Filter - Twist'] [
+        shape 'tw', g
+        number 'a', [prop g, 'ADBE Vector Twist Angle'], 0.0
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Filter - Zigzag'] [
+        shape 'zz', g
+        number 's', [prop g, 'ADBE Vector Zigzag Size'], 10.0
+        number 'r', [prop g, 'ADBE Vector Zigzag Detail'], 5.0
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Filter - Roughen'] [
+        shape 'wp', g
+        number 's', [prop g, 'ADBE Vector Roughen Size'], 10.0
+        number 'r', [prop g, 'ADBE Vector Roughen Detail'], 10.0
+        number 'f', [prop g, 'ADBE Vector Temporal Freq'], 2.0
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Filter - Repeater'] [
+        shape 'rp', g
+        number 'c', [prop g, 'ADBE Vector Repeater Copies'], 3.0
+        number 'o', [prop g, 'ADBE Vector Repeater Offset'], 0.0
+        choice 'm', [prop g, 'ADBE Vector Repeater Order'], 1
+        int t = prop g, 'ADBE Vector Repeater Transform'
+        json.object 'tr'
+        json.text 'ty', 'tr'
+        int anchor = prop t, 'ADBE Vector Repeater Anchor'
+        if [anchor lt 0] [ anchor = prop t, 'ADBE Vector Repeater Anchor Point' ]
+        pair 'a', anchor, 0.0, 0.0
+        pair 'p', [prop t, 'ADBE Vector Repeater Position'], 100.0, 0.0
+        times 100.0
+        start_with 100.0, 100.0, 0.0
+        put_prop 's', [prop t, 'ADBE Vector Repeater Scale'], 2, as_it_is, none
+        number 'r', [prop t, 'ADBE Vector Repeater Rotation'], 0.0
+        percent 'so', [prop t, 'ADBE Vector Repeater Start Opacity'], 100.0
+        percent 'eo', [prop t, 'ADBE Vector Repeater End Opacity'], 100.0
+        json.end []
+        = json.end []
+    ]
+    if [says at, 'ADBE Vector Filter - Wiggler'] [ leave_out 'transforms that wiggle' ]
+    = 0
+]
+
+# What was not taken over, for a message at the end.
+ptr str lost = null
+int lost_count = 0
+fn leave_out [str what] int [
+    if [not lost] [ lost = sys.alloc 40 ]
+    int i = 0
+    while [i lt lost_count] [
+        if [str.eq lost[i], what] [ = 0 ]
+        i = i add 1
+    ]
+    if [lost_count ge 40] [ = 0 ]
+    lost[lost_count] = str.concat what, ''
+    lost_count = lost_count add 1
+    = 0
+]
+
+# Words. They are written the way a PDF is: << /0 value /1 value >> with
+# numbers as names, [ value value ], (letters). A value is known by where it
+# begins.
+int c_end = 0
+# The outermost pairs have no brackets.
+int c_top = 0
+fn blank [int at] int [
+    while [at lt c_end] [
+        int ch = byte at
+        if [ch ne 32 and ch ne 10 and ch ne 13 and ch ne 9 and ch ne 0] [ break ]
+        at = at add 1
+    ]
+    = at
+]
+fn over_letters [int at] int [
+    at = at add 1
+    while [at lt c_end] [
+        int ch = byte at
+        if [ch eq 92] [ at = at add 1 ]
+        if [ch eq 41] [ = at add 1 ]
+        at = at add 1
+    ]
+    = c_end
+]
+# Behind the value that begins here.
+fn over [int at] int [
+    int depth = 0
+    while [at lt c_end] [
+        at = blank at
+        if [at ge c_end] [ = c_end ]
+        int ch = byte at
+        if [ch eq 40] [ at = over_letters at ]
+        else [
+            if [ch eq 60 or ch eq 91] [
+                depth = depth add 1
+                at = at add 1
+                if [ch eq 60] [ at = at add 1 ]
+            ] else [
+                if [ch eq 62 or ch eq 93] [
+                    depth = depth sub 1
+                    at = at add 1
+                    if [ch eq 62] [ at = at add 1 ]
+                ] else [
+                    at = at add 1
+                    while [at lt c_end] [
+                        ch = byte at
+                        if [ch le 32 or ch eq 40 or ch eq 47 or ch eq 60 or ch eq 62 or ch eq 91 or ch eq 93] [ break ]
+                        at = at add 1
+                    ]
+                ]
+            ]
+        ]
+        if [depth le 0] [ = at ]
+    ]
+    = c_end
+]
+# Name n of the pairs that begin here, or number n of the values.
+fn named [int at, int n] int [
+    while [at lt c_end] [
+        at = blank at
+        if [[byte at] ne 47] [ = none ]
+        int name = [read_number [at add 1], c_end] as int
+        int value = blank [over at]
+        if [value ge c_end] [ = none ]
+        if [name eq n] [ = value ]
+        at = over value
+    ]
+    = none
+]
+fn numbered [int at, int n] int [
+    while [at lt c_end] [
+        at = blank at
+        if [at ge c_end or [byte at] eq 93] [ = none ]
+        if [n eq 0] [ = at ]
+        n = n sub 1
+        at = over at
+    ]
+    = none
+]
+# Follows names and numbers like 0.5.0
+fn follow [int at, str way] int [
+    int i = 0
+    int n = 0
+    int long = str.len way
+    while [i le long and at ge 0] [
+        int ch = 46
+        if [i lt long] [ ch = str.at way, i ]
+        if [ch eq 46] [
+            int kind = byte at
+            if [at eq c_top] [ at = named at, n ]
+            else [
+                if [kind eq 60] [ at = named [at add 2], n ]
+                else [ if [kind eq 91] [ at = numbered [at add 1], n ] else [ = none ] ]
+            ]
+            n = 0
+        ] else [ n = n mul 10 add [ch sub 48] ]
+        i = i add 1
+    ]
+    = at
+]
+fn c_number [int at, str way, float start] float [
+    at = follow at, way
+    if [at lt 0] [ = start ]
+    int ch = byte at
+    if [ch eq 116] [ = 1.0 ]
+    if [ch eq 102] [ = 0.0 ]
+    if [ch ne 45 and ch ne 46 and [ch lt 48 or ch gt 57]] [ = start ]
+    = read_number at, c_end
+]
+# Letters are two bytes each, after a mark that says so. The caller frees them.
+bool upper = false
+fn c_words [int at, str way] str [
+    at = follow at, way
+    if [at lt 0] [ = str.slice '', 0, 0 ]
+    if [[byte at] ne 40] [ = str.slice '', 0, 0 ]
+    int to = [over_letters at] sub 1
+    bytes copy = bytes.alloc [[to sub at] mul 3 add 8]
+    int n = 0
+    int seen = 0
+    int waiting = 0
+    int first_half = 0
+    at = at add 1
+    while [at lt to] [
+        if [[byte at] eq 92] [ at = at add 1 ]
+        if [seen band 1 eq 0] [ waiting = byte at ]
+        else [
+            int ch = [waiting shl 8] add byte at
+            bool say = seen gt 1
+            if [ch ge 55296 and ch lt 56320] [
+                first_half = ch
+                say = false
+            ]
+            if [ch ge 56320 and ch lt 57344] [ ch = 65536 add [[first_half band 1023] shl 10] add [ch band 1023] ]
+            if [ch eq 0] [ say = false ]
+            if [ch eq 13 or ch eq 3] [ ch = 10 ]
+            if [upper] [ ch = as_capital ch ]
+            if [say] [ n = put_letter copy, n, ch ]
+        ]
+        seen = seen add 1
+        at = at add 1
+    ]
+    bytes part = bytes.slice copy, 0, n
+    str made = bytes.to_str part
+    bytes.free part
+    bytes.free copy
+    = made
+]
+fn as_capital [int ch] int [
+    if [ch ge 97 and ch le 122] [ = ch sub 32 ]
+    if [ch ge 224 and ch le 254 and ch ne 247] [ = ch sub 32 ]
+    if [ch ge 945 and ch le 969 and ch ne 962] [ = ch sub 32 ]
+    if [ch ge 1072 and ch le 1103] [ = ch sub 32 ]
+    if [ch ge 1104 and ch le 1119] [ = ch sub 80 ]
+    if [ch ge 256 and ch le 311 or [ch ge 330 and ch le 375]] [ = [ch div 2] mul 2 ]
+    = ch
+]
+fn put_letter [bytes to, int n, int ch] int [
+    if [ch lt 128] [
+        bytes.set to, n, ch
+        = n add 1
+    ]
+    if [ch lt 2048] [
+        bytes.set to, n, [192 add [ch shr 6]]
+        bytes.set to, [n add 1], [128 add [ch band 63]]
+        = n add 2
+    ]
+    if [ch lt 65536] [
+        bytes.set to, n, [224 add [ch shr 12]]
+        bytes.set to, [n add 1], [128 add [[ch shr 6] band 63]]
+        bytes.set to, [n add 2], [128 add [ch band 63]]
+        = n add 3
+    ]
+    bytes.set to, n, [240 add [[ch shr 18] band 7]]
+    bytes.set to, [n add 1], [128 add [[ch shr 12] band 63]]
+    bytes.set to, [n add 2], [128 add [[ch shr 6] band 63]]
+    bytes.set to, [n add 3], [128 add [ch band 63]]
+    = n add 4
+]
+
+fn put_c_color [str key, int style, str way] int [
+    int at = follow style, way
+    json.list key
+    int i = 1
+    while [i lt 4] [
+        json.exact '', [c_number at, [digit i], 0.0]
+        i = i add 1
+    ]
+    = json.end []
+]
+fn digit [int i] str [
+    if [i eq 1] [ = '1' ]
+    if [i eq 2] [ = '2' ]
+    if [i eq 3] [ = '3' ]
+    = '0'
+]
+# "OpenSans-BoldItalic" is the family Open Sans in the style BoldItalic.
+fn put_font [int fonts, int index] int [
+    int at = none
+    if [fonts ge 0] [ at = numbered [fonts add 1], index ]
+    str full = c_words at, '0.0.0'
+    int n = str.len full
+    int cut = 0
+    while [cut lt n] [
+        if [[str.at full, cut] eq 45] [ break ]
+        cut = cut add 1
+    ]
+    bytes copy = bytes.alloc [n mul 2 add 1]
+    int k = 0
+    int i = 0
+    while [i lt cut] [
+        int ch = str.at full, i
+        if [i gt 0] [
+            int was = str.at full, [i sub 1]
+            if [ch ge 65 and ch le 90 and was ge 97 and was le 122] [
+                bytes.set copy, k, 32
+                k = k add 1
+            ]
+        ]
+        bytes.set copy, k, ch
+        k = k add 1
+        i = i add 1
+    ]
+    bytes part = bytes.slice copy, 0, k
+    str family = bytes.to_str part
+    json.text 'f', family
+    sys.free family
+    bytes.free part
+    bytes.free copy
+    if [cut lt n] [
+        str style = str.slice full, [cut add 1], n
+        json.text 'style', style
+        sys.free style
+    ] else [ json.text 'style', '' ]
+    sys.free full
+    = 0
+]
+
+# How the letters of one run look.
+fn put_look [int all, int style, int part] int [
+    put_font [follow all, '0.1.0'], [[c_number style, '0', 0.0] as int]
+    float high_ = c_number style, '1', 36.0
+    float line = c_number style, '5', 0.0
+    if [[c_number style, '4', 1.0] eq 1.0 or not [line gt 0.0]] [ line = high_ mul [c_number part, '7', 1.2] ]
+    float shift = c_number style, '9', 0.0
+    # Raised and lowered letters are smaller too; the line stays as high.
+    int raised = [c_number style, '13', 0.0] as int
+    if [raised eq 1] [ shift = shift add [high_ mul 0.333] ]
+    if [raised eq 2] [ shift = shift sub [high_ mul 0.333] ]
+    if [raised eq 1 or raised eq 2] [ high_ = high_ mul 0.583 ]
+    json.exact 's', high_
+    json.exact 'tr', [c_number style, '8', 0.0]
+    json.exact 'lh', line
+    if [shift ne 0.0] [ json.exact 'bs', shift ]
+    if [[c_number style, '3', 0.0] eq 1.0] [ json.flag 'italic', true ]
+    if [[c_number style, '2', 0.0] eq 1.0] [ json.flag 'bold', true ]
+    put_c_color 'fc', style, '53.0.1'
+    if [[c_number style, '56', 1.0] eq 0.0] [ json.flag 'nofill', true ]
+    if [[c_number style, '57', 0.0] eq 1.0] [
+        put_c_color 'sc', style, '54.0.1'
+        json.exact 'sw', [c_number style, '63', 1.0]
+    ]
+    = 0
+]
+
+# One state of the words with how they look: as the first letter does, and all
+# runs after it, each with how many letters it has. Those are counted as in
+# UTF-16, ends of lines too.
+fn put_words [int all, int index] int [
+    int list = follow all, '1.1'
+    if [list lt 0] [ = 0 ]
+    int doc = numbered [list add 1], index
+    int runs = follow doc, '0.6.0'
+    int style = follow runs, '0.0.0.6'
+    int part = follow doc, '0.5.0.0.0.0.5'
+    upper = [c_number style, '12', 0.0] eq 2.0
+    str text = c_words doc, '0.0'
+    upper = false
+    json.object 's'
+    # The last line has an end too.
+    int n = str.len text
+    if [n gt 0] [
+        if [[str.at text, [n sub 1]] eq 10] [
+            str less = str.slice text, 0, [n sub 1]
+            sys.free text
+            text = less
+        ]
+    ]
+    json.text 't', text
+    sys.free text
+    json.exact 'j', [c_number part, '0', 0.0]
+    put_look all, style, part
+    put_frame all, [[c_number doc, '1.0.0.0', -1.0] as int]
+    json.list 'runs'
+    int at = none
+    if [runs ge 0] [ at = numbered [runs add 1], 0 ]
+    int count = 0
+    while [at ge 0 and count lt 2000] [
+        json.object ''
+        json.whole 'n', [[c_number at, '1', 0.0] as int]
+        put_look all, [follow at, '0.0.6'], part
+        json.end []
+        at = blank [over at]
+        if [at ge c_end] [ break ]
+        if [[byte at] eq 93] [ break ]
+        count = count add 1
+    ]
+    json.end []
+    = json.end []
+]
+# The box around a paragraph, from the corners of its outline.
+fn put_frame [int all, int index] int [
+    if [index lt 0] [ = 0 ]
+    int frames = follow all, '0.8.0'
+    if [frames lt 0] [ = 0 ]
+    int frame = numbered [frames add 1], index
+    if [[c_number frame, '0.2.0', 0.0] ne 1.0] [ = 0 ]
+    int at = follow frame, '0.1.0'
+    if [at lt 0] [ = 0 ]
+    at = at add 1
+    float x0 = 1000000.0
+    float y0 = 1000000.0
+    float x1 = -1000000.0
+    float y1 = -1000000.0
+    int i = 0
+    while [i lt 64] [
+        at = blank at
+        if [at ge c_end or [byte at] eq 93] [ break ]
+        float x = read_number at, c_end
+        if [i band 1 eq 0] [
+            if [x lt x0] [ x0 = x ]
+            if [x gt x1] [ x1 = x ]
+        ] else [
+            if [x lt y0] [ y0 = x ]
+            if [x gt y1] [ y1 = x ]
+        ]
+        at = over at
+        i = i add 1
+    ]
+    if [i lt 8] [ = 0 ]
+    json.list 'sz'
+    json.exact '', [x1 sub x0]
+    json.exact '', [y1 sub y0]
+    json.end []
+    json.list 'ps'
+    json.exact '', x0
+    json.exact '', y0
+    = json.end []
+]
+
+fn put_text [int tree] int [
+    int text = prop tree, 'ADBE Text Properties'
+    int both = prop text, 'ADBE Text Document'
+    int data = child both, 'btdk'
+    json.object 't'
+    json.object 'd'
+    open_prop both
+    int n = p_count
+    int keys = p_keys
+    int each = p_size
+    int says_ = p_words
+    if [says_ ge 0] [
+        str rule = text_of says_
+        if [[str.len rule] gt 0] [ json.text 'x', rule ]
+        sys.free rule
+    ]
+    json.list 'k'
+    if [data ge 0] [
+        c_end = end_of data
+        c_top = inside data
+        int i = 0
+        while [i lt n or i eq 0] [
+            json.object ''
+            if [i lt n] [ json.exact 't', [began add [[whole [keys add [i mul each]]] div ticks mul slow]] ]
+            else [ json.exact 't', 0.0 ]
+            put_words c_top, i
+            json.end []
+            i = i add 1
+        ]
+    ]
+    json.end []
+    json.end []
+    put_animators [prop text, 'ADBE Text Animators']
+    put_way [prop text, 'ADBE Text Path Options']
+    = json.end []
+]
+
+# Text on the path of a mask, which is given by its number.
+fn put_way [int g] int [
+    int at = prop g, 'ADBE Text Path'
+    if [at lt 0] [ = 0 ]
+    int which = 0
+    int said = child at, 'tdli'
+    if [said ge 0] [ which = four [said add 8] ]
+    else [ which = [value_of at, 0.0] as int ]
+    if [which le 0] [ = 0 ]
+    json.object 'p'
+    json.whole 'm', [which sub 1]
+    choice 'r', [prop g, 'ADBE Text Reverse Path'], 0
+    choice 'p', [prop g, 'ADBE Text Perpendicular To Path'], 1
+    choice 'a', [prop g, 'ADBE Text Force Align Path'], 0
+    number 'f', [prop g, 'ADBE Text First Margin'], 0.0
+    number 'l', [prop g, 'ADBE Text Last Margin'], 0.0
+    = json.end []
+]
+fn put_animators [int group] int [
+    json.list 'a'
+    int at = first group
+    while [at ge 0] [
+        if [isa at, 'tdmn'] [
+            int g = value_after at, group
+            if [g ge 0 and [says at, 'ADBE Text Animator']] [ put_animator g ]
+        ]
+        at = next at, group
+    ]
+    = json.end []
+]
+fn put_animator [int g] int [
+    json.object ''
+    str name = name_in [child g, 'tdsn']
+    json.text 'nm', name
+    sys.free name
+    int list = prop g, 'ADBE Text Selectors'
+    int s = prop list, 'ADBE Text Selector'
+    if [s ge 0] [
+        int far = prop s, 'ADBE Text Range Advanced'
+        json.object 's'
+        if [[value_of [prop far, 'ADBE Text Range Units'], 1.0] gt 1.5] [
+            # Counted in letters, words or lines instead of percent.
+            json.flag 'counted', true
+            given 's', s, 'ADBE Text Index Start', 1
+            given 'e', s, 'ADBE Text Index End', 1
+            given 'o', s, 'ADBE Text Index Offset', 1
+        ] else [
+            number 's', [prop s, 'ADBE Text Percent Start'], 0.0
+            number 'e', [prop s, 'ADBE Text Percent End'], 100.0
+            number 'o', [prop s, 'ADBE Text Percent Offset'], 0.0
+        ]
+        number 'a', [prop far, 'ADBE Text Selector Max Amount'], 100.0
+        number 'xe', [prop far, 'ADBE Text Levels Max Ease'], 0.0
+        number 'ne', [prop far, 'ADBE Text Levels Min Ease'], 0.0
+        number 'sm', [prop far, 'ADBE Text Selector Smoothness'], 100.0
+        choice 'b', [prop far, 'ADBE Text Range Type2'], 1
+        choice 'sh', [prop far, 'ADBE Text Range Shape'], 1
+        choice 'rn', [prop far, 'ADBE Text Randomize Order'], 0
+        json.end []
+    ]
+    int shaky = prop list, 'ADBE Text Wiggly Selector'
+    if [shaky ge 0] [ number 'wiggles', [prop shaky, 'ADBE Text Temporal Freq'], 2.0 ]
+    if [[prop list, 'ADBE Text Expressible Selector'] ge 0] [ leave_out 'text selectors with expressions' ]
+    int a = prop g, 'ADBE Text Animator Properties'
+    json.object 'a'
+    given 'p', a, 'ADBE Text Position 3D', 2
+    given 's', a, 'ADBE Text Scale 3D', 2
+    given 'sk', a, 'ADBE Text Skew', 1
+    given 'r', a, 'ADBE Text Rotation', 1
+    given 'o', a, 'ADBE Text Opacity', 1
+    given 't', a, 'ADBE Text Tracking Amount', 1
+    int fill = prop a, 'ADBE Text Fill Color'
+    if [fill ge 0] [ color 'fc', fill, 1.0, 0.0, 0.0 ]
+    json.end []
+    = json.end []
+]
+# Only when it is there.
+fn given [str key, int group, str name, int dims] int [
+    int at = prop group, name
+    if [at lt 0] [ = 0 ]
+    times 1.0
+    start_with 0.0, 0.0, 0.0
+    = put_prop key, at, dims, as_it_is, none
+]
+
+# Everything in the file that a layer can show.
+struct Item [
+    int id
+    int at
+    int kind
+    int uses
+    int weight
+]
+ptr Item items = null
+int item_count = 0
+int item_room = 0
+int i_folder = 1
+int i_comp = 4
+int i_file = 7
+fn read_items [int p, int depth] int [
+    int at = first p
+    while [at ge 0 and depth lt 60] [
+        if [is_list at] [
+            if [isa at, 'Item'] [
+                int about = child at, 'idta'
+                if [about ge 0] [
+                    if [item_count eq item_room] [
+                        item_room = item_room mul 2 add 64
+                        if [items] [ items = sys.realloc items, item_room ]
+                        else [ items = sys.alloc item_room ]
+                    ]
+                    items[item_count] = Item [[four [about add 24]], at, [two [about add 8]], 0, none]
+                    item_count = item_count add 1
+                ]
+                read_items at, [depth add 1]
+            ]
+            if [isa at, 'Sfdr'] [ read_items at, [depth add 1] ]
+        ]
+        at = next at, p
+    ]
+    = item_count
+]
+fn item_with [int id] int [
+    int i = 0
+    while [i lt item_count] [
+        if [items[i].id eq id and items[i].kind ne i_folder] [ = i ]
+        i = i add 1
+    ]
+    = none
+]
+# How much there is in a composition, with all it shows. The one that nothing
+# shows and that has the most in it is what the project is about.
+fn weigh [int i, int depth] int [
+    if [items[i].weight ge 0 or depth gt 40] [ = items[i].weight ]
+    items[i].weight = 0
+    int total = 0
+    int at = first items[i].at
+    while [at ge 0] [
+        if [is_list at and [isa at, 'Layr']] [
+            total = total add 1
+            int about = child at, 'ldta'
+            int shows = none
+            if [about ge 0] [ shows = item_with [four [about add 48]] ]
+            if [shows ge 0] [
+                items[shows].uses = items[shows].uses add 1
+                if [items[shows].kind eq i_comp] [ total = m_low 1000000, [total add weigh shows, [depth add 1]] ]
+            ]
+        ]
+        at = next at, items[i].at
+    ]
+    items[i].weight = total
+    = total
+]
+fn is_solid [int i] bool [
+    int about = child [list_in items[i].at, 'Pin '], 'opti'
+    = letters [about add 8], 'Soli' and about ge 0
+]
+
+fn put_id [str key, int i] int [
+    str s = int.str i
+    str id = str.concat 'i', s
+    json.text key, id
+    sys.free id
+    sys.free s
+    = 0
+]
+
+# A picture, film or sound. Where it was is in a small piece of JSON.
+fn put_file [int i] int [
+    int pin = list_in items[i].at, 'Pin '
+    int about = child pin, 'sspc'
+    json.object ''
+    put_id 'id', i
+    json.whole 'w', [two [about add 40]]
+    json.whole 'h', [two [about add 44]]
+    str name = name_in [child items[i].at, 'Utf8']
+    json.text 'nm', name
+    sys.free name
+    int link = child [list_in pin, 'Als2'], 'alas'
+    int at = none
+    if [link ge 0] [ at = find [inside link], [end_of link], '"fullpath":"' ]
+    if [at ge 0] [
+        at = at add 12
+        # Copied as it is: it is written as JSON there too.
+        int to = at
+        while [to lt end_of link] [
+            int ch = byte to
+            if [ch eq 34] [ break ]
+            if [ch eq 92] [ to = to add 1 ]
+            to = to add 1
+        ]
+        json.lead 'file'
+        json.put 34
+        while [at lt to] [
+            int ch = byte at
+            if [ch ge 32] [ json.put ch ]
+            at = at add 1
+        ]
+        json.put 34
+    ]
+    = json.end []
+]
+
+# Layers.
+
+fn flag_at [int about, int which, int bit] bool [ = [[[byte [about add 8 add 37 add which]] shr bit] band 1] eq 1 ]
+fn says_flag [str key, bool on] int [
+    if [on] [ json.flag key, true ]
+    = 0
+]
+fn seconds [int at] float [
+    int unit = whole [at add 4]
+    if [unit eq 0] [ = 0.0 ]
+    = [whole at] mul 1.0 div unit
+]
+
+fn put_transform [int tree, int kind, int shows, bool three] int [
+    int t = prop tree, 'ADBE Transform Group'
+    float middle_x = comp_w div 2.0
+    float middle_y = comp_h div 2.0
+    json.object 'ks'
+    # The anchor point of what has a size is a part of that size.
+    times 1.0
+    start_with 0.0, 0.0, 0.0
+    if [kind eq 0] [
+        by[0] = src_w
+        by[1] = src_h
+        start_with [src_w div 2.0], [src_h div 2.0], 0.0
+    ]
+    if [kind eq 1 or kind eq 2] [ start_with middle_x, middle_y, 0.0 ]
+    put_prop 'a', [prop t, 'ADBE Anchor Point'], 3, as_it_is, none
+    int place = prop t, 'ADBE Position'
+    int across_ = prop t, 'ADBE Position_0'
+    int deep = none
+    if [three] [ deep = prop t, 'ADBE Position_2' ]
+    if [across_ ge 0 and [[[flags_of place] band 2] eq 2 or [[flags_of across_] band 2] eq 0]] [
+        json.object 'p'
+        json.flag 's', true
+        number 'x', across_, middle_x
+        number 'y', [prop t, 'ADBE Position_1'], middle_y
+        if [deep ge 0] [ number 'z', deep, 0.0 ]
+        json.end []
+    ] else [
+        times 1.0
+        start_with middle_x, middle_y, 0.0
+        if [kind eq 2] [ other[2] = 0.0 sub [value_of [prop [prop tree, 'ADBE Camera Options Group'], 'ADBE Camera Zoom'], 1000.0] ]
+        if [kind eq 1] [ start_with middle_x, middle_y, -500.0 ]
+        put_prop 'p', place, 3, as_it_is, none
+    ]
+    times 100.0
+    start_with 100.0, 100.0, 100.0
+    put_prop 's', [prop t, 'ADBE Scale'], 3, as_it_is, none
+    percent 'o', [prop t, 'ADBE Opacity'], 100.0
+    int turn = prop t, 'ADBE Rotate Z'
+    int turn_x = prop t, 'ADBE Rotate X'
+    int turn_y = prop t, 'ADBE Rotate Y'
+    if [three] [
+        # Three numbers for each keyframe, next to the property.
+        int facing = prop t, 'ADBE Orientation'
+        int box = child facing, 'otky'
+        if [box ge 0] [ put_prop 'or', facing, 3, as_turns, box ]
+        if [turn_x ge 0] [ number 'rx', turn_x, 0.0 ]
+        if [turn_y ge 0] [ number 'ry', turn_y, 0.0 ]
+    ]
+    if [turn ge 0] [ number 'r', turn, 0.0 ]
+    = json.end []
+]
+fn is_keyed [int at] bool [
+    open_prop at
+    = p_count gt 0 or p_words ge 0
+]
+fn moves [int at] bool [
+    open_prop at
+    if [p_count gt 0 or p_words ge 0] [ = true ]
+    if [p_value lt 0] [ = false ]
+    = [real p_value] ne 0.0
+]
+
+fn put_masks [int tree] int [
+    int group = prop tree, 'ADBE Mask Parade'
+    if [group lt 0] [ = 0 ]
+    json.list 'masksProperties'
+    int at = first group
+    int about = none
+    while [at ge 0] [
+        if [isa at, 'mkif'] [ about = at ]
+        if [is_list at and about ge 0] [
+            json.object ''
+            str name = name_in [child at, 'tdsn']
+            json.text 'nm', name
+            sys.free name
+            json.flag 'inv', [[byte [about add 8]] ne 0]
+            str mode = 'a'
+            int how = two [about add 14]
+            if [how eq 0 or not is_on at] [ mode = 'n' ]
+            if [how eq 2] [ mode = 's' ]
+            if [how eq 3] [ mode = 'i' ]
+            if [how eq 4] [ mode = 'd' ]
+            if [how eq 5] [ mode = 'l' ]
+            if [how eq 6] [ mode = 'f' ]
+            json.text 'mode', mode
+            int path = prop at, 'ADBE Mask Shape'
+            wide = src_w
+            high = src_h
+            put_prop 'pt', path, 1, as_path, [child path, 'omks']
+            percent 'o', [prop at, 'ADBE Mask Opacity'], 100.0
+            number 'x', [prop at, 'ADBE Mask Offset'], 0.0
+            pair 'f', [prop at, 'ADBE Mask Feather'], 0.0, 0.0
+            json.end []
+            about = none
+        ]
+        at = next at, group
+    ]
+    = json.end []
+]
+
+# Effects.
+#
+# For every effect that has one like it here: its name there, the name here, and
+# what goes where. "3n=radius" gives setting number 3 to `radius`:
+#   n as it is, c a color, p a place in the layer, m a choice that counts from
+#   1, a a share of 1 or 255 as percent (whichever its limit says), h a share of
+#   1 as percent whatever it is, r a share of 100 as a share of 1, i seconds
+#   times 1, l the direction light comes from as the way a shadow falls, y a
+#   layer.
+fn effect_like [int at] str [
+    if [says at, 'ADBE Gaussian Blur 2'] [ = 'blur 1n=amount 2m=direction 3n=repeat' ]
+    if [says at, 'ADBE Gaussian Blur'] [ = 'blur 1n=amount 2m=direction' ]
+    if [says at, 'ADBE Fast Blur'] [ = 'box_blur 1n=radius 2m=direction 3n=repeat' ]
+    if [says at, 'ADBE Box Blur2'] [ = 'box_blur 1n=radius 2n=iterations 3m=direction 4n=repeat' ]
+    if [says at, 'ADBE Motion Blur'] [ = 'directional_blur 1n=angle 2n=length' ]
+    if [says at, 'ADBE Radial Blur'] [ = 'radial_blur 1n=amount 2p=center 3m=kind' ]
+    if [says at, 'ADBE Sharpen'] [ = 'sharpen 1n=amount' ]
+    if [says at, 'ADBE Unsharp Mask2' or [says at, 'ADBE Unsharp Mask']] [ = 'unsharp 1n=amount 2n=radius' ]
+    if [says at, 'ADBE Brightness & Contrast 2' or [says at, 'ADBE Brightness & Contrast']] [ = 'brightness 1n=brightness 2n=contrast' ]
+    if [says at, 'ADBE Exposure2' or [says at, 'ADBE Exposure']] [ = 'exposure 3n=stops 4n=offset 5n=gamma' ]
+    if [says at, 'ADBE Vibrance'] [ = 'vibrance 1n=vibrance 2n=saturation' ]
+    if [says at, 'ADBE Tint'] [ = 'tint 1c=black 2c=white 3a=amount' ]
+    if [says at, 'ADBE Tritone'] [ = 'tritone 1c=highlights 2c=midtones 3c=shadows' ]
+    if [says at, 'ADBE Invert'] [ = 'invert 2a=blend' ]
+    if [says at, 'ADBE Posterize'] [ = 'posterize 1n=levels' ]
+    if [says at, 'ADBE Fill'] [ = 'fill 2c=color 5h=opacity' ]
+    if [says at, 'ADBE Ramp'] [ = 'gradient 1p=start 2c=start_color 3p=end 4c=end_color 5m=kind' ]
+    if [says at, 'ADBE Drop Shadow'] [ = 'drop_shadow 1c=color 2a=opacity 3n=angle 4n=distance 5n=softness 6n=only' ]
+    if [says at, 'ADBE Glo2'] [ = 'glow 2a=threshold 3n=radius 4h=intensity' ]
+    if [says at, 'ADBE Linear Wipe'] [ = 'linear_wipe 1h=done 2n=angle 3n=feather' ]
+    if [says at, 'ADBE Radial Wipe'] [ = 'radial_wipe 1h=done 2n=angle 3p=center 4m=kind 5n=feather' ]
+    if [says at, 'ADBE Venetian Blinds'] [ = 'blinds 1h=done 2n=angle 3n=width 4n=feather' ]
+    if [says at, 'ADBE Block Dissolve'] [ = 'block_dissolve 1h=done 2n=width 3n=height' ]
+    if [says at, 'ADBE Twirl'] [ = 'twirl 1n=angle 2n=radius 3p=center' ]
+    if [says at, 'ADBE Polar Coordinates'] [ = 'polar 1h=amount 2m=kind' ]
+    if [says at, 'ADBE Mirror'] [ = 'mirror 1p=center 2n=angle' ]
+    if [says at, 'ADBE Offset'] [ = 'offset 1p=center' ]
+    if [says at, 'ADBE Corner Pin'] [ = 'corner_pin 1p=top_left 2p=top_right 3p=bottom_left 4p=bottom_right' ]
+    if [says at, 'ADBE Echo'] [ = 'echo 1n=time 2n=count 3n=start 4n=decay' ]
+    if [says at, 'ADBE Posterize Time'] [ = 'posterize_time 1n=rate' ]
+    if [says at, 'ADBE Simple Choker'] [ = 'choker 2n=amount' ]
+    = effect_named at
+]
+# The same for those whose settings are found by their names, with _ for a space.
+# After the key may be what a choice that counts from 1 is here, "speed:0" sets
+# something that has no name there. More ways for a value:
+#   b a share of 1 as 0 to 255, u one number for both directions, o a length in
+#   parts of half the layer, w and v a number of blocks as their size
+fn effect_named [int at] str [
+    if [says at, 'ADBE Mosaic'] [ = 'mosaic Horizontal_Blocks/w=size' ]
+    if [says at, 'ADBE Threshold2' or [says at, 'ADBE Threshold']] [ = 'threshold Level/a=level softness:0' ]
+    if [says at, 'ADBE Easy Levels2' or [says at, 'ADBE Easy Levels']] [ = 'levels Input_Black/b=in_black Input_White/b=in_white Gamma/n=gamma Output_Black/b=out_black Output_White/b=out_white' ]
+    if [says at, 'ADBE HUE SATURATION'] [ = 'hue_saturation Master_Hue/n=hue Master_Saturation/n=saturation Master_Lightness/n=lightness Colorize/n=colorize Colorize_Hue/n=tone_hue Colorize_Saturation/n=tone_saturation Colorize_Lightness/n=tone_lightness' ]
+    if [says at, 'ADBE Color Balance (HLS)'] [ = 'hue_saturation Hue/n=hue Lightness/n=lightness Saturation/n=saturation' ]
+    if [says at, 'ADBE Color Balance 2' or [says at, 'ADBE Color Balance']] [ = 'color_balance Shadow_Red_Balance/n=s_red Shadow_Green_Balance/n=s_green Shadow_Blue_Balance/n=s_blue Midtone_Red_Balance/n=m_red Midtone_Green_Balance/n=m_green Midtone_Blue_Balance/n=m_blue Hilight_Red_Balance/n=h_red Hilight_Green_Balance/n=h_green Hilight_Blue_Balance/n=h_blue Preserve_Luminosity/n=keep' ]
+    if [says at, 'ADBE Black&White'] [ = 'black_white Reds/n=reds Yellows/n=yellows Greens/n=greens Cyans/n=cyans Blues/n=blues Magentas/n=magentas Tint:/n=tint_on Tint_Color/c=tint' ]
+    if [says at, 'ADBE CHANNEL MIXER'] [ = 'channel_mixer Red-Red/n=r_red Red-Green/n=r_green Red-Blue/n=r_blue Red-Const/n=r_add Green-Red/n=g_red Green-Green/n=g_green Green-Blue/n=g_blue Green-Const/n=g_add Blue-Red/n=b_red Blue-Green/n=b_green Blue-Blue/n=b_blue Blue-Const/n=b_add Monochrome/n=mono' ]
+    if [says at, 'ADBE Change To Color'] [ = 'change_color From/c=from To/c=to tolerance:10 softness:20 keep:1' ]
+    if [says at, 'CC Toner'] [ = 'tritone Highlights/c=highlights Midtones/c=midtones Shadows/c=shadows' ]
+    if [says at, 'CC Threshold'] [ = 'threshold Threshold/a=level softness:0' ]
+    if [says at, 'CS Vignette'] [ = 'vignette Amount/n=amount Center/p=center' ]
+    if [says at, 'ADBE Bulge'] [ = 'bulge Horizontal_Radius/o=radius_x Vertical_Radius/o=radius_y Bulge_Center/p=center Bulge_Height/h=height' ]
+    if [says at, 'ADBE Spherize'] [ = 'bulge Radius/o=radius_x Radius/o=radius_y Center_of_Sphere/p=center height:90' ]
+    if [says at, 'ADBE Wave Warp'] [ = 'wave_warp Wave_Type/m=kind,0,1,2,3,4,4,4,5,5 Wave_Height/n=height Wave_Width/n=width Direction/n=angle Wave_Speed/n=speed Pinning/m=pin,0,1,1,2,3,4,5,1,1 Phase/n=phase' ]
+    if [says at, 'ADBE Ripple'] [ = 'ripple Radius/a=radius Center_of_Ripple/p=center Wave_Speed/n=speed Wave_Width/n=width Wave_Height/n=height Ripple_Phase/n=phase light:0' ]
+    if [says at, 'ADBE Turbulent Displace'] [ = 'turbulent_displace Displacement/m=kind,0,2,1,0,2,1,3,4,0 Amount/n=amount Size/n=size Offset_(Turbulence)/p=offset Complexity/n=complexity Evolution/n=evolution Random_Seed/n=seed speed:0 pin:1' ]
+    if [says at, 'ADBE Fractal Noise' or [says at, 'ADBE AIF Perlin Noise 3D']] [ = 'fractal_noise Fractal_Type/m=kind,0,0,1,2,2,2,2,2,1,1,1,1,1,1,1,1,1 Invert/n=invert Contrast/n=contrast Brightness/n=brightness Rotation/n=angle Scale/n=scale Offset_Turbulence/p=offset Complexity/n=complexity Evolution/n=evolution Random_Seed/n=seed Opacity/a=opacity speed:0' ]
+    if [says at, 'ADBE Tile'] [ = 'motion_tile Tile_Center/p=center Tile_Width/n=tile_w Tile_Height/n=tile_h Output_Width/n=out_w Output_Height/n=out_h Mirror_Edges/n=mirror Phase/n=phase Horizontal_Phase_Shift/n=rows' ]
+    if [says at, 'CC Radial Fast Blur'] [ = 'radial_blur kind:1 Center/p=center Amount/n=amount' ]
+    if [says at, 'CC Radial Blur'] [ = 'radial_blur kind:1 Center/p=center Amount/n=amount' ]
+    if [says at, 'CC Light Burst 2.5'] [ = 'light_rays Center/p=center Intensity/n=intensity Ray_Length/n=length threshold:0' ]
+    if [says at, 'CC Power Pin'] [ = 'corner_pin Top_Left/p=top_left Top_Right/p=top_right Bottom_Left/p=bottom_left Bottom_Right/p=bottom_right' ]
+    if [says at, 'ADBE Find Edges'] [ = 'find_edges Invert/n=kind Blend_With_Original/a=blend' ]
+    if [says at, 'ADBE Emboss'] [ = 'emboss Direction/n=angle Relief/n=relief Contrast/n=contrast Blend_With_Original/a=blend' ]
+    if [says at, 'ADBE Color Emboss'] [ = 'emboss Direction/n=angle Relief/n=relief Contrast/n=contrast Blend_With_Original/a=blend keep:1' ]
+    if [says at, 'ADBE Roughen Edges'] [ = 'roughen_edges Border/n=border Edge_Sharpness/k=sharpness Scale/n=scale Offset_(Turbulence)/p=offset Complexity/n=complexity Evolution/n=evolution Random_Seed/n=seed speed:0' ]
+    if [says at, 'ADBE Noise'] [ = 'grain Amount_of_Noise/n=amount size:1 middle:0 color:100' ]
+    if [says at, 'ADBE 4ColorGradient'] [ = 'four_colors Point_1/p=point_1 Color_1/c=color_1 Point_2/p=point_2 Color_2/c=color_2 Point_3/p=point_3 Color_3/c=color_3 Point_4/p=point_4 Color_4/c=color_4 Blend/n=smooth Opacity/a=opacity' ]
+    if [says at, 'ADBE Checkerboard'] [ = 'checkerboard Anchor/p=anchor Color/c=color Opacity/a=opacity' ]
+    if [says at, 'ADBE Grid'] [ = 'grid Anchor/p=anchor Border/n=line Color/c=color Opacity/a=opacity' ]
+    if [says at, 'ADBE Circle'] [ = 'circle Center/p=center Radius/n=radius Feather_Outer_Edge/n=feather Color/c=color Opacity/a=opacity' ]
+    if [says at, 'ADBE Lens Flare'] [ = 'lens_flare Flare_Center/p=center Flare_Brightness/n=brightness Lens_Type/m=kind,0,1,1' ]
+    if [says at, 'ADBE Bevel Alpha'] [ = 'bevel Edge_Thickness/n=size Light_Angle/n=angle Light_Color/c=light Light_Intensity/h=strength' ]
+    if [says at, 'ADBE Camera Lens Blur'] [ = 'lens_blur Blur_Radius/n=radius Shape/m=shape,1,2,3,4,5,6,0,0,0 Rotation/n=angle Gain/n=highlights Repeat_Edge_Pixels/n=repeat' ]
+    if [says at, 'ADBE Color Key'] [ = 'chroma_key Key_Color/c=color Color_Tolerance/a=tolerance softness:2 despill:0' ]
+    if [says at, 'ADBE Linear Color Key2'] [ = 'chroma_key Key_Color/c=color Matching_Tolerance/a=tolerance Matching_Softness/a=softness despill:0' ]
+    if [says at, 'Keylight 906'] [ = 'chroma_key Screen_Colour/c=color' ]
+    if [says at, 'ADBE Luma Key'] [ = 'luma_key Key_Type/m=kind,1,0,1,0 Threshold/a=threshold softness:2' ]
+    if [says at, 'ADBE Set Matte3' or [says at, 'ADBE Set Matte2']] [ = 'set_matte Take_Matte_From_Layer/y=matte Use_For_Matte/m=channel,0,1,2,3,4,4,4,4,4,4 Invert_Matte/n=invert' ]
+    if [says at, 'ADBE Displacement Map'] [ = 'displacement Displacement_Map_Layer/y=map Use_For_Horizontal_Displacement/m=across,0,1,2,3,4,4,4,4,4,4,4 Max_Horizontal_Displacement/n=max_x Use_For_Vertical_Displacement/m=down,0,1,2,3,4,4,4,4,4,4,4 Max_Vertical_Displacement/n=max_y' ]
+    if [says at, 'ADBE Gradient Wipe'] [ = 'gradient_wipe Transition_Completion/a=done Transition_Softness/a=softness Gradient_Layer/y=map Invert_Gradient/n=invert' ]
+    if [says at, 'ADBE Magnify'] [ = 'magnify Shape/m=shape Center/p=center Magnification/n=zoom Size/n=radius Feather/n=feather line:0' ]
+    # Written by put_geometry and put_board as well.
+    if [is_geometry at] [ = 'transform Anchor_Point/p=anchor Position/p=position Skew/n=skew Skew_Axis/n=axis Rotation/n=rotation Opacity/a=opacity' ]
+    if [says at, 'ADBE Dropdown Control'] [ = 'slider 1n=slider' ]
+    = effect_knob at
+]
+fn is_geometry [int at] bool [ = says at, 'ADBE Geometry2' or [says at, 'ADBE Geometry'] ]
+fn effect_knob [int at] str [
+    if [says at, 'ADBE Slider Control'] [ = 'slider 1n=slider' ]
+    if [says at, 'ADBE Angle Control'] [ = 'angle 1n=angle' ]
+    if [says at, 'ADBE Checkbox Control'] [ = 'checkbox 1n=checkbox' ]
+    if [says at, 'ADBE Color Control'] [ = 'color 1c=color' ]
+    if [says at, 'ADBE Point Control'] [ = 'point 1p=point' ]
+    if [says at, 'ADBE Layer Control'] [ = 'layer 1y=layer' ]
+    = ''
+]
+# The setting with this number: its name ends in "-0003".
+fn setting [int group, int n] int [
+    int at = first group
+    while [at ge 0] [
+        if [isa at, 'tdmn'] [
+            int from = inside at
+            int to = from
+            while [to lt end_of at and [byte to] ne 0] [ to = to add 1 ]
+            if [to sub from gt 5] [
+                if [[byte [to sub 5]] eq 45] [
+                    int got = [byte [to sub 4]] mul 1000 add [[byte [to sub 3]] mul 100] add [[byte [to sub 2]] mul 10] add [byte [to sub 1]] sub 53328
+                    if [got eq n] [ = value_after at, group ]
+                ]
+            ]
+        ]
+        at = next at, group
+    ]
+    = none
+]
+# The setting whose name is in letters `from` to `to` of the line, _ for a space.
+# Names end with spaces at times.
+fn setting_named [int group, str line, int from, int to] int [
+    int at = first group
+    while [at ge 0] [
+        if [isa at, 'tdmn'] [
+            int value = value_after at, group
+            int name = child [child value, 'tdsn'], 'Utf8'
+            if [name ge 0] [
+                int c = inside name
+                int end = end_of name
+                int i = from
+                while [i lt to and c lt end] [
+                    int want = str.at line, i
+                    if [want eq 95] [ want = 32 ]
+                    if [[byte c] ne want] [ break ]
+                    i = i add 1
+                    c = c add 1
+                ]
+                while [c lt end and [byte c] eq 32] [ c = c add 1 ]
+                if [i eq to and c eq end] [ = value ]
+            ]
+        ]
+        at = next at, group
+    ]
+    = none
+]
+fn find_letter [str text, int i, int ch] int [
+    int n = str.len text
+    while [i lt n] [
+        if [[str.at text, i] eq ch] [ = i ]
+        i = i add 1
+    ]
+    = n
+]
+fn count_at [str text, int i] int [
+    int n = 0
+    while [i lt [str.len text]] [
+        int ch = str.at text, i
+        if [ch lt 48 or ch gt 57] [ break ]
+        n = n mul 10 add ch sub 48
+        i = i add 1
+    ]
+    = n
+]
+# What a choice is here: entry number `which`, from 1, of "key,0,2,1".
+fn choice_in [str rule, int which] int [
+    int i = find_letter rule, 0, 44
+    int last = 0
+    while [i lt [str.len rule]] [
+        last = count_at rule, [i add 1]
+        if [which le 1] [ break ]
+        which = which sub 1
+        i = find_letter rule, [i add 1], 44
+    ]
+    = last
+]
+
+# The largest value a setting may have, 0 when nothing is said.
+fn limit_of [int at] float [
+    int most = child at, 'tduM'
+    if [most lt 0] [ = 0.0 ]
+    = real [most add 8]
+]
+
+fn put_setting [str key, int how, int at] int [
+    if [at lt 0] [ = 0 ]
+    json.object ''
+    json.text 'key', key
+    if [how eq 99] [
+        json.text 'how', 'c'
+        color 'v', at, 0.0, 0.0, 0.0
+        = json.end []
+    ]
+    if [how eq 121] [
+        # A layer: its number in the file.
+        json.text 'how', 'y'
+        json.whole 'v', [four [[child at, 'tdpi'] add 8]]
+        = json.end []
+    ]
+    json.text 'how', 'n'
+    times 1.0
+    start_with 0.0, 0.0, 0.0
+    if [how eq 109] [ more = -1.0 ]
+    if [how eq 97] [
+        float most = limit_of at
+        if [most eq 1.0] [ times 100.0 ]
+        if [most eq 255.0] [ times [100.0 div 255.0] ]
+    ]
+    if [how eq 104] [ if [not [[limit_of at] gt 1.0] or [size_of [value_of at, 0.0]] le 1.0] [ times 100.0 ] ]
+    if [how eq 101] [
+        times -1.0
+        more = 90.0
+    ]
+    if [how eq 98] [ if [not [[limit_of at] gt 1.0]] [ times 255.0 ] ]
+    if [how eq 107] [ times 100.0 ]
+    if [how eq 111] [ times [200.0 div most_of area_w, area_h] ]
+    if [how eq 119 or how eq 118] [
+        int first_ = none
+        float blocks = value_of at, 10.0
+        if [is_keyed at] [ leave_out 'blocks of Mosaic that change their size' ]
+        if [how eq 119] [ start_with [area_w div most_of blocks, 1.0], 0.0, 0.0 ]
+        else [ start_with [area_h div most_of blocks, 1.0], 0.0, 0.0 ]
+        put_prop 'v', first_, 1, as_it_is, none
+        = json.end []
+    ]
+    if [how eq 108] [
+        times -1.0
+        more = 270.0
+    ]
+    if [how eq 112] [
+        # In parts of what the effect works on, or in pixels: nobody pins to
+        # within four pixels of a corner, and nobody goes four sizes away.
+        open_prop at
+        int seen = p_value
+        if [p_count gt 0] [ seen = p_keys add 56 ]
+        float x = real seen
+        float y = real [seen add 8]
+        times 1.0
+        start_with 0.0, 0.0, 0.0
+        if [[size_of x] le 4.0 and [size_of y] le 4.0] [
+            by[0] = area_w
+            by[1] = area_h
+        ]
+        aside[0] = area_x
+        aside[1] = area_y
+        put_prop 'v', at, 2, as_it_is, none
+        aside[0] = 0.0
+        aside[1] = 0.0
+        = json.end []
+    ]
+    put_prop 'v', at, 1, as_it_is, none
+    = json.end []
+]
+# Reads one of the lines above. Returns how many of its settings were there.
+fn put_settings [str line, int group] int [
+    int n = str.len line
+    int i = [find_letter line, 0, 32] add 1
+    int found = 0
+    while [i lt n] [
+        int end = find_letter line, i, 32
+        int equal = find_letter line, i, 61
+        if [equal ge end] [
+            # A fixed number.
+            int dots = find_letter line, i, 58
+            str key = str.slice line, i, dots
+            plain_part key, [count_at line, [dots add 1]]
+            sys.free key
+            i = end add 1
+            continue
+        ]
+        int how = str.at line, [equal sub 1]
+        int at = none
+        if [[str.at line, i] le 57] [ at = setting group, [count_at line, i] ]
+        else [ at = setting_named group, line, i, [equal sub 2] ]
+        str rule = str.slice line, [equal add 1], end
+        int comma = find_letter rule, 0, 44
+        str key = str.slice rule, 0, comma
+        if [at ge 0] [
+            found = found add 1
+            if [comma lt [str.len rule]] [ plain_part key, [choice_in rule, [[value_of at, 1.0] as int]] ]
+            else [ put_setting key, how, at ]
+        ]
+        sys.free key
+        sys.free rule
+        i = end add 1
+    ]
+    = found
+]
+# A size that is one number for both directions, or two of them.
+fn put_both [str key, int x, int y] int [
+    json.object ''
+    json.text 'key', key
+    json.text 'how', 'n'
+    if [x eq y] [
+        times 1.0
+        start_with 100.0, 100.0, 0.0
+        both_same = true
+        put_prop 'v', x, 2, as_it_is, none
+        both_same = false
+    ] else [ pair 'v', none, [value_of x, 100.0], [value_of y, 100.0] ]
+    = json.end []
+]
+fn setting_by [int group, str name] int [ = setting_named group, name, 0, [str.len name] ]
+# The effect Transform: its height and width are two settings, or one.
+fn put_geometry [int group] int [
+    int tall = setting_by group, 'Scale_Height'
+    if [tall lt 0] [ tall = setting_by group, 'Scale' ]
+    int broad = setting_by group, 'Scale_Width'
+    if [tall lt 0] [ = 0 ]
+    if [broad lt 0 or [value_of [setting_by group, 'Uniform_Scale'], 0.0] gt 0.5] [ broad = tall ]
+    if [broad ne tall] [ if [is_keyed broad or [is_keyed tall]] [ leave_out 'scale of the effect Transform that is not even and moves' ] ]
+    = put_both 'scale', broad, tall
+]
+# Checkerboard and Grid: how large a cell is, from a corner or from one or two
+# numbers, and whether the layer stays visible.
+fn put_board [int group] int [
+    int from = [value_of [setting_by group, 'Size_From'], 1.0] as int
+    int x = setting_by group, 'Width'
+    int y = setting_by group, 'Height'
+    if [from eq 2] [ y = x ]
+    if [from eq 1] [
+        int start = setting_by group, 'Anchor'
+        int end = setting_by group, 'Corner'
+        open_prop start
+        int a = p_value
+        if [p_count gt 0] [ a = p_keys add 56 ]
+        open_prop end
+        int c = p_value
+        if [p_count gt 0] [ c = p_keys add 56 ]
+        if [a ge 0 and c ge 0] [
+            float w = size_of [[real c] sub real a]
+            float h = size_of [[real [c add 8]] sub real [a add 8]]
+            # Places are parts of the layer, see put_setting.
+            if [size_of [real c] le 4.0 and size_of [real [c add 8]] le 4.0] [
+                w = w mul area_w
+                h = h mul area_h
+            ]
+            exact_part 'width', w
+            exact_part 'height', h
+        ]
+    ] else [
+        if [x ge 0] [ put_setting 'width', 110, x ]
+        if [y ge 0] [ put_setting 'height', 110, y ]
+    ]
+    plain_part 'layer', [[value_of [setting_by group, 'Blending_Mode'], 1.0] gt 1.5] as int
+    = [x ge 0 or [setting_by group, 'Corner'] ge 0] as int
+]
+fn first_word [str line] str [
+    int i = 0
+    while [i lt [str.len line]] [
+        if [[str.at line, i] eq 32] [ break ]
+        i = i add 1
+    ]
+    = str.slice line, 0, i
+]
+fn begin_effect [str key, str name, bool on] int [
+    json.object ''
+    json.text 'like', key
+    json.text 'nm', name
+    if [not on] [ json.flag 'off', true ]
+    = 0
+]
+fn put_effects [int tree] int [
+    int group = prop tree, 'ADBE Effect Parade'
+    json.list 'like'
+    int at = first group
+    while [at ge 0] [
+        if [isa at, 'tdmn'] [
+            int g = value_after at, group
+            if [g ge 0 and not [says at, 'ADBE Group End']] [
+                int own = child g, 'tdgp'
+                str called = name_in [child g, 'fnam']
+                str line = effect_like at
+                if [[str.len line] gt 0] [
+                    str name = name_in [child own, 'tdsn']
+                    str key = first_word line
+                    if [[str.len name] gt 0] [ begin_effect key, name, [is_on own] ]
+                    else [ begin_effect key, called, [is_on own] ]
+                    json.list 'set'
+                    int found = put_settings line, own
+                    if [is_geometry at] [ put_geometry own ]
+                    if [says at, 'ADBE Checkerboard' or [says at, 'ADBE Grid']] [ found = found add put_board own ]
+                    json.end []
+                    json.end []
+                    # Their names are in the language the project was made in.
+                    if [found eq 0 and [first own] ge 0 and [is_on own]] [
+                        str what = str.concat 'the settings of the effect ', called
+                        leave_out what
+                        sys.free what
+                    ]
+                    sys.free key
+                    sys.free name
+                ] else [
+                    if [is_on own] [
+                        if [[str.len called] eq 0] [
+                            sys.free called
+                            called = text_of at
+                        ]
+                        str what = str.concat 'the effect ', called
+                        leave_out what
+                        sys.free what
+                    ]
+                ]
+                sys.free called
+            ]
+        ]
+        at = next at, group
+    ]
+    put_styles [prop tree, 'ADBE Layer Styles']
+    = json.end []
+]
+
+# Layer styles are effects here. They are always there, and switched off.
+int style_group = 0
+fn style_part [str key, int how, str name, float start] int [
+    int at = prop style_group, name
+    if [at ge 0] [ = put_setting key, how, at ]
+    json.object ''
+    json.text 'key', key
+    json.text 'how', 'n'
+    if [how eq 108] [ start = 270.0 sub start ]
+    if [how eq 101] [ start = 90.0 sub start ]
+    number 'v', none, start
+    = json.end []
+]
+fn plain_part [str key, int v] int [ = exact_part key, [v mul 1.0] ]
+fn exact_part [str key, float v] int [
+    json.object ''
+    json.text 'key', key
+    json.text 'how', 'n'
+    number 'v', none, v
+    = json.end []
+]
+fn style_color [str name, float r, float g, float blue] int [ = style_paint 'color', name, r, g, blue ]
+fn style_paint [str key, str name, float r, float g, float blue] int [
+    json.object ''
+    json.text 'key', key
+    json.text 'how', 'c'
+    color 'v', [prop style_group, name], r, g, blue
+    = json.end []
+]
+fn put_styles [int all] int [
+    if [all lt 0 or not is_on all] [ = 0 ]
+    float sun = 120.0
+    int common = prop [prop all, 'ADBE Blend Options Group'], 'ADBE Global Angle2'
+    sun = value_of common, 120.0
+    int at = first all
+    while [at ge 0] [
+        if [isa at, 'tdmn'] [
+            int g = value_after at, all
+            if [g ge 0] [ if [is_on g] [ put_style at, g, sun ] ]
+        ]
+        at = next at, all
+    ]
+    = 0
+]
+fn put_shade [str light, str own, float sun] int [
+    if [[value_of [prop style_group, own], 1.0] gt 0.5] [
+        json.object ''
+        json.text 'key', 'angle'
+        json.text 'how', 'n'
+        number 'v', none, [270.0 sub sun]
+        = json.end []
+    ]
+    = style_part 'angle', 108, light, 120.0
+]
+fn put_style [int at, int g, float sun] int [
+    style_group = g
+    if [says at, 'dropShadow/enabled'] [
+        begin_effect 'drop_shadow', 'Drop shadow', true
+        json.list 'set'
+        style_color 'dropShadow/color', 0.0, 0.0, 0.0
+        style_part 'opacity', 110, 'dropShadow/opacity', 75.0
+        put_shade 'dropShadow/localLightingAngle', 'dropShadow/useGlobalAngle', sun
+        style_part 'distance', 110, 'dropShadow/distance', 5.0
+        style_part 'softness', 110, 'dropShadow/blur', 5.0
+        json.end []
+        = json.end []
+    ]
+    if [says at, 'innerShadow/enabled'] [
+        begin_effect 'inner_shadow', 'Inner shadow', true
+        json.list 'set'
+        style_color 'innerShadow/color', 0.0, 0.0, 0.0
+        style_part 'opacity', 110, 'innerShadow/opacity', 75.0
+        put_shade 'innerShadow/localLightingAngle', 'innerShadow/useGlobalAngle', sun
+        style_part 'distance', 110, 'innerShadow/distance', 5.0
+        style_part 'softness', 110, 'innerShadow/blur', 5.0
+        json.end []
+        = json.end []
+    ]
+    if [says at, 'outerGlow/enabled'] [
+        begin_effect 'outer_glow', 'Outer glow', true
+        json.list 'set'
+        style_color 'outerGlow/color', 1.0, 1.0, 0.745
+        style_part 'opacity', 110, 'outerGlow/opacity', 75.0
+        style_part 'size', 110, 'outerGlow/blur', 5.0
+        style_part 'spread', 110, 'outerGlow/chokeMatte', 0.0
+        json.end []
+        = json.end []
+    ]
+    if [says at, 'solidFill/enabled'] [
+        begin_effect 'fill', 'Color overlay', true
+        json.list 'set'
+        style_color 'solidFill/color', 1.0, 0.0, 0.0
+        style_part 'opacity', 110, 'solidFill/opacity', 100.0
+        json.end []
+        = json.end []
+    ]
+    if [says at, 'frameFX/enabled'] [
+        begin_effect 'stroke', 'Stroke', true
+        json.list 'set'
+        style_color 'frameFX/color', 1.0, 0.0, 0.0
+        style_part 'width', 110, 'frameFX/size', 3.0
+        style_part 'opacity', 110, 'frameFX/opacity', 100.0
+        json.end []
+        = json.end []
+    ]
+    if [says at, 'innerGlow/enabled'] [
+        begin_effect 'inner_glow', 'Inner glow', true
+        json.list 'set'
+        style_color 'innerGlow/color', 1.0, 1.0, 0.745
+        style_part 'opacity', 110, 'innerGlow/opacity', 75.0
+        style_part 'size', 110, 'innerGlow/blur', 5.0
+        style_part 'spread', 110, 'innerGlow/chokeMatte', 0.0
+        plain_part 'from', [[value_of [prop g, 'innerGlow/innerGlowSource'], 2.0] lt 1.5] as int
+        json.end []
+        = json.end []
+    ]
+    if [says at, 'bevelEmboss/enabled'] [
+        int form = [value_of [prop g, 'bevelEmboss/bevelStyle'], 2.0] as int
+        if [form eq 5] [ leave_out 'a Bevel and emboss of the stroke (it is an inner bevel here)' ]
+        begin_effect 'bevel', 'Bevel', true
+        json.list 'set'
+        if [form eq 1] [ plain_part 'kind', 1 ]
+        if [form eq 3] [ plain_part 'kind', 2 ]
+        if [form eq 4] [ plain_part 'kind', 3 ]
+        style_part 'size', 110, 'bevelEmboss/blur', 5.0
+        style_part 'softness', 110, 'bevelEmboss/softness', 0.0
+        style_part 'strength', 110, 'bevelEmboss/strengthRatio', 100.0
+        style_paint 'light', 'bevelEmboss/highlightColor', 1.0, 1.0, 1.0
+        style_paint 'dark', 'bevelEmboss/shadowColor', 0.0, 0.0, 0.0
+        # Where the light comes from, clockwise from the top here.
+        json.object ''
+        json.text 'key', 'angle'
+        json.text 'how', 'n'
+        if [[value_of [prop g, 'bevelEmboss/useGlobalAngle'], 1.0] gt 0.5] [ number 'v', none, [90.0 sub sun] ]
+        else [
+            int light = prop g, 'bevelEmboss/localLightingAngle'
+            if [light lt 0] [ number 'v', none, -30.0 ]
+            else [
+                times -1.0
+                start_with 0.0, 0.0, 0.0
+                more = 90.0
+                put_prop 'v', light, 1, as_it_is, none
+            ]
+        ]
+        json.end []
+        json.end []
+        = json.end []
+    ]
+    if [says at, 'chromeFX/enabled'] [
+        begin_effect 'satin', 'Satin', true
+        json.list 'set'
+        style_color 'chromeFX/color', 0.0, 0.0, 0.0
+        style_part 'opacity', 110, 'chromeFX/opacity', 50.0
+        style_part 'angle', 108, 'chromeFX/localLightingAngle', 19.0
+        style_part 'distance', 110, 'chromeFX/distance', 11.0
+        style_part 'softness', 110, 'chromeFX/blur', 14.0
+        plain_part 'inverted', [[value_of [prop g, 'chromeFX/invert'], 1.0] gt 0.5] as int
+        json.end []
+        = json.end []
+    ]
+    if [says at, 'gradientFill/enabled'] [
+        begin_effect 'gradient_overlay', 'Gradient overlay', true
+        json.list 'set'
+        plain_part 'kind', [[m_low [[value_of [prop g, 'gradientFill/type'], 1.0] as int], 5] sub 1]
+        style_part 'angle', 101, 'gradientFill/angle', 90.0
+        style_part 'scale', 110, 'gradientFill/scale', 100.0
+        style_part 'opacity', 110, 'gradientFill/opacity', 100.0
+        plain_part 'reverse', [[value_of [prop g, 'gradientFill/reverse'], 0.0] gt 0.5] as int
+        int away = prop g, 'gradientFill/offset'
+        if [moves away] [
+            open_prop away
+            int seen = p_value
+            if [p_count gt 0] [ seen = p_keys add 56 ]
+            exact_part 'shift_x', [real seen]
+            exact_part 'shift_y', [real [seen add 8]]
+        ]
+        int box = child [prop g, 'gradientFill/gradient'], 'GCky'
+        if [box ge 0] [
+            json.object ''
+            json.text 'key', 'colors'
+            json.text 'how', 'g'
+            json.object 'v'
+            json.whole 'p', [count_colors [first box]]
+            put_prop 'k', [prop g, 'gradientFill/gradient'], 1, as_ramp, box
+            json.end []
+            json.end []
+        ]
+        json.end []
+        = json.end []
+    ]
+    if [says at, 'patternFill/enabled'] [ leave_out 'the layer style Pattern overlay' ]
+    = 0
+]
+
+# Settings of cameras, lights and layers that get light.
+fn own_setting [str key, int how, int group, str name] int [ = put_setting key, how, [prop group, name] ]
+fn put_own [int tree, int kind, bool three] int [
+    json.list 'own'
+    if [kind eq 2] [
+        int g = prop tree, 'ADBE Camera Options Group'
+        own_setting 'zoom', 110, g, 'ADBE Camera Zoom'
+        own_setting 'dof', 110, g, 'ADBE Camera Depth of Field'
+        own_setting 'focus', 110, g, 'ADBE Camera Focus Distance'
+        own_setting 'aperture', 110, g, 'ADBE Camera Aperture'
+    ]
+    if [kind eq 1] [
+        int g = prop tree, 'ADBE Light Options Group'
+        own_setting 'intensity', 110, g, 'ADBE Light Intensity'
+        own_setting 'color', 99, g, 'ADBE Light Color'
+        own_setting 'cone', 110, g, 'ADBE Light Cone Angle'
+        own_setting 'feather', 110, g, 'ADBE Light Cone Feather 2'
+        own_setting 'falloff', 109, g, 'ADBE Light Falloff Type'
+        own_setting 'radius', 110, g, 'ADBE Light Falloff Start'
+        own_setting 'distance', 110, g, 'ADBE Light Falloff Distance'
+        own_setting 'darkness', 110, g, 'ADBE Light Shadow Darkness'
+        own_setting 'softness', 110, g, 'ADBE Light Shadow Diffusion'
+        plain_own 'shadows', [prop g, 'ADBE Casts Shadows'], 0.0
+    ]
+    if [three and kind ne 1 and kind ne 2] [
+        int g = prop tree, 'ADBE Material Options Group'
+        plain_own 'casts', [prop g, 'ADBE Casts Shadows'], 0.0
+        plain_own 'takes', [prop g, 'ADBE Accepts Shadows'], 1.0
+        plain_own 'lit', [prop g, 'ADBE Accepts Lights'], 1.0
+        plain_own 'transmission', [prop g, 'ADBE Light Transmission'], 0.0
+        plain_own 'ambient', [prop g, 'ADBE Ambient Coefficient'], 100.0
+        plain_own 'diffuse', [prop g, 'ADBE Diffuse Coefficient'], 50.0
+        plain_own 'specular', [prop g, 'ADBE Specular Coefficient'], 50.0
+        plain_own 'shininess', [prop g, 'ADBE Shininess Coefficient'], 5.0
+        plain_own 'metal', [prop g, 'ADBE Metal Coefficient'], 100.0
+    ]
+    int sound = prop tree, 'ADBE Audio Group'
+    int level = prop sound, 'ADBE Audio Levels'
+    if [level ge 0] [ put_setting 'level', 110, level ]
+    = json.end []
+]
+fn plain_own [str key, int at, float start] int [
+    json.object ''
+    json.text 'key', key
+    json.text 'how', 'n'
+    number 'v', at, start
+    = json.end []
+]
+
+# Blend modes by their number in the file, as the number they have here.
+arr int 39 blends = [0, 0, 0, 1, 8, 4, 10, 14, 15, 16, 3, 9, 21, 25, 26, 27, 28, 29, 30, 31, 32, 33, 33, 11, 5, 22, 21, 11, 5, 12, 6, 17, 18, 19, 20, 13, 7, 23, 24]
+# And the colors of labels.
+arr int 17 labels = [11, 1, 2, 5, 4, 7, 6, 10, 0, 3, 9, 6, 2, 9, 5, 10, 8]
+
+float comp_w = 0.0
+float comp_h = 0.0
+float src_w = 1.0
+float src_h = 1.0
+# What effects work on, in the space of the layer: its picture, or for texts and
+# shapes the whole composition, as it lies when the layer is where it starts.
+float area_x = 0.0
+float area_y = 0.0
+float area_w = 1.0
+float area_h = 1.0
+fn find_area [int tree, bool own] int [
+    area_x = 0.0
+    area_y = 0.0
+    area_w = src_w
+    area_h = src_h
+    if [own] [ = 0 ]
+    area_w = comp_w
+    area_h = comp_h
+    int t = prop tree, 'ADBE Transform Group'
+    int i = 0
+    while [i lt 2] [
+        float middle = comp_w div 2.0
+        if [i eq 1] [ middle = comp_h div 2.0 ]
+        float a = place_of [prop t, 'ADBE Anchor Point'], i, 0.0
+        float x = place_of [prop t, 'ADBE Position'], i, middle
+        if [i eq 0] [ area_x = a sub x ] else [ area_y = a sub x ]
+        i = i add 1
+    ]
+    = 1
+]
+# One number of a place, in its first keyframe when it moves.
+fn place_of [int at, int which, float start] float [
+    open_prop at
+    if [p_count gt 0] [ = real [p_keys add 56 add [which mul 8]] ]
+    if [p_value lt 0 or which ge p_dims] [ = start ]
+    = real [p_value add [which mul 8]]
+]
+
+fn put_color_words [str key, int r, int g, int blue] int [
+    str digits = '0123456789abcdef'
+    json.lead key
+    json.put 34
+    json.put 35
+    json.put [str.at digits, [[r shr 4] band 15]]
+    json.put [str.at digits, [r band 15]]
+    json.put [str.at digits, [[g shr 4] band 15]]
+    json.put [str.at digits, [g band 15]]
+    json.put [str.at digits, [[blue shr 4] band 15]]
+    json.put [str.at digits, [blue band 15]]
+    = json.put 34
+]
+fn full [float x] int [
+    int n = [x mul 255.0 add 0.5] as int
+    if [n lt 0] [ = 0 ]
+    = m_low n, 255
+]
+
+fn put_layer [int p, int above] int [
+    int about = child p, 'ldta'
+    if [about lt 0] [ = 0 ]
+    int me = about add 8
+    int tree = list_in p, 'tdgp'
+    int kind = byte [me add 131]
+    if [kind gt 4] [
+        leave_out 'layers of a kind that is not known'
+        = 0
+    ]
+    int shows = none
+    if [kind eq 0] [ shows = item_with [four [me add 40]] ]
+    bool empty = flag_at about, 1, 7
+    bool over_all = flag_at about, 1, 1
+    bool three = flag_at about, 1, 2
+    src_w = 1.0
+    src_h = 1.0
+    int soli = none
+    int ty = 4
+    if [kind eq 3] [ ty = 5 ]
+    if [kind eq 2] [ ty = 13 ]
+    if [kind eq 1] [ ty = 50 ]
+    if [kind eq 0] [
+        ty = 3
+        if [shows ge 0] [
+            if [items[shows].kind eq i_comp] [
+                int data = child items[shows].at, 'cdta'
+                src_w = two [data add 148]
+                src_h = two [data add 150]
+                ty = 0
+            ] else [
+                int pin = list_in items[shows].at, 'Pin '
+                int data = child pin, 'sspc'
+                src_w = two [data add 40]
+                src_h = two [data add 44]
+                ty = 2
+                if [is_solid shows] [
+                    soli = child pin, 'opti'
+                    ty = 1
+                ]
+            ]
+        ]
+        if [empty] [ ty = 3 ]
+        if [src_w lt 1.0] [ src_w = 1.0 ]
+        if [src_h lt 1.0] [ src_h = 1.0 ]
+    ]
+    began = [seconds [me add 12]] mul rate
+    slow = 1.0
+    int part = whole [me add 108]
+    if [part eq 0] [ part = 1 ]
+    float speed = [whole [me add 8]] mul 1.0 div part
+    bool back = speed lt 0.0
+    if [back] [ speed = 0.0 sub speed ]
+    if [speed gt 0.0001] [ slow = speed ]
+    # Backwards it is written as if it ran forwards in the same place, and
+    # turned around when it is made.
+    float shows_from = [seconds [me add 20]] mul rate mul slow
+    float shows_to = [seconds [me add 28]] mul rate mul slow
+    if [back] [ began = began sub shows_from sub shows_to ]
+    json.object ''
+    json.whole 'ty', ty
+    json.whole 'ind', [four me]
+    if [[four [me add 132]] ne 0] [ json.whole 'parent', [four [me add 132]] ]
+    str name = text_of [child p, 'Utf8']
+    if [[str.len name] eq 0 and shows ge 0] [
+        sys.free name
+        name = text_of [child items[shows].at, 'Utf8']
+        if [[str.len name] eq 0 and soli ge 0] [
+            sys.free name
+            name = words [soli add 34], [end_of soli]
+        ]
+    ]
+    json.text 'nm', name
+    sys.free name
+    json.exact 'st', began
+    json.exact 'sr', slow
+    float from = began add shows_from
+    float to = began add shows_to
+    says_flag 'back', back
+    json.exact 'ip', from
+    json.exact 'op', to
+    if [not flag_at about, 2, 0] [ json.flag 'hd', true ]
+    int blend = four [me add 96]
+    if [blend gt 2 and blend lt 39] [ json.whole 'blend', blends[blend] ]
+    if [blend eq 21] [ leave_out 'a blend mode' ]
+    int label = byte [me add 61]
+    if [label lt 17] [ json.whole 'label', labels[label] ]
+    says_flag 'ddd', [three or kind eq 1 or kind eq 2]
+    says_flag 'ao', [[flag_at about, 1, 0] and kind ne 1 and kind ne 2]
+    says_flag 'guide', [flag_at about, 0, 1]
+    says_flag 'solo', [flag_at about, 1, 3]
+    says_flag 'mute', [not flag_at about, 2, 1]
+    says_flag 'nofx', [not flag_at about, 2, 2]
+    says_flag 'mb', [flag_at about, 2, 3]
+    says_flag 'locked', [flag_at about, 2, 5]
+    says_flag 'shy', [flag_at about, 2, 6]
+    says_flag 'collapse', [[flag_at about, 2, 7] and ty eq 0]
+    says_flag 'adj', [over_all and ty eq 1]
+    says_flag 'over', [over_all and [ty eq 0 or ty eq 2 or ty eq 4 or ty eq 5]]
+    int matte = byte [me add 107]
+    if [matte ge 1 and matte le 4] [
+        int by_id = 0
+        if [end_of about sub me ge 164] [ by_id = four [me add 160] ]
+        if [by_id eq 0] [ by_id = above ]
+        json.whole 'tt', matte
+        json.whole 'tp', by_id
+    ]
+    if [ty eq 0 or ty eq 2] [ put_id 'refId', shows ]
+    if [ty eq 1] [
+        json.exact 'sw', src_w
+        json.exact 'sh', src_h
+        put_color_words 'sc', [full [small [soli add 22]]], [full [small [soli add 26]]], [full [small [soli add 30]]]
+    ]
+    if [ty eq 50] [
+        # Parallel, spot, point, ambient.
+        int which = byte [me add 139]
+        json.whole 'light', which
+    ]
+    put_transform tree, kind, shows, three
+    int remap = prop tree, 'ADBE Time Remapping'
+    open_prop remap
+    if [p_count gt 0 and [[flags_of remap] band 2] eq 0 and [ty eq 0 or ty eq 2]] [
+        # Seconds here, whatever the file is measured in.
+        number 'tm', remap, 0.0
+    ]
+    put_own tree, kind, three
+    if [ty eq 5] [ put_text tree ]
+    if [ty eq 4] [
+        json.list 'shapes'
+        put_shapes [prop tree, 'ADBE Root Vectors Group'], 0
+        json.end []
+    ]
+    put_masks tree
+    find_area tree, [kind eq 0]
+    put_effects tree
+    put_markers tree
+    = json.end []
+]
+
+# Markers: keyframes without a value, and beside them for each a small head and
+# five texts, of which the first is what the marker says.
+fn put_markers [int tree] int [
+    int at = prop tree, 'ADBE Marker'
+    if [at lt 0] [ = 0 ]
+    open_prop at
+    if [p_count eq 0] [ = 0 ]
+    int box = list_in at, 'mrky'
+    int one = first box
+    json.list 'markers'
+    int i = 0
+    while [i lt p_count] [
+        json.object ''
+        json.exact 'tm', [began add [[whole [p_keys add [i mul p_size]]] div ticks mul slow]]
+        if [one ge 0] [
+            str words = text_of [child one, 'Utf8']
+            json.text 'cm', words
+            sys.free words
+            int about = child one, 'NmHd'
+            if [about ge 0] [
+                int unit = four [about add 20]
+                if [unit gt 0] [ json.exact 'dr', [[four [about add 16]] mul 1.0 div unit mul rate] ]
+                int label = byte [about add 24]
+                if [label gt 0 and label lt 17] [ json.whole 'label', labels[label] ]
+            ]
+            one = next one, box
+        ]
+        json.end []
+        i = i add 1
+    ]
+    = json.end []
+]
+
+# A composition, inside an object that is open.
+fn put_comp [int i] int [
+    int data = child items[i].at, 'cdta'
+    int me = data add 8
+    comp_w = two [me add 140]
+    comp_h = two [me add 142]
+    float frame = [four [me add 4]] mul 1.0
+    float unit = [four [me add 8]] mul 1.0
+    rate = [two [me add 156]] add [[two [me add 158]] div 65536.0]
+    if [frame gt 0.0 and unit gt 0.0] [ rate = unit div frame ]
+    if [not [rate ge 1.0 and rate le 999.0]] [ rate = 30.0 ]
+    ticks = frame
+    if [not [ticks gt 0.0]] [ ticks = 512.0 ]
+    str name = text_of [child items[i].at, 'Utf8']
+    json.text 'nm', name
+    sys.free name
+    json.exact 'w', comp_w
+    json.exact 'h', comp_h
+    json.exact 'fr', rate
+    json.whole 'ip', 0
+    json.exact 'op', [[seconds [me add 44]] mul rate]
+    json.list 'bg'
+    json.whole '', [byte [me add 52]]
+    json.whole '', [byte [me add 53]]
+    json.whole '', [byte [me add 54]]
+    json.end []
+    if [[whole [me add 36]] gt 0] [
+        json.list 'work'
+        json.exact '', [[seconds [me add 28]] mul rate]
+        json.exact '', [[seconds [me add 36]] mul rate]
+        json.end []
+    ]
+    says_flag 'mb', [[[byte [me add 139]] band 8] ne 0]
+    json.whole 'shutter', [two [me add 174]]
+    json.whole 'phase', [whole [me add 180]]
+    json.whole 'samples', [four [me add 200]]
+    json.list 'layers'
+    int above = 0
+    int at = first items[i].at
+    while [at ge 0] [
+        if [is_list at and [isa at, 'Layr']] [
+            put_layer at, above
+            int about = child at, 'ldta'
+            if [about ge 0] [ above = four [about add 8] ]
+        ]
+        at = next at, items[i].at
+    ]
+    json.end []
+    # Those of the composition lie on a layer that is never shown.
+    began = 0.0
+    slow = 1.0
+    = put_markers [list_in [list_in items[i].at, 'SecL'], 'tdgp']
+]
+
+# The project as the text that lottie.zn takes, or nothing with the reason in
+# `problem`. The caller frees it.
+pub fn read [bytes file, int n] str [
+    b = file
+    size = n
+    item_count = 0
+    lost_count = 0
+    if [not letters 0, 'RIFX' or not [letters 8, 'Egg!']] [
+        problem = 'This is not an After Effects project.'
+        = null
+    ]
+    # The outermost chunk is a list too, with another name.
+    int at = 12
+    int fold = none
+    while [at add 8 le size] [
+        if [is_list at and [isa at, 'Fold']] [
+            fold = at
+            break
+        ]
+        int to = end_of at
+        at = to add [[to sub at] band 1]
+    ]
+    read_items fold, 0
+    int i = 0
+    while [i lt item_count] [
+        if [items[i].kind eq i_comp and [child items[i].at, 'cdta'] lt 0] [ items[i].kind = i_folder ]
+        i = i add 1
+    ]
+    i = 0
+    int main = none
+    while [i lt item_count] [
+        if [items[i].kind eq i_comp] [ weigh i, 0 ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt item_count] [
+        if [items[i].kind eq i_comp] [
+            if [main lt 0] [ main = i ]
+            if [items[i].uses eq 0 and [items[main].uses gt 0 or items[i].weight gt items[main].weight]] [ main = i ]
+        ]
+        i = i add 1
+    ]
+    if [main lt 0] [
+        problem = 'There is no composition in this project.'
+        = null
+    ]
+    json.start []
+    json.object ''
+    json.whole 'aep', 1
+    put_comp main
+    json.list 'assets'
+    i = 0
+    while [i lt item_count] [
+        if [items[i].kind eq i_comp and i ne main] [
+            json.object ''
+            put_id 'id', i
+            put_comp i
+            json.end []
+        ]
+        if [items[i].kind eq i_file and items[i].uses gt 0] [ if [not is_solid i] [ put_file i ] ]
+        i = i add 1
+    ]
+    json.end []
+    json.list 'lost'
+    i = 0
+    while [i lt lost_count] [
+        json.text '', lost[i]
+        sys.free lost[i]
+        lost[i] = null
+        i = i add 1
+    ]
+    json.end []
+    json.end []
+    str made = json.finish []
+    b = null
+    = made
+]

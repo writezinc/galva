@@ -1,0 +1,171 @@
+# Orbit: a planet stands for the O, and its ring is a line of words. The layers
+# with depth cut each other where they meet, so the ring goes around the planet
+# and between the letters. 12 seconds without a seam.
+use './model.zn' as m
+use './demo_kit.zn' as d
+extern fn cos [float x] float
+extern fn sin [float x] float
+
+float seconds = 12.0
+# A place in the plane of the ring, from an angle and a distance.
+str plane = 'const x = r * Math.cos(a), y = r * Math.sin(a) * 0.309, z = -r * Math.sin(a) * 0.951, t = Math.PI / 180 * (17 + Math.sin(time * Math.PI / 6) * 4); [470 + x * Math.cos(t) - y * Math.sin(t), 548 + x * Math.sin(t) + y * Math.cos(t), z]'
+float px = 470.0
+float py = 548.0
+
+# The surface unrolled: its left edge fits its right edge, as every wave goes
+# into the width a whole number of times.
+fn band [str name, float y, float high, int waves, float rise, float turns, int r, int g, int b] int [
+    int l = d.layer m.l_shape, name, 0.0, seconds
+    int p = d.shape l, 'rect'
+    d.set l, p, 'size', 1700.0, high, 0.0
+    d.place l, 800.0, y
+    d.dye l, p, 'fill', r, g, b
+    int e = d.effect l, 'wave_warp'
+    d.one l, e, 'height', rise
+    d.one l, e, 'width', [1600.0 div waves]
+    d.one l, e, 'speed', 0.0
+    d.go l, e, 'phase', 0.0, 0.0, seconds, [360.0 mul turns], d.linear
+    = l
+]
+fn spot [str name, float x, float y, float w, float h, int r, int g, int b] int [
+    int l = d.layer m.l_shape, name, 0.0, seconds
+    d.place l, x, y
+    int p = d.shape l, 'ellipse'
+    d.set l, p, 'size', w, h, 0.0
+    d.dye l, p, 'fill', r, g, b
+    p = d.shape l, 'ellipse'
+    d.set l, p, 'size', [w add 56.0], [h add 40.0], 0.0
+    d.dye l, p, 'fill', 250, 232, 200
+    = l
+]
+fn surface [] int [
+    int home = d.c
+    int made = d.comp_of 'Surface', 1600, 800, 30.0, seconds
+    d.sheet 'Ground', 0.0, seconds, 250, 232, 200
+    band 'North', 84.0, 128.0, 3, 9.0, 1.0, 236, 92, 40
+    band 'Thin band', 212.0, 30.0, 5, 7.0, [d.minus 2.0], 246, 178, 58
+    band 'Broad band', 330.0, 118.0, 4, 13.0, 1.0, 236, 92, 40
+    band 'Core', 336.0, 46.0, 4, 13.0, 2.0, 178, 48, 30
+    band 'Middle', 474.0, 40.0, 6, 8.0, [d.minus 1.0], 246, 178, 58
+    band 'Low band', 586.0, 84.0, 3, 12.0, 2.0, 178, 48, 30
+    band 'South', 742.0, 118.0, 5, 8.0, [d.minus 1.0], 236, 92, 40
+    spot 'Storm', 560.0, 476.0, 210.0, 92.0, 178, 48, 30
+    spot 'Small storm', 1240.0, 246.0, 96.0, 40.0, 236, 92, 40
+    d.c = home
+    = made
+]
+
+fn stars [] int [
+    int l = d.layer m.l_shape, 'Stars', 0.0, seconds
+    d.place l, 0.0, 0.0
+    int i = 0
+    while [i lt 34] [
+        int p = d.shape l, 'star'
+        d.one l, p, 'points', 4.0
+        float size = 7.0 add [i mul 5 mod 9]
+        d.one l, p, 'outer', size
+        d.one l, p, 'inner', [size mul 0.24]
+        # Spread out evenly without looking even: steps of the golden ratio.
+        float a = i mul 0.754877666 add 0.31
+        float b = i mul 0.569840291 add 0.12
+        a = a sub [a as int]
+        b = b sub [b as int]
+        d.set l, p, 'position', [a mul 1920.0], [b mul 1080.0], 0.0
+        d.dye l, p, 'fill', 250, 232, 200
+        i = i add 1
+    ]
+    = l
+]
+
+fn ring_line [str name, int hub, float radius, float width, float dash, int r, int g, int b] int [
+    int l = d.layer m.l_shape, name, 0.0, seconds
+    d.hang l, hub
+    d.deep l, 0.0, 0.0, 0.0
+    int p = d.shape l, 'ellipse'
+    d.set l, p, 'size', [radius mul 2.0], [radius mul 2.0], 0.0
+    d.stroke l, p, width
+    d.one l, p, 'cap', 0.0
+    d.one l, p, 'dash', dash
+    d.one l, p, 'gap', dash
+    d.dye l, p, 'stroke', r, g, b
+    = l
+]
+
+# Faces the camera and goes around in the plane of the ring.
+fn moon [str name, float size, str way, int r, int g, int b] int [
+    int l = d.layer m.l_shape, name, 0.0, seconds
+    m.layers[l].three = true
+    int p = d.shape l, 'ellipse'
+    d.set l, p, 'size', size, size, 0.0
+    d.one l, p, 'fill_kind', 3.0
+    d.dye l, p, 'fill', r, g, b
+    d.dye l, p, 'fill_end', 20, 18, 16
+    d.set l, p, 'fill_from', [d.minus size mul 0.22], [d.minus size mul 0.26], 0.0
+    d.set l, p, 'fill_to', [size mul 0.5], [size mul 0.6], 0.0
+    int e = d.effect l, 'halftone'
+    d.one l, e, 'size', 7.0
+    d.says l, d.own, 'position', way
+    = l
+]
+
+pub fn build [] int [
+    int main = d.comp_of 'Orbit', 1920, 1080, 30.0, seconds
+    int ball = surface []
+    d.sheet 'Night', 0.0, seconds, 28, 58, 176
+    stars []
+
+    int cam = d.layer m.l_camera, 'Camera', 0.0, seconds
+    d.says cam, d.own, 'position', 'value + [Math.sin(time * Math.PI / 6) * 50, Math.cos(time * Math.PI / 6) * 40, -330]'
+
+    int word = d.words 'RBIT', 'RBIT', 0.0, seconds, 430.0, 3
+    d.face word, 'Bowlby One', 3
+    d.one word, d.own, 'align', 0.0
+    d.dye word, d.own, 'fill', 250, 232, 200
+    d.deep word, 752.0, 712.0, 0.0
+    # A wave runs through the letters whenever the big moon has passed.
+    int a = d.animator word
+    d.one word, a, 'shape', 5.0
+    d.one word, a, 'end', 60.0
+    d.set word, a, 'position', 0.0, [d.minus 54.0], 0.0
+    d.go word, a, 'offset', 1.0, [d.minus 80.0], 4.6, 130.0, d.linear
+    d.go word, a, 'offset', 7.0, [d.minus 80.0], 10.6, 130.0, d.linear
+
+    int planet = d.nested ball, 'Planet', 0.0, seconds
+    d.deep planet, px, py, 0.0
+    int e = d.effect planet, 'spherize'
+    d.one planet, e, 'radius', 78.0
+    d.one planet, e, 'shading', 96.0
+    d.one planet, e, 'tilt', 14.0
+    d.one planet, e, 'roll', 17.0
+    d.one planet, e, 'light', 318.0
+    d.go planet, e, 'turn', 0.0, 0.0, seconds, 360.0, d.linear
+    e = d.effect planet, 'halftone'
+    d.one planet, e, 'size', 9.0
+
+    # Everything in the plane of the ring hangs on this.
+    int hub = d.layer m.l_null, 'Plane of the ring', 0.0, seconds
+    d.deep hub, px, py, 0.0
+    d.one hub, d.own, 'rotation_x', [d.minus 72.0]
+    d.says hub, d.own, 'rotation', '17 + Math.sin(time * Math.PI / 6) * 4'
+
+    ring_line 'Inner line', hub, 366.0, 7.0, 0.0, 250, 232, 200
+    ring_line 'Band', hub, 446.0, 112.0, 0.0, 246, 178, 58
+    ring_line 'Outer line', hub, 524.0, 9.0, 14.0, 250, 232, 200
+    float radius = 484.0
+    int ring = d.words 'ONE TURN TAKES TWELVE SECONDS  *  ONE TURN TAKES TWELVE SECONDS  *  ', 'Words on the ring', 0.0, seconds, 100.0, 3
+    d.face ring, 'Anton', 3
+    # Twice the sentence, 27.75 ems, goes once around.
+    d.one ring, d.own, 'size', [radius mul 6.283185307 div 27.752]
+    d.one ring, d.own, 'circle', [d.minus radius]
+    d.dye ring, d.own, 'fill', 28, 58, 176
+    d.hang ring, hub
+    d.deep ring, 0.0, 0.0, 0.0
+    d.go ring, d.own, 'around', 0.0, 0.0, seconds, [d.minus 360.0], d.linear
+
+    # The moons go around further out, each at its own pace.
+    moon 'Big moon', 104.0, [str.concat 'const a = time * Math.PI / 6 + 2.4, r = 760; ', plane], 246, 178, 58
+    moon 'Small moon', 46.0, [str.concat 'const a = time * Math.PI / 3 + 5, r = 632; ', plane], 250, 232, 200
+
+    m.main_comp = main
+    = main
+]

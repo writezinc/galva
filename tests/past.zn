@@ -1,0 +1,139 @@
+# Keeps many versions of a text, drops some, and wants every other one back as
+# it was.
+use '../src/past.zn' as past
+int bad = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+int seed = 7
+fn any [int n] int [
+    seed = [seed mul 1103 add 12345] mod 1000003
+    = seed mod n
+]
+fn a_line [] str [
+    int a = any 90
+    int b = any 4000
+    int kind = any 5
+    if [kind eq 0] [ = str.concat 'grün \'', '\n' ]
+    if [kind eq 1] [ = str.concat '', '\n' ]
+    = str.concat 'key [a] 0 1 0.333333 [b]', '\n'
+]
+ptr str lines = null
+int count = 0
+fn whole [] str [
+    bytes out = bytes.alloc [count mul 60 add 1]
+    int n = 0
+    int i = 0
+    while [i lt count] [
+        int k = 0
+        while [k lt str.len lines[i]] [
+            bytes.set out, n, [str.at lines[i], k]
+            n = n add 1
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    bytes piece = bytes.slice out, 0, n
+    str s = bytes.to_str piece
+    bytes.free piece
+    bytes.free out
+    = s
+]
+fn put_in [int at, str s] int [
+    int i = count
+    while [i gt at] [ lines[i] = lines[i sub 1] i = i sub 1 ]
+    lines[at] = s
+    count = count add 1
+    = 0
+]
+fn take_out [int at] str [
+    str s = lines[at]
+    while [at lt [count sub 1]] [ lines[at] = lines[at add 1] at = at add 1 ]
+    count = count sub 1
+    = s
+]
+fn change [] int [
+    int kind = any 8
+    if [kind le 3 and count gt 0] [ lines[any count] = a_line [] ]
+    if [kind eq 4] [ put_in [any [count add 1]], [a_line []] ]
+    if [kind eq 5 and count gt 0] [ take_out [any count] ]
+    if [kind eq 6 and count gt 1] [
+        # A piece moves, as when a layer goes up.
+        int from = any count
+        int to = any count
+        int n = any 20
+        while [n gt 0] [
+            str s = take_out [from mod count]
+            put_in [to mod [count add 1]], s
+            n = n sub 1
+        ]
+    ]
+    if [kind eq 7] [
+        int n = any 30
+        int at = any [count add 1]
+        while [n gt 0 and count lt 3000] [ put_in at, [a_line []] n = n sub 1 ]
+    ]
+    = 0
+]
+
+fn main [] int [
+    lines = sys.alloc 5000
+    ptr int numbers = sys.alloc 64
+    ptr str texts = sys.alloc 64
+    int i = 0
+    while [i lt 64] [ numbers[i] = 0 sub 1 i = i add 1 ]
+    # Small texts, down to nothing, and larger ones.
+    int round = 0
+    while [round lt 3] [
+        count = 0
+        while [count lt [round mul 300]] [ put_in count, [a_line []] ]
+        int turn = 0
+        while [turn lt 700] [
+            int times = any 4
+            while [times gt 0] [ change [] times = times sub 1 ]
+            int k = any 64
+            if [numbers[k] ge 0] [
+                str back = past.text_of numbers[k]
+                check [str.eq back, texts[k]], 'a text came back changed'
+                sys.free back
+                past.drop numbers[k]
+                sys.free texts[k]
+                numbers[k] = 0 sub 1
+            ]
+            if [any 5 gt 0] [
+                texts[k] = whole []
+                numbers[k] = past.keep texts[k]
+            ]
+            turn = turn add 1
+        ]
+        round = round add 1
+    ]
+    i = 0
+    while [i lt 64] [
+        if [numbers[i] ge 0] [
+            str back = past.text_of numbers[i]
+            check [str.eq back, texts[i]], 'a text came back changed at the end'
+            past.drop numbers[i]
+        ]
+        i = i add 1
+    ]
+    check [past.size eq 0], 'nothing stays when all are dropped'
+
+    # Small changes take little room.
+    count = 0
+    while [count lt 2000] [ put_in count, [a_line []] ]
+    int long = str.len [whole []]
+    i = 0
+    while [i lt 200] [
+        lines[any count] = a_line []
+        past.keep [whole []]
+        i = i add 1
+    ]
+    check [past.size lt [long mul 12]], '200 steps take less than 12 texts'
+    if [bad eq 0] [ io.print 'past ok' ]
+    = bad
+]

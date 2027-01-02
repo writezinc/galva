@@ -1,0 +1,229 @@
+# Runs every effect on ordinary and on odd pictures.
+use '../src/pix.zn' as pix
+use '../src/catalog.zn' as cat
+use '../src/model.zn' as m
+use '../src/fx.zn' as effect
+use './make_scene.zn' as scene
+
+int bad = 0
+fn fail [str key, str what, int a, int b] int [
+    io.print 'FAIL [key]: [what] [a] [b]'
+    bad = bad add 1
+    = 0
+]
+
+fn used [] int [
+    int n = 0
+    int i = 0
+    while [i lt pix.img_count] [
+        if [pix.imgs[i].used] [ n = n add 1 ]
+        i = i add 1
+    ]
+    = n
+]
+
+# Are these possible pixels, and is every other picture given back?
+fn look [int img, str key, str what] int [
+    if [img lt 0] [ = fail key, what, img, 0 ]
+    if [used [] ne 1] [ fail key, 'pictures left over', [used []], 1 ]
+    int n = pix.imgs[img].w mul pix.imgs[img].h mul 4
+    ptr int d = pix.imgs[img].d
+    int i = 0
+    while [i lt n] [
+        int most = 1048577
+        if [i mod 4 eq 3] [ most = 8193 ]
+        if [d[i] lt 0 or d[i] gt most] [
+            fail key, what, i, d[i]
+            break
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# The largest difference between two pictures where both are.
+fn apart [int one, int two, int x0, int y0, int x1, int y1] int [
+    int a = pix.fit one, x0, y0, [x1 sub x0], [y1 sub y0]
+    int b = pix.fit two, x0, y0, [x1 sub x0], [y1 sub y0]
+    int most = 0
+    int i = 0
+    while [i lt [x1 sub x0] mul [y1 sub y0] mul 4] [
+        int d = pix.imgs[a].d[i] sub pix.imgs[b].d[i]
+        if [d lt 0] [ d = 0 sub d ]
+        if [d gt most] [ most = d ]
+        i = i add 1
+    ]
+    pix.drop a
+    pix.drop b
+    = most
+]
+
+fn all_at [int part, bool high, float share] int [
+    int i = 0
+    while [i lt m.parts[part].count] [
+        int p = m.parts[part].props[i]
+        int q = m.props[p].param
+        int k = 0
+        while [k lt 4] [
+            float v = cat.params[q].lo
+            if [high] [ v = cat.params[q].hi ]
+            if [cat.params[q].kind eq cat.t_choice] [
+                v = 0.0
+                if [high] [ v = cat.choice_count q sub 1 ]
+            ]
+            if [cat.params[q].kind eq cat.t_layer] [ v = 0.0 sub 1.0 ]
+            m.props[p].v[k] = v mul share
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn main [] int [
+    m.init []
+    int none = 0 sub 1
+    effect.input = none
+    int c = m.new_comp 'c', 800, 450, 30.0, 300
+    int l = m.new_layer c, m.l_solid, 'l', none
+    m.set [m.prop l, none, 'width'], 0.0, 800.0, 0.0, 0.0, 0.0
+    m.set [m.prop l, none, 'height'], 0.0, 450.0, 0.0, 0.0, 0.0
+    int text = m.new_layer c, m.l_text, 't', none
+    float s = 0.25
+    int count = 0
+    int e = 0
+    while [e lt cat.entry_count] [
+        if [cat.entries[e].space eq cat.in_effect] [
+            str key = cat.entries[e].key
+            count = count add 1
+            int part = m.new_part l, e
+            float bleed = effect.bleed part, 45.0, s
+            # as it starts, twice, and at another time
+            int a = effect.run [scene.photo s, 0, 0, 200, 113], part, l, 45.0, s
+            look a, key, 'photo'
+            int b = effect.run [scene.photo s, 0, 0, 200, 113], part, l, 45.0, s
+            if [apart a, b, 0, 0, 200, 113 gt 0] [ fail key, 'not the same twice', 0, 0 ]
+            pix.drop b
+            # only a part of the picture, as much as `bleed` asks for
+            if [bleed lt 60.0 and bleed ge 0.0] [
+                int room = bleed as int add 1
+                int x0 = m.high 0, [80 sub room]
+                int y0 = m.high 0, [40 sub room]
+                int x1 = m.low 200, [120 add room]
+                int y1 = m.low 113, [70 add room]
+                b = effect.run [scene.photo s, x0, y0, x1, y1], part, l, 45.0, s
+                int d = apart a, b, 80, 40, 120, 70
+                if [d gt 80] [ fail key, 'a crop differs by', d, room ]
+                pix.drop b
+            ]
+            pix.drop a
+            a = effect.run [scene.letters s, 0, 0, 200, 113], part, l, 97.3, s
+            look a, key, 'letters'
+            pix.drop a
+            a = effect.run [pix.take 3, 5, 1, 1], part, l, 12.0, s
+            look a, key, 'one empty pixel'
+            pix.drop a
+            a = pix.take 0, 0, 40, 30
+            int i = 0
+            while [i lt 4800] [
+                pix.imgs[a].d[i] = 900000
+                if [i mod 4 eq 3] [ pix.imgs[a].d[i] = 8192 ]
+                i = i add 1
+            ]
+            a = effect.run a, part, l, 1.0, s
+            look a, key, 'very bright'
+            pix.drop a
+            # everything at its lowest and highest
+            all_at part, false, 1.0
+            effect.bleed part, 1.0, s
+            a = effect.run [scene.letters 0.1, 0, 0, 80, 45], part, l, 1.0, 0.1
+            look a, key, 'lowest'
+            pix.drop a
+            # generators would draw for a long time at the very top
+            float share = 1.0
+            if [str.eq key, 'particles' or str.eq key, 'confetti' or str.eq key, 'stars'] [ share = 0.02 ]
+            all_at part, true, share
+            effect.bleed part, 1.0, 0.05
+            a = effect.run [scene.letters 0.05, 0, 0, 40, 23], part, l, 1.0, 0.05
+            look a, key, 'highest'
+            pix.drop a
+            m.free_part part
+            part = m.new_part text, e
+            a = effect.run [scene.letters s, 20, 20, 60, 60], part, text, 7.0, s
+            look a, key, 'text'
+            pix.drop a
+            m.free_part part
+            pix.trim []
+        ]
+        e = e add 1
+    ]
+    still l, 'blur', 'amount', 0.0
+    still l, 'exposure', 'stops', 0.0
+    still l, 'glow', 'intensity', 0.0
+    still l, 'drop_shadow', 'opacity', 0.0
+    still l, 'stroke', 'width', 0.0
+    still l, 'twirl', 'angle', 0.0
+    still l, 'transform', 'rotation', 0.0
+    still l, 'corner_pin', '', 0.0
+    still l, 'bulge', 'height', 0.0
+    still l, 'polar', 'amount', 0.0
+    still l, 'temperature', 'temperature', 0.0
+    still l, 'look', 'amount', 0.0
+    still l, 'linear_wipe', 'done', 0.0
+    still l, 'choker', 'amount', 0.0
+    still l, 'feather', 'amount', 0.0
+    still l, 'grain', 'amount', 0.0
+    still l, 'fractal_noise', 'opacity', 0.0
+    still l, 'chromatic', 'amount', 0.0
+    mapped l, 'set_matte'
+    mapped l, 'gradient_wipe'
+    mapped l, 'displacement'
+    if [bad eq 0] [ io.print 'fx ok, [count] effects' ]
+    = bad
+]
+
+# With this value the effect must leave the picture alone.
+fn still [int l, str key, str name, float v] int [
+    int part = m.new_part l, [cat.find_entry cat.in_effect, key]
+    int p = m.prop l, part, name
+    if [p ge 0] [ m.props[p].v[0] = v ]
+    int a = scene.letters 0.25, 0, 0, 200, 113
+    int b = effect.run [pix.copy a], part, l, 3.0, 0.25
+    int d = apart a, b, 0, 0, 200, 113
+    if [d gt 2] [ fail key, 'should change nothing', d, 0 ]
+    pix.drop a
+    pix.drop b
+    = m.free_part part
+]
+
+# Effects that read another layer: the map is empty on the left and white on
+# the right, so both halves have a known result.
+fn mapped [int l, str key] int [
+    int part = m.new_part l, [cat.find_entry cat.in_effect, key]
+    int map = pix.take 0, 0, 200, 113
+    int i = 0
+    while [i lt 200 mul 113 mul 4] [
+        if [[i div 4] mod 200 ge 100] [ pix.imgs[map].d[i] = 8192 ]
+        i = i add 1
+    ]
+    int a = scene.photo 0.25, 0, 0, 200, 113
+    effect.input = map
+    int b = effect.run [pix.copy a], part, l, 3.0, 0.25
+    effect.input = 0 sub 1
+    int left = apart a, b, 20, 10, 80, 100
+    int right = apart a, b, 120, 10, 180, 100
+    if [str.eq key, 'set_matte'] [
+        if [right gt 2] [ fail key, 'the white half changed', right, 0 ]
+        if [pix.imgs[b].d[[50 mul pix.imgs[b].w add 50] mul 4 add 3] ne 0] [ fail key, 'the empty half shows', left, 0 ]
+    ] else [
+        if [left eq 0 and right eq 0] [ fail key, 'the map does nothing', left, right ]
+    ]
+    if [str.eq key, 'gradient_wipe'] [
+        if [right gt 2] [ fail key, 'the white half went first', right, 0 ]
+        if [left lt 4000] [ fail key, 'the dark half stayed', left, 0 ]
+    ]
+    pix.drop a
+    pix.drop b
+    pix.drop map
+    = m.free_part part
+]

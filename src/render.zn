@@ -1,0 +1,2093 @@
+# A finished frame from a composition.
+#
+# Every layer goes through the same steps: its content as a picture in its own
+# space, masks, effects, then through its matrix into the composition with
+# motion blur, track matte, opacity and blend mode. Only what can be seen is
+# drawn, at the size it is seen.
+#
+# `s` is output pixels for one unit, of the composition or of the layer (then
+# it is called `c`). Rectangles are whole output pixels. `depth` counts how far
+# compositions, mattes and maps are nested, so that circles end.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './pix.zn' as pix
+use './shelf.zn' as shelf
+use './value.zn' as value
+use './space.zn' as space
+use './vector.zn' as vector
+use './type.zn' as type
+use './fx_specs.zn' as specs
+use './fx.zn' as effect
+use './media.zn' as media
+use './blend.zn' as blend
+use './warp.zn' as warp
+use './rects.zn' as rects
+use './lamps.zn' as lamps
+use './pile.zn' as pile
+link 'm'
+extern fn sqrt [float x] float
+extern fn floor [float x] float
+extern fn ceil [float x] float
+extern fn pow [float x, float y] float
+extern fn log2 [float x] float
+
+# Leave the background out and keep colours straight, for export with alpha.
+pub bool keep_alpha = false
+# Guide layers are for the viewer. Export switches them off.
+pub bool show_guides = true
+
+int deepest = 24
+fn none [] int [ = 0 sub 1 ]
+float endless = 1000000000.0
+
+pub fn init [] int [ = blend.init [] ]
+
+fn part_size [int n, int div] int [
+    if [div lt 1] [ div = 1 ]
+    = m.high 1, [[n add div sub 1] div div]
+]
+pub fn size_w [int comp, int div] int [ = part_size m.comps[comp].w, div ]
+pub fn size_h [int comp, int div] int [ = part_size m.comps[comp].h, div ]
+
+fn size [float x] float [
+    if [x lt 0.0] [ = 0.0 sub x ]
+    = x
+]
+fn low [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+fn high [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+fn eighths [float x] int [ = [low 1.0, [high 0.0, x] mul 8192.0 add 0.5] as int ]
+
+fn comp_there [int c] bool [
+    if [c lt 0 or c ge m.comp_count] [ = false ]
+    = m.comps[c].used and m.comps[c].w gt 0 and m.comps[c].h gt 0
+]
+fn rate_of [int c] float [ = high 0.01, m.comps[c].fps ]
+
+# Compositions being drawn right now, so none is drawn inside itself.
+ptr int busy = null
+int busy_room = 0
+fn mind_busy [] int [
+    if [m.comp_count le busy_room] [ = 0 ]
+    int room = m.comp_count add 32
+    if [busy] [ busy = sys.realloc busy, room ]
+    else [ busy = sys.alloc room ]
+    while [busy_room lt room] [
+        busy[busy_room] = 0
+        busy_room = busy_room add 1
+    ]
+    = 0
+]
+
+fn drawn_now [int comp, float t, int div, int x0, int y0, int x1, int y1] int [
+    mind_busy []
+    busy[comp] = busy[comp] add 1
+    int img = draw comp, t, [1.0 div div], x0, y0, x1, y1, 0, 0, true
+    busy[comp] = busy[comp] sub 1
+    lamps.forget [not keeps]
+    = img
+]
+
+# Draws frame t into rows of `size_w comp, div`, inside the rectangle only.
+pub fn frame [int comp, float t, int div, ptr int out, int x0, int y0, int x1, int y1] bool [
+    if [not [comp_there comp] or not out] [ = false ]
+    if [div lt 1] [ div = 1 ]
+    int w = size_w comp, div
+    x0 = m.high 0, x0
+    y0 = m.high 0, y0
+    x1 = m.low w, x1
+    y1 = m.low [size_h comp, div], y1
+    if [x1 le x0 or y1 le y0] [ = false ]
+    budget = high 3000000.0, [5.0 mul w mul [size_h comp, div]]
+    effect.most = low 16000000.0, budget
+    # Spare buffers for four pictures as large as this one, and 100 megabytes at
+    # least: getting memory anew for every layer takes a tenth of the time.
+    if [keeps] [ pix.idle_most = [high 25000000.0, [low 50000000.0, [16.0 mul w mul [size_h comp, div]]]] as int ]
+    rects.prepare comp, t
+    int img = drawn_now comp, t, div, x0, y0, x1, y1
+    # Motion blur looks at more moments, and those may need more boxes.
+    int round = 0
+    while [round lt 6 and rects.settle []] [
+        if [img ge 0] [ pix.drop img ]
+        img = drawn_now comp, t, div, x0, y0, x1, y1
+        round = round add 1
+    ]
+    let_go_looks []
+    if [img lt 0] [ = false ]
+    blend.show img, out, w, x0, y0, x1, y1, m.comps[comp].background, keep_alpha
+    pix.drop img
+    if [keeps] [ shelf.turn_page [] ]
+    = true
+]
+
+# A piece of a layer in its own pixels, without its masks and effects. A pix
+# slot for the caller to drop, or -1. It can be smaller than asked for.
+pub fn piece [int l, float t, int x0, int y0, int x1, int y1] int [
+    rects.prepare m.layers[l].comp, t
+    mind_busy []
+    int img = bare l, [layer_time l, t], 1.0, x0, y0, x1, y1, 0
+    if [img lt 0] [ = none [] ]
+    = img
+]
+
+# The layers of a composition.
+
+fn effect_on [int l, int i] bool [
+    int part = m.layers[l].part[i]
+    if [not m.parts[part].on] [ = false ]
+    = [m.part_space part] eq cat.in_effect
+]
+fn mask_on [int l, int i] bool [
+    int part = m.layers[l].part[i]
+    if [not m.parts[part].on] [ = false ]
+    = [m.part_space part] eq cat.in_mask
+]
+fn has_effects [int l] bool [
+    if [not m.layers[l].fx] [ = false ]
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        if [effect_on l, i] [ if [not [specs.idle m.parts[m.layers[l].part[i]].entry]] [ = true ] ]
+        i = i add 1
+    ]
+    = false
+]
+fn has_masks [int l] bool [
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        if [mask_on l, i] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+fn shows_something [int l, float t, int depth] bool [
+    int kind = m.layers[l].kind
+    if [kind eq m.l_null or kind eq m.l_audio or [m.looks_on kind]] [ = false ]
+    if [m.layers[l].guide and [depth gt 0 or not show_guides]] [ = false ]
+    if [not [space.visible l, t]] [ = false ]
+    = space.opacity l, t gt 0.0
+]
+
+fn matte_of [int l] int [
+    int other = m.layers[l].matte_layer
+    if [m.layers[l].matte eq m.matte_none or other lt 0 or other ge m.layer_count or other eq l] [ = none [] ]
+    if [not m.layers[other].used or m.layers[other].comp ne m.layers[l].comp] [ = none [] ]
+    = other
+]
+
+# Does the layer have a surface that light can fall on?
+fn surface [int l] bool [
+    int kind = m.layers[l].kind
+    = m.layers[l].three and kind ne m.l_adjust and kind ne m.l_null and kind ne m.l_audio and not [m.looks_on kind]
+]
+# Is the shadow of the layer all there is to see of it?
+fn only_shadow [int l, float t] bool [
+    if [not surface l] [ = false ]
+    = [lamps.casting l, t] eq lamps.only
+]
+
+# Is this a plain layer that hides all of the rectangle?
+fn hides [int l, float t, float s, int x0, int y0, int x1, int y1] bool [
+    if [m.layers[l].kind ne m.l_solid or m.layers[l].blend ne 0 or m.layers[l].three] [ = false ]
+    if [[has_masks l] or [has_effects l] or [matte_of l] ge 0] [ = false ]
+    if [m.layers[l].blur and m.comps[m.layers[l].comp].blur] [ = false ]
+    if [space.opacity l, t lt 1.0] [ = false ]
+    value.at [m.prop l, [none []], 'color'], [layer_time l, t]
+    if [value.r3 lt 1.0] [ = false ]
+    if [not [space.layer_matrix l, t]] [ = false ]
+    if [not [space.inverse []]] [ = false ]
+    space.box l
+    int i = 0
+    while [i lt 4] [
+        float x = x0
+        float y = y0
+        if [[i band 1] eq 1] [ x = x1 ]
+        if [i ge 2] [ y = y1 ]
+        space.unmap [x div s], [y div s]
+        if [space.px lt space.bx0 sub 0.0001 or space.px gt space.bx1 add 0.0001] [ = false ]
+        if [space.py lt space.by0 sub 0.0001 or space.py gt space.by1 add 0.0001] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# Effects may look far beyond what is seen, and layers in layers add that up.
+# No picture grows beyond this many pixels for it.
+float budget = 12000000.0
+fn affordable [float more, int w, int h] int [
+    float both = w add h
+    float room = budget sub [w mul 1.0 mul h]
+    if [room le 0.0] [ = 0 ]
+    # The margin that uses up the room on all four sides.
+    float most = [sqrt [[both mul both] add [4.0 mul room]] sub both] div 4.0
+    = [low more, most] as int
+]
+
+# Layers from place `below` in the order on down, as one picture that covers
+# at least the rectangle. With `clip` nothing outside the frame is drawn.
+fn draw [int c, float t, float s, int x0, int y0, int x1, int y1, int below, int depth, bool clip] int [
+    int n = 0
+    int count = m.comps[c].count
+    ptr int list = sys.alloc [count add 1]
+    ptr float far = sys.alloc [count add 1]
+    int i = count sub 1
+    float bleed = 0.0
+    while [i ge below] [
+        int l = m.comps[c].order[i]
+        if [shows_something l, t, depth and not only_shadow l, t] [
+            list[n] = l
+            far[n] = 0.0
+            if [m.layers[l].kind eq m.l_adjust and [has_effects l]] [ bleed = bleed add [reach_of l, [layer_time l, t], [size_there l, t, s]] ]
+            n = n add 1
+        ]
+        i = i sub 1
+    ]
+    if [bleed gt 0.0] [
+        int more = affordable bleed, [x1 sub x0], [y1 sub y0]
+        x0 = x0 sub more
+        y0 = y0 sub more
+        x1 = x1 add more
+        y1 = y1 add more
+    ]
+    if [clip] [
+        x0 = m.high x0, 0
+        y0 = m.high y0, 0
+        x1 = m.low x1, [warp.up [m.comps[c].w mul s sub 0.001]]
+        y1 = m.low y1, [warp.up [m.comps[c].h mul s sub 0.001]]
+    ]
+    x1 = m.high x1, [x0 add 1]
+    y1 = m.high y1, [y0 add 1]
+    by_distance list, far, n, t
+    int start = 0
+    i = n sub 1
+    while [i gt 0 and start eq 0] [
+        if [hides list[i], t, s, x0, y0, x1, y1] [ start = i ]
+        i = i sub 1
+    ]
+    int base = pix.take x0, y0, [x1 sub x0], [y1 sub y0]
+    i = start
+    while [i lt n and base ge 0] [
+        int run = 0
+        while [i add run lt n] [
+            if [not [surface list[i add run]]] [ break ]
+            run = run add 1
+        ]
+        if [run gt 1] [
+            lay_deep base, list, far, i, [i add run], c, t, s, depth
+            i = i add run
+            continue
+        ]
+        if [m.layers[list[i]].kind eq m.l_adjust] [ adjust base, list[i], t, s, depth ]
+        else [ lay base, list[i], t, s, depth ]
+        i = i add 1
+    ]
+    sys.free list
+    sys.free far
+    = base
+]
+
+# How large one unit of an adjustment layer is for its effects.
+fn size_there [int l, float t, float s] float [
+    if [not [turned l, t]] [ = s ]
+    ptr float ms = sys.alloc 9
+    aim ms, 0, l, t, s
+    space.box l
+    float c = warp.stretch_at ms, [[space.bx0 add space.bx1] div 2.0], [[space.by0 add space.by1] div 2.0]
+    sys.free ms
+    = high s, c
+]
+
+# Neighbouring 3D layers lie by distance, the farthest first. A 2D layer
+# between them keeps them apart.
+fn by_distance [ptr int list, ptr float far, int n, float t] int [
+    int i = 0
+    int first = 0
+    while [i lt n] [
+        if [m.layers[list[i]].three and m.layers[list[i]].kind ne m.l_adjust] [
+            int l = list[i]
+            float d = space.depth l, t
+            int k = i
+            while [k gt first] [
+                if [not [far[k sub 1] lt d sub 0.0001]] [ break ]
+                far[k] = far[k sub 1]
+                list[k] = list[k sub 1]
+                k = k sub 1
+            ]
+            far[k] = d
+            list[k] = l
+        ] else [ first = i add 1 ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# One layer on what lies below it.
+fn lay [int base, int l, float t, float s, int depth] int [
+    int x0 = pix.imgs[base].x
+    int y0 = pix.imgs[base].y
+    int img = finished l, t, s, x0, y0, [x0 add pix.imgs[base].w], [y0 add pix.imgs[base].h], depth
+    bool own = got_own
+    int dx = got_x
+    int dy = got_y
+    int k = eighths [space.opacity l, t]
+    if [img ge 0 or m.layers[l].blend ge 29] [
+        blend.onto base, img, dx, dy, k, m.layers[l].blend, [floor t] as int
+    ]
+    if [img ge 0 and own] [ pix.drop img ]
+    = 0
+]
+
+# Some layers with depth, each where it belongs between the others.
+fn lay_deep [int base, ptr int list, ptr float far, int first, int end, int c, float t, float s, int depth] int [
+    if [not [pile.begin c, t]] [ = 0 ]
+    int i = first
+    while [i lt end] [
+        int l = list[i]
+        if [extent l, [layer_time l, t]] [ pile.add l, far[i], t, reach_x0, reach_y0, reach_x1, reach_y1 ]
+        i = i add 1
+    ]
+    int n = pile.sort []
+    if [n lt 1] [ = 0 ]
+    # Drawing one may sort others that lie inside it, so this is kept here.
+    ptr int who = sys.alloc n
+    ptr int cuts = sys.alloc n
+    ptr int held = sys.alloc n
+    ptr float edges = sys.alloc [n mul pile.edge_size]
+    i = 0
+    while [i lt n] [
+        who[i] = pile.pieces[pile.sorted[i]].layer
+        cuts[i] = pile.pieces[pile.sorted[i]].cuts
+        held[i] = none []
+        pile.edges_to pile.sorted[i], edges, [i mul pile.edge_size]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt n] [
+        if [cuts[i] eq 0] [ lay base, who[i], t, s, depth ]
+        else [ lay_part base, who, cuts, held, edges, i, n, t, s, depth ]
+        i = i add 1
+    ]
+    sys.free who
+    sys.free cuts
+    sys.free held
+    sys.free edges
+    = 0
+]
+
+# One part of a layer that others go through. The first part draws all of it
+# and holds it for the others.
+fn lay_part [int base, ptr int who, ptr int cuts, ptr int held, ptr float edges, int i, int n, float t, float s, int depth] int [
+    int l = who[i]
+    int from = i
+    bool last = true
+    int k = 0
+    while [k lt n] [
+        if [who[k] eq l and k lt from] [ from = k ]
+        if [who[k] eq l and k gt i] [ last = false ]
+        k = k add 1
+    ]
+    if [from eq i] [
+        int x0 = pix.imgs[base].x
+        int y0 = pix.imgs[base].y
+        int whole = finished l, t, s, x0, y0, [x0 add pix.imgs[base].w], [y0 add pix.imgs[base].h], depth
+        if [whole ge 0 and not got_own] [ whole = pix.copy whole ]
+        if [whole ge 0] [
+            pix.imgs[whole].x = pix.imgs[whole].x add got_x
+            pix.imgs[whole].y = pix.imgs[whole].y add got_y
+        ]
+        held[i] = whole
+    ]
+    int img = held[from]
+    if [img lt 0] [ = 0 ]
+    if [not last] [ img = pix.copy img ]
+    if [img lt 0] [ = 0 ]
+    pile.trim img, l, edges, [i mul pile.edge_size], cuts[i], t, s
+    blend.onto base, img, 0, 0, [eighths [space.opacity l, t]], m.layers[l].blend, [floor t] as int
+    = pix.drop img
+]
+
+# A layer in its own space with an empty border, as the lights see it: with
+# opacity and track matte. `outline_k` is its pixels for one unit. The picture
+# is ours; -1 when there is nothing.
+float outline_k = 1.0
+fn outline [int l, float t, float s, int depth] int [
+    float lt = layer_time l, t
+    outline_k = 1.0
+    if [not [extent l, lt]] [ = none [] ]
+    float ax = reach_x0
+    float ay = reach_y0
+    float zx = reach_x1
+    float zy = reach_y1
+    float wide = 0.0
+    if [has_effects l] [ wide = low 4000.0, [reach_of l, lt, 1.0] ]
+    ax = ax sub wide
+    ay = ay sub wide
+    zx = zx add wide
+    zy = zy add wide
+    if [not [zx gt ax and zy gt ay]] [ = none [] ]
+    # A shadow may be larger than its layer. Then it needs some more pixels.
+    float k = s mul 2.0
+    int kind = m.layers[l].kind
+    if [kind eq m.l_image or kind eq m.l_video or kind eq m.l_comp] [ k = high s, [low 1.0, k] ]
+    float room = 1000000.0
+    float area = [zx sub ax] mul [zy sub ay]
+    if [area mul k mul k gt room] [ k = sqrt [room div area] ]
+    int x0 = [warp.down [ax mul k]] sub 2
+    int y0 = [warp.down [ay mul k]] sub 2
+    int x1 = [warp.up [zx mul k]] add 2
+    int y1 = [warp.up [zy mul k]] add 2
+    if [x1 sub x0 gt 16000 or y1 sub y0 gt 16000] [ = none [] ]
+    ptr float ms = sys.alloc 27
+    int i = 0
+    while [i lt 9] [
+        ms[i] = 0.0
+        i = i add 1
+    ]
+    ms[0] = k
+    ms[4] = k
+    ms[8] = 1.0
+    int img = still l, lt, s, ms, 1, x0, y0, x1, y1, [depth add 1]
+    if [img lt 0] [
+        sys.free ms
+        = img
+    ]
+    int mine = pix.fit img, [x0 sub got_x sub 1], [y0 sub got_y sub 1], [x1 sub x0 add 2], [y1 sub y0 add 2]
+    if [got_own] [ pix.drop img ]
+    if [mine lt 0] [
+        sys.free ms
+        = mine
+    ]
+    pix.imgs[mine].x = x0 sub 1
+    pix.imgs[mine].y = y0 sub 1
+    float seen = space.opacity l, t
+    if [seen lt 1.0] [ warp.share_all mine, seen ]
+    int other = matte_of l
+    if [other ge 0] [
+        int how = m.layers[l].matte
+        int mat = none []
+        bool own = false
+        float all = 0.0
+        if [t ge m.layers[other].first and t lt m.layers[other].last] [
+            all = space.opacity other, t
+            if [cut_to ms, l, other, t, k] [
+                mat = still other, [layer_time other, t], s, ms, 1, [x0 sub 1], [y0 sub 1], [x1 add 1], [y1 add 1], [depth add 1]
+                own = got_own
+            ]
+        ]
+        blend.cut mine, mat, got_x, got_y, [eighths all], [how ge m.matte_luma], [how eq m.matte_alpha_inverted or how eq m.matte_luma_inverted]
+        if [mat ge 0 and own] [ pix.drop mat ]
+    ]
+    sys.free ms
+    outline_k = k
+    = mine
+]
+
+# How a track matte lies on the layer it cuts: through the camera onto the
+# picture, and back onto the layer. Into the first nine of `ms`.
+fn cut_to [ptr float ms, int l, int other, float t, float k] bool [
+    if [not aim ms, 1, l, t, 1.0 or not aim ms, 2, other, t, 1.0] [ = false ]
+    ptr float a = sys.alloc 9
+    ptr float b = sys.alloc 9
+    int i = 0
+    while [i lt 9] [
+        a[i] = ms[i add 9]
+        i = i add 1
+    ]
+    bool good = warp.turn_back a, b
+    i = 0
+    while [i lt 9] [
+        int row = i div 3 mul 3
+        int col = i mod 3
+        float x = [b[row] mul ms[18 add col]] add [b[row add 1] mul ms[21 add col]] add [b[row add 2] mul ms[24 add col]]
+        if [row lt 6] [ x = x mul k ]
+        ms[i] = x
+        i = i add 1
+    ]
+    sys.free a
+    sys.free b
+    = good
+]
+
+# A fingerprint of that picture, in sign_0 and sign_1.
+int sign_0 = 0
+int sign_1 = 0
+fn shape_sign [int l, float t, bool colors] int [
+    float lt = layer_time l, t
+    float files = 0.0
+    if [m.layers[l].kind eq m.l_image or m.layers[l].kind eq m.l_comp] [ files = media.stamp [] ]
+    value.look l, lt, files
+    # A matte comes from anywhere, so that holds for this moment only.
+    float more = space.opacity l, t
+    if [colors] [ more = more add 2.0 ]
+    if [matte_of l ge 0] [ more = more add 4.0 add t ]
+    sign_0 = value.sig0 bxor [[more mul 65536.0] as int]
+    sign_1 = value.sig1
+    = 0
+]
+
+# Can a layer throw a shadow on another one?
+fn throws [int other, int l, float t, int depth] bool [
+    if [other eq l or not surface other] [ = false ]
+    if [not [shows_something other, t, depth]] [ = false ]
+    = [lamps.casting other, t] ne lamps.not_at_all
+]
+
+# Puts light and the shadows of other layers on a finished picture.
+fn enlighten [int img, int l, float t, float s, int depth] int [
+    int c = m.layers[l].comp
+    # Drawing another layer may light what is inside it, so all that comes first.
+    if [lamps.any_shadows and lamps.takes ne lamps.not_at_all] [
+        int i = 0
+        while [i lt m.comps[c].count] [
+            int other = m.comps[c].order[i]
+            i = i add 1
+            if [not [throws other, l, t, depth]] [ continue ]
+            bool colors = lamps.lets other, t gt 0.0
+            shape_sign other, t, colors
+            int sig0 = sign_0
+            int sig1 = sign_1
+            if [lamps.find_cast other, sig0, sig1, s ge 0] [ continue ]
+            int shape = outline other, t, s, depth
+            lamps.keep_cast other, sig0, sig1, s, outline_k, shape, colors
+        ]
+        lamps.gather c, t
+    ]
+    if [not [lamps.begin l, t]] [ = 0 ]
+    if [not [lamps.plane l, t, s]] [ = 0 ]
+    if [lamps.any_shadows and lamps.takes ne lamps.not_at_all] [
+        int i = 0
+        while [i lt m.comps[c].count] [
+            int other = m.comps[c].order[i]
+            i = i add 1
+            if [not [throws other, l, t, depth]] [ continue ]
+            shape_sign other, t, [lamps.lets other, t gt 0.0]
+            int cast = lamps.find_cast other, sign_0, sign_1, s
+            if [cast lt 0] [ continue ]
+            int n = m.low 16, [samples_for other, t, s, [layer_time other, t]]
+            if [n lt 2] [
+                lamps.shadow_of cast, other, t, 1
+                continue
+            ]
+            int k = 0
+            while [k lt n] [
+                lamps.shadow_of cast, other, [blur_time c, t, k, n], n
+                k = k add 1
+            ]
+        ]
+    ]
+    = lamps.shine img, l, t
+]
+
+# What `place` and `finished` say about their picture: is it ours to change
+# and drop, and how far does it have to be moved?
+bool got_own = true
+int got_x = 0
+int got_y = 0
+
+fn got [int img, bool own, int dx, int dy] int [
+    got_own = own
+    got_x = dx
+    got_y = dy
+    = img
+]
+
+# A layer in the space of the composition with its track matte, without its
+# opacity. -1 when nothing of it can be seen.
+fn finished [int l, float t, float s, int x0, int y0, int x1, int y1, int depth] int [
+    if [depth gt deepest] [ = none [] ]
+    float blur = out_of_focus l, t, s
+    int more = 0
+    if [blur gt 0.2] [ more = [warp.up [blur mul 1.7]] add 2 ]
+    int img = place l, t, s, [x0 sub more], [y0 sub more], [x1 add more], [y1 add more], depth
+    if [img lt 0] [ = img ]
+    int other = matte_of l
+    bool bright = false
+    if [surface l] [
+        lamps.gather m.layers[l].comp, t
+        bright = lamps.begin l, t
+    ]
+    if [other lt 0 and more eq 0 and not bright] [ = img ]
+    if [not got_own] [
+        int shown = img
+        int dx = got_x
+        int dy = got_y
+        img = pix.fit shown, [x0 sub more sub dx], [y0 sub more sub dy], [x1 sub x0 add more add more], [y1 sub y0 add more add more]
+        if [img lt 0] [ = img ]
+        got img, true, dx, dy
+    ]
+    pix.imgs[img].x = pix.imgs[img].x add got_x
+    pix.imgs[img].y = pix.imgs[img].y add got_y
+    if [bright] [ enlighten img, l, t, s, depth ]
+    if [more gt 0] [ img = warp.soften img, blur ]
+    if [img lt 0 or other lt 0] [ = got img, true, 0, 0 ]
+    int kind = m.layers[l].matte
+    int mat = none []
+    x0 = pix.imgs[img].x
+    y0 = pix.imgs[img].y
+    if [t ge m.layers[other].first and t lt m.layers[other].last] [
+        mat = finished other, t, s, x0, y0, [x0 add pix.imgs[img].w], [y0 add pix.imgs[img].h], [depth add 1]
+    ]
+    bool own = got_own
+    blend.cut img, mat, got_x, got_y, [eighths [space.opacity other, t]], [kind ge m.matte_luma], [kind eq m.matte_alpha_inverted or kind eq m.matte_luma_inverted]
+    if [mat ge 0 and own] [ pix.drop mat ]
+    = got img, true, 0, 0
+]
+
+# How far a 3D layer is blurred by the lens of the camera, as the radius of a
+# disc in output pixels.
+fn out_of_focus [int l, float t, float s] float [
+    if [not m.layers[l].three] [ = 0.0 ]
+    int c = m.layers[l].comp
+    int i = 0
+    while [i lt m.comps[c].count] [
+        int cam = m.comps[c].order[i]
+        if [m.layers[cam].kind eq m.l_camera and m.layers[cam].visible and t ge m.layers[cam].first and t lt m.layers[cam].last] [
+            float ct = layer_time cam, t
+            if [value.of cam, [none []], 'dof', ct lt 0.5] [ = 0.0 ]
+            float d = space.depth l, t
+            float focus = high 1.0, [value.of cam, [none []], 'focus', ct]
+            if [not [d gt 1.0]] [ = 0.0 ]
+            float wide = [value.of cam, [none []], 'aperture', ct] mul [value.of cam, [none []], 'zoom', ct]
+            = low 300.0, [wide mul [size [d sub focus]] div [d mul focus] div 2.0 mul s]
+        ]
+        i = i add 1
+    ]
+    = 0.0
+]
+
+# Time.
+
+# The layer's own time. An effect can make it jump instead of flow.
+fn layer_time [int l, float t] float [
+    if [size m.layers[l].stretch lt 0.001] [ = 0.0 ]
+    float own = m.to_layer l, t
+    if [not m.layers[l].fx] [ = own ]
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        if [effect_on l, i] [
+            int part = m.layers[l].part[i]
+            if [str.eq [m.part_key part], 'posterize_time'] [
+                float rate = high 0.1, [value.of l, part, 'rate', own]
+                float fps = rate_of m.layers[l].comp
+                own = [floor [own div fps mul rate add 0.0001]] div rate mul fps
+            ]
+        ]
+        i = i add 1
+    ]
+    = own
+]
+
+# Seconds into the footage of a layer.
+bool remapped = false
+fn footage_time [int l, float lt] float [
+    remapped = m.layers[l].remap
+    if [remapped] [ = value.of l, [none []], 'remap', lt ]
+    = lt div rate_of m.layers[l].comp
+]
+
+# A frame that is there: just past either end counts as the end, and with time
+# remapping everything does. Below zero when there is none.
+fn frame_in [float f, int count] float [
+    float whole = floor [f add 0.5]
+    if [size [f sub whole] lt 0.0005] [ f = whole ]
+    float last = m.high 0, [count sub 1]
+    if [f lt 0.0] [
+        if [remapped or f gt [0.0 sub 1.0]] [ = 0.0 ]
+        = 0.0 sub 1.0
+    ]
+    if [f ge count] [
+        if [remapped or f lt count add 1.0] [ = last ]
+        = 0.0 sub 1.0
+    ]
+    = f
+]
+
+# Movement.
+
+# Layer units to output pixels at this time.
+fn aim [ptr float ms, int i, int l, float t, float s] bool [
+    if [not [space.layer_matrix l, t]] [ = false ]
+    int k = 0
+    while [k lt 9] [
+        float x = space.mat[k]
+        if [k lt 6] [ x = x mul s ]
+        ms[i mul 9 add k] = x
+        k = k add 1
+    ]
+    = true
+]
+
+float reach_x0 = 0.0
+float reach_y0 = 0.0
+float reach_x1 = 0.0
+float reach_y1 = 0.0
+# How far a layer reaches in its own units.
+fn extent [int l, float lt] bool [
+    int kind = m.layers[l].kind
+    if [kind eq m.l_shape] [
+        if [not [vector.box l, lt]] [ = false ]
+        reach_x0 = vector.bx0
+        reach_y0 = vector.by0
+        reach_x1 = vector.bx1
+        reach_y1 = vector.by1
+        = true
+    ]
+    if [kind eq m.l_text] [
+        if [not [type.box l, lt]] [ = false ]
+        reach_x0 = type.bx0
+        reach_y0 = type.by0
+        reach_x1 = type.bx1
+        reach_y1 = type.by1
+        = true
+    ]
+    space.box l
+    reach_x0 = space.bx0
+    reach_y0 = space.by0
+    reach_x1 = space.bx1
+    reach_y1 = space.by1
+    = true
+]
+
+# The same, for all moments of the motion blur inside.
+fn extent_now [int l, float lt] bool [
+    if [inside_n lt 2] [ = extent l, lt ]
+    int c = m.layers[l].comp
+    bool any = false
+    float ax = 0.0
+    float ay = 0.0
+    float zx = 0.0
+    float zy = 0.0
+    int i = 0
+    while [i lt 5] [
+        if [extent l, [layer_time l, [blur_time c, inside_t, i, 5]]] [
+            if [not any] [
+                ax = reach_x0
+                ay = reach_y0
+                zx = reach_x1
+                zy = reach_y1
+            ]
+            any = true
+            ax = low ax, reach_x0
+            ay = low ay, reach_y0
+            zx = high zx, reach_x1
+            zy = high zy, reach_y1
+        ]
+        i = i add 1
+    ]
+    # A little more, as it may reach further in between.
+    float more = [zx sub ax add zy sub ay] mul 0.02
+    reach_x0 = ax sub more
+    reach_y0 = ay sub more
+    reach_x1 = zx add more
+    reach_y1 = zy add more
+    = any
+]
+
+# How far the corners of the layer move between two matrices, at most.
+fn way [ptr float ms, int a, int b] float [
+    float most_far = 0.0
+    a = a mul 9
+    b = b mul 9
+    int i = 0
+    while [i lt 4] [
+        float x = reach_x0
+        float y = reach_y0
+        if [[i band 1] eq 1] [ x = reach_x1 ]
+        if [i ge 2] [ y = reach_y1 ]
+        float v = high 0.05, [[ms[a add 6] mul x] add [ms[a add 7] mul y] add ms[a add 8]]
+        float w = high 0.05, [[ms[b add 6] mul x] add [ms[b add 7] mul y] add ms[b add 8]]
+        float dx = [[[ms[a] mul x] add [ms[a add 1] mul y] add ms[a add 2]] div v] sub [[[ms[b] mul x] add [ms[b add 1] mul y] add ms[b add 2]] div w]
+        float dy = [[[ms[a add 3] mul x] add [ms[a add 4] mul y] add ms[a add 5]] div v] sub [[[ms[b add 3] mul x] add [ms[b add 4] mul y] add ms[b add 5]] div w]
+        most_far = high most_far, [sqrt [[dx mul dx] add [dy mul dy]]]
+        i = i add 1
+    ]
+    = most_far
+]
+
+fn blur_time [int c, float t, int i, int n] float [
+    = t add [m.comps[c].phase div 360.0] add [m.comps[c].shutter div 360.0 mul [i add 0.5] div n]
+]
+
+# How often a layer has to be drawn for one frame so that its movement looks
+# smooth: about once a pixel for fast ones, once when it stands still.
+fn samples_for [int l, float t, float s, float lt] int [
+    int c = m.layers[l].comp
+    if [not m.comps[c].blur or not m.layers[l].blur or m.comps[c].shutter le 0.0] [ = 1 ]
+    if [not [extent l, lt]] [ = 1 ]
+    ptr float ms = sys.alloc 81
+    int i = 0
+    int have = 0
+    while [i lt 9] [
+        if [aim ms, have, l, [blur_time c, t, i, 9], s] [ have = have add 1 ]
+        i = i add 1
+    ]
+    float far = 0.0
+    i = 1
+    while [i lt have] [
+        far = far add way ms, [i sub 1], i
+        i = i add 1
+    ]
+    sys.free ms
+    far = far mul 1.125
+    if [far lt 0.1] [ = 1 ]
+    int usual = m.high 2, [m.low 64, m.comps[c].samples]
+    float want = high [low [far mul 2.0], usual], [far mul 0.75]
+    = m.high 3, [[low want, [m.low 256, [usual mul 8]]] as int]
+]
+
+# Does the inside of a shape or text layer change between two of its times?
+fn alters [int l, float a, float b] bool [
+    int kind = m.layers[l].kind
+    if [kind ne m.l_shape and kind ne m.l_text] [ = false ]
+    int transform = cat.find_entry cat.in_layer, 'transform'
+    int i = 0
+    while [i lt m.layers[l].count] [
+        int p = m.layers[l].props[i]
+        if [p ge 0] [ if [cat.params[m.props[p].param].entry ne transform and [differs p, a, b]] [ = true ] ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        if [m.parts[part].on and m.part_space part ne cat.in_effect] [
+            if [value.of l, part, 'wiggle', a gt 0.0 or value.of l, part, 'wiggles', a gt 0.0] [ = true ]
+            int k = 0
+            while [k lt m.parts[part].count] [
+                if [differs m.parts[part].props[k], a, b] [ = true ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = false
+]
+fn differs [int p, float a, float b] bool [
+    if [p lt 0] [ = false ]
+    if [m.props[p].count eq 0 and not m.props[p].expr_on] [ = false ]
+    if [m.kind_of p eq cat.t_path] [
+        if [m.props[p].count lt 2] [ = false ]
+        = b gt m.props[p].keys[0].t and a lt m.props[p].keys[m.props[p].count sub 1].t
+    ]
+    value.at p, a
+    float r = value.r0
+    float g = value.r1
+    float d = value.r2
+    float w = value.r3
+    value.at p, b
+    = [size [value.r0 sub r]] add [size [value.r1 sub g]] add [size [value.r2 sub d]] add [size [value.r3 sub w]] gt 0.0001
+]
+
+# When something inside a layer with effects moves, that movement is blurred
+# first and the effects work on the result, once. Set right before the picture
+# is made: how many moments, and which frame of the composition.
+int inside_n = 0
+float inside_t = 0.0
+
+# A layer seen through its matrix, with motion blur.
+fn place [int l, float t, float s, int x0, int y0, int x1, int y1, int depth] int [
+    float lt = layer_time l, t
+    int c = m.layers[l].comp
+    int n = samples_for l, t, s, lt
+    bool new_each = false
+    if [m.comps[c].blur and m.layers[l].blur] [
+        float a = layer_time l, [blur_time c, t, 0, 64]
+        float b = layer_time l, [blur_time c, t, 63, 64]
+        if [alters l, a, b] [
+            int many = m.low 48, [m.high n, [m.low 48, m.comps[c].samples]]
+            if [has_effects l] [
+                inside_n = many
+                inside_t = t
+            ] else [
+                new_each = true
+                n = many
+            ]
+        ]
+    ]
+    ptr float ms = sys.alloc [n mul 9]
+    if [n lt 2] [
+        int one = none []
+        if [aim ms, 0, l, t, s] [ one = still l, lt, s, ms, 1, x0, y0, x1, y1, depth ]
+        inside_n = 0
+        sys.free ms
+        = one
+    ]
+    int sum = none []
+    if [new_each] [ sum = pix.take x0, y0, [x1 sub x0], [y1 sub y0] ]
+    int have = 0
+    int i = 0
+    while [i lt n] [
+        float at = blur_time c, t, i, n
+        if [new_each and sum ge 0] [
+            if [aim ms, 0, l, at, s] [
+                int img = still l, [layer_time l, at], s, ms, 1, x0, y0, x1, y1, depth
+                bool own = got_own
+                if [img ge 0] [
+                    warp.add_to sum, img, got_x, got_y
+                    if [own] [ pix.drop img ]
+                ]
+            ]
+        ] else [ if [aim ms, have, l, at, s] [ have = have add 1 ] ]
+        i = i add 1
+    ]
+    int img = sum
+    if [new_each] [ if [sum ge 0] [ warp.share_all sum, [1.0 div n] ] ]
+    else [
+        img = none []
+        if [have gt 0] [ img = still l, lt, s, ms, have, x0, y0, x1, y1, depth ]
+        if [img ge 0 and got_own and have lt n] [ warp.share_all img, [have div [n mul 1.0]] ]
+    ]
+    inside_n = 0
+    sys.free ms
+    = got_if_sum img, new_each
+]
+fn got_if_sum [int img, bool sum] int [
+    if [sum] [ = got img, true, 0, 0 ]
+    = img
+]
+
+# Pictures.
+
+# How far effects look beyond the part that is seen, in pixels.
+fn reach_of [int l, float lt, float c] float [
+    float all = 0.0
+    if [not m.layers[l].fx] [ = all ]
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        if [effect_on l, i] [ all = all add effect.bleed m.layers[l].part[i], lt, c ]
+        i = i add 1
+    ]
+    = all
+]
+
+# Finished pictures of layers. Most layers only move: what is inside them stays
+# the same for many frames, so it is drawn once and put on the shelf, together
+# with its smaller sizes. A fingerprint of everything it is made of says whether
+# it still holds. Only processes that draw many frames do this, see `keeps`.
+#
+# Here is what the frame being drawn uses. It goes back when the frame is done.
+pub bool keeps = false
+int looks_room = 64
+struct Look [
+    int layer
+    int img
+    int tower
+    int sig0
+    int sig1
+    float c
+    int x0
+    int y0
+    int x1
+    int y1
+    bool hard
+    int used
+]
+ptr Look looks = null
+int looks_tick = 0
+
+# Smaller versions of images stay from frame to frame.
+struct Kept [
+    int asset
+    int slot
+    ptr int d
+    int w
+    int h
+    int check
+    int tower
+    int used
+]
+ptr Kept kept = null
+int kept_tick = 0
+
+extern fn sysconf [int name] long
+# Megabytes for the shelf of `sharers` processes that work side by side: at
+# most a sixteenth of the computer's memory.
+pub fn shelf_size [] int [
+    # Pages of four kilobytes.
+    float pages = [sysconf 85] as float
+    = [low 768.0, [high 96.0, pages div 256.0 div 16.0]] as int
+]
+
+fn let_go_look [int i] int [
+    if [looks[i].img lt 0] [ = 0 ]
+    if [looks[i].tower ge 0] [ warp.drop_tower looks[i].tower ]
+    shelf.back looks[i].img
+    looks[i].img = none []
+    looks[i].tower = none []
+    looks[i].layer = none []
+    = 0
+]
+fn let_go_looks [] int [
+    int i = 0
+    while [looks and i lt looks_room] [
+        let_go_look i
+        i = i add 1
+    ]
+    = 0
+]
+# Gives back whatever waits for the next frame.
+pub fn forget [] int [
+    lamps.forget true
+    let_go_looks []
+    int i = 0
+    while [kept and i lt 8] [
+        if [kept[i].tower ge 0] [ warp.drop_tower kept[i].tower ]
+        kept[i].tower = none []
+        kept[i].asset = none []
+        i = i add 1
+    ]
+    pix.trim []
+    = 0
+]
+
+# The picture of this layer that still holds, or -1.
+fn look_for [int l, float c, int x0, int y0, int x1, int y1] int [
+    int i = 0
+    while [looks and i lt looks_room] [
+        if [looks[i].img ge 0 and looks[i].layer eq l and looks[i].sig0 eq value.sig0 and looks[i].sig1 eq value.sig1 and looks[i].c eq c] [
+            if [looks[i].x0 eq x0 and looks[i].y0 eq y0 and looks[i].x1 eq x1 and looks[i].y1 eq y1] [
+                looks_tick = looks_tick add 1
+                looks[i].used = looks_tick
+                = i
+            ]
+        ]
+        i = i add 1
+    ]
+    if [not [shelf.is_open []]] [ shelf.open [shelf_size []] ]
+    shelf_key l, value.sig0, value.sig1, c, x0, y0, x1, y1
+    int img = shelf.find []
+    if [img lt 0] [ = img ]
+    worth_keeping l, value.sig0, value.sig1, c, x0, y0, x1, y1
+    = put_look l, img, shelf.found_hard, value.sig0, value.sig1, c, x0, y0, x1, y1
+]
+
+fn shelf_key [int l, int a, int b, float c, int x0, int y0, int x1, int y1] int [
+    shelf.k_layer = l
+    shelf.k_sig0 = a
+    shelf.k_sig1 = b
+    shelf.k_scale = c
+    shelf.k_x0 = x0
+    shelf.k_y0 = y0
+    shelf.k_x1 = x1
+    shelf.k_y1 = y1
+    shelf.k_floor = 0
+    = 0
+]
+
+# The last fingerprint of every layer, and how often in a row it was a new one.
+# What changes with every frame is not worth a place on the shelf.
+struct Habit [
+    int sig0
+    int sig1
+    int news
+]
+ptr Habit habits = null
+int habit_room = 0
+fn worth_keeping [int l, int a, int b, float c, int x0, int y0, int x1, int y1] bool [
+    # The same thing at another size is another picture.
+    b = b bxor [[c mul 65536.0] as int mul 31] bxor [x0 mul 131] bxor [y0 mul 8191] bxor [x1 mul 65537] bxor [y1 mul 524287]
+    if [l ge habit_room] [
+        int room = m.layer_count add 64
+        if [habits] [ habits = sys.realloc habits, room ]
+        else [ habits = sys.alloc room ]
+        while [habit_room lt room] [
+            habits[habit_room] = Habit [0, 0, 0]
+            habit_room = habit_room add 1
+        ]
+    ]
+    bool same = habits[l].sig0 eq a and habits[l].sig1 eq b
+    habits[l].sig0 = a
+    habits[l].sig1 = b
+    if [same] [ habits[l].news = 0 ]
+    else [ habits[l].news = habits[l].news add 1 ]
+    = habits[l].news lt 3
+]
+
+# Keeps a picture and says where. The one that was used longest ago goes when
+# there is no place.
+fn keep_look [int l, int img, bool hard, int a, int b, float c, int x0, int y0, int x1, int y1] int [
+    shelf_key l, a, b, c, x0, y0, x1, y1
+    if [[worth_keeping l, a, b, c, x0, y0, x1, y1]] [ img = shelf.keep img, hard ]
+    = put_look l, img, hard, a, b, c, x0, y0, x1, y1
+]
+fn put_look [int l, int img, bool hard, int a, int b, float c, int x0, int y0, int x1, int y1] int [
+    int i = 0
+    if [not looks] [
+        looks = sys.alloc looks_room
+        while [i lt looks_room] [
+            looks[i] = Look [[none []], [none []], [none []], 0, 0, 0.0, 0, 0, 0, 0, false, 0]
+            i = i add 1
+        ]
+    ]
+    int at = 0
+    i = 0
+    while [i lt looks_room] [
+        if [looks[i].img lt 0] [
+            at = i
+            break
+        ]
+        if [looks[i].used lt looks[at].used] [ at = i ]
+        i = i add 1
+    ]
+    let_go_look at
+    looks_tick = looks_tick add 1
+    # Its smaller sizes are for everybody when it is itself.
+    int tower = none []
+    if [pix.imgs[img].lent gt 0] [ tower = warp.tower_of_all img, hard ]
+    else [ tower = warp.tower img, hard ]
+    looks[at] = Look [l, img, tower, a, b, c, x0, y0, x1, y1, hard, looks_tick]
+    = at
+]
+
+fn may_keep [int l, bool worked, int depth] bool [
+    if [not keeps or depth gt 3] [ = false ]
+    int kind = m.layers[l].kind
+    if [kind eq m.l_shape or kind eq m.l_text] [ = true ]
+    if [kind eq m.l_comp] [ = not m.layers[l].collapse ]
+    = worked and [kind eq m.l_solid or kind eq m.l_image]
+]
+
+# The same content through `n` matrices.
+fn still [int l, float lt, float s, ptr float ms, int n, int x0, int y0, int x1, int y1, int depth] int [
+    int kind = m.layers[l].kind
+    bool worked = [has_masks l] or [has_effects l and kind ne m.l_adjust]
+    bool plain = kind eq m.l_solid or kind eq m.l_adjust
+    if [plain and not worked] [
+        read_color l, lt
+        space.box l
+        = got [warp.slab ms, n, space.bx0, space.by0, space.bx1, space.by1, now_r, now_g, now_b, now_a, x0, y0, x1, y1], true, 0, 0
+    ]
+    # The part of the layer that is seen, and how large it is there.
+    bool straight = plain or kind eq m.l_image or kind eq m.l_video or [kind eq m.l_comp and not m.layers[l].collapse]
+    float bx0 = 0.0 sub endless
+    float by0 = bx0
+    float bx1 = endless
+    float by1 = endless
+    bool flat = ms[6] eq 0.0 and ms[7] eq 0.0
+    if [straight or not flat] [
+        if [kind ne m.l_comp or straight] [
+            if [not [extent_now l, lt]] [ = none [] ]
+            bx0 = reach_x0
+            by0 = reach_y0
+            bx1 = reach_x1
+            by1 = reach_y1
+        ] else [
+            space.box l
+            bx0 = space.bx0
+            by0 = space.by0
+            bx1 = space.bx1
+            by1 = space.by1
+        ]
+    ]
+    # Effects can show something outside the layer.
+    float wide = 0.0
+    if [worked and kind ne m.l_adjust] [ wide = reach_of l, lt, 1.0 ]
+    bool all = wide ge 1000000.0
+    float px0 = endless
+    float py0 = endless
+    float px1 = 0.0 sub endless
+    float py1 = px1
+    float c = 0.0
+    ptr float one = sys.alloc 9
+    ptr float back = sys.alloc 9
+    int i = 0
+    while [i lt n] [
+        int k = 0
+        while [k lt 9] [
+            one[k] = ms[i mul 9 add k]
+            k = k add 1
+        ]
+        if [warp.turn_back one, back] [ if [warp.around back, [x0 sub 2.0], [y0 sub 2.0], [x1 add 2.0], [y1 add 2.0]] [
+            float ax = high [bx0 sub wide], warp.near_x
+            float ay = high [by0 sub wide], warp.near_y
+            float zx = low [bx1 add wide], warp.far_x
+            float zy = low [by1 add wide], warp.far_y
+            if [zx gt ax and zy gt ay] [
+                px0 = low px0, ax
+                py0 = low py0, ay
+                px1 = high px1, zx
+                py1 = high py1, zy
+                c = high c, [warp.stretch_at one, ax, ay]
+                if [one[6] ne 0.0 or one[7] ne 0.0] [
+                    c = high c, [warp.stretch_at one, zx, ay]
+                    c = high c, [warp.stretch_at one, ax, zy]
+                    c = high c, [warp.stretch_at one, zx, zy]
+                ]
+            ]
+        ] ]
+        i = i add 1
+    ]
+    if [not [c gt 0.0]] [
+        sys.free one
+        sys.free back
+        = none []
+    ]
+    if [all] [
+        space.box l
+        px0 = space.bx0
+        py0 = space.by0
+        px1 = space.bx1
+        py1 = space.by1
+    ]
+    bool keep = may_keep l, worked, depth
+    if [keep and not all] [
+        # In motion the size may be a little larger than needed. So a layer that
+        # comes closer is not drawn anew for every frame.
+        if [n gt 1 and not straight] [ c = pow 2.0, [[ceil [[log2 c] mul 8.0 sub 0.02]] div 8.0] ]
+        # All of it if that is not much more than what is seen: then it still
+        # holds when the layer moves on.
+        bool known = straight
+        if [not known] [
+            known = extent_now l, lt
+            if [known] [
+                bx0 = reach_x0
+                by0 = reach_y0
+                bx1 = reach_x1
+                by1 = reach_y1
+            ]
+        ]
+        if [known] [
+            float whole = [bx1 sub bx0 add wide add wide] mul [by1 sub by0 add wide add wide] mul c mul c
+            if [whole lt 1.5 mul [x1 sub x0] mul [y1 sub y0]] [
+                px0 = bx0 sub wide
+                py0 = by0 sub wide
+                px1 = bx1 add wide
+                py1 = by1 add wide
+            ]
+        ]
+    ]
+    # Never larger than a few screens.
+    float area = [px1 sub px0] mul [py1 sub py0]
+    float room = 1000000.0 add [4.0 mul [x1 sub x0] mul [y1 sub y0]]
+    if [area mul c mul c gt room] [ c = sqrt [room div area] ]
+    if [[px1 sub px0] mul c gt 15000.0] [ c = 15000.0 div [px1 sub px0] ]
+    if [[py1 sub py0] mul c gt 15000.0] [ c = 15000.0 div [py1 sub py0] ]
+    # A composition has its own pixels and is not drawn larger than they are,
+    # unless it is collapsed.
+    if [kind eq m.l_comp and straight] [ c = low c, s ]
+    float cx = c
+    float cy = c
+    int img = none []
+    bool own = true
+    bool hard = straight
+    int tower = none []
+    if [not worked and [kind eq m.l_image or kind eq m.l_video]] [
+        img = footage l, lt, c
+        if [img ge 0] [
+            own = false
+            cx = foot_w div [bx1 sub bx0]
+            cy = foot_h div [by1 sub by0]
+            if [kind eq m.l_image] [ tower = kept_tower m.layers[l].asset, img ]
+        ]
+    ]
+    if [img eq [none []] and own] [
+        if [worked and [kind eq m.l_image or kind eq m.l_video]] [ c = low c, 1.0 ]
+        cx = c
+        cy = c
+        int more = 3
+        # A pixel more than needed, so filters have something to read.
+        int rx0 = [warp.down [px0 mul c]] sub more
+        int ry0 = [warp.down [py0 mul c]] sub more
+        int rx1 = [warp.up [px1 mul c]] add more
+        int ry1 = [warp.up [py1 mul c]] add more
+        if [worked and not all] [
+            more = warp.up [low 20000.0, [reach_of l, lt, c]]
+            int ox0 = rx0 sub more
+            int oy0 = ry0 sub more
+            int ox1 = rx1 add more
+            int oy1 = ry1 add more
+            if [more gt 2000 and [extent_now l, lt]] [
+                # There is nothing to find far from what is seen and from the
+                # layer itself.
+                int far = 64
+                space.box l
+                ox0 = m.high ox0, [m.low rx0, [warp.down [[low reach_x0, space.bx0] mul c]] sub far]
+                oy0 = m.high oy0, [m.low ry0, [warp.down [[low reach_y0, space.by0] mul c]] sub far]
+                ox1 = m.low ox1, [m.high rx1, [warp.up [[high reach_x1, space.bx1] mul c]] add far]
+                oy1 = m.low oy1, [m.high ry1, [warp.up [[high reach_y1, space.by1] mul c]] add far]
+            ]
+            more = affordable more, [rx1 sub rx0], [ry1 sub ry0]
+            if [[ox1 sub ox0] mul 1.0 mul [oy1 sub oy0] gt budget] [
+                ox0 = m.high ox0, [rx0 sub more]
+                oy0 = m.high oy0, [ry0 sub more]
+                ox1 = m.low ox1, [rx1 add more]
+                oy1 = m.low oy1, [ry1 add more]
+            ]
+            rx0 = ox0
+            ry0 = oy0
+            rx1 = ox1
+            ry1 = oy1
+        ]
+        int look = none []
+        int sig0 = 0
+        int sig1 = 0
+        # What moves inside is never the same again.
+        if [inside_n gt 1] [ keep = false ]
+        if [keep] [
+            float files = 0.0
+            if [kind eq m.l_image or kind eq m.l_comp] [ files = media.stamp [] ]
+            value.look l, lt, files
+            sig0 = value.sig0
+            sig1 = value.sig1
+            look = look_for l, c, rx0, ry0, rx1, ry1
+        ]
+        if [look ge 0] [
+            img = looks[look].img
+            hard = looks[look].hard
+        ] else [
+            img = content l, lt, c, rx0, ry0, rx1, ry1, m.layers[l].parts, depth
+            hard = hard and got_hard
+            if [keep and img ge 0 and not [media.halted []]] [ look = keep_look l, img, hard, sig0, sig1, c, rx0, ry0, rx1, ry1 ]
+        ]
+        if [look ge 0] [
+            own = false
+            img = looks[look].img
+            tower = looks[look].tower
+        ]
+    ]
+    if [img lt 0] [
+        sys.free one
+        sys.free back
+        = none []
+    ]
+    i = 0
+    while [i lt n] [
+        int k = i mul 9
+        while [k lt i mul 9 add 9] [
+            ms[k] = ms[k] div cx
+            ms[k add 1] = ms[k add 1] div cy
+            k = k add 3
+        ]
+        i = i add 1
+    ]
+    bool lent = tower ge 0
+    if [not lent] [ tower = warp.tower img, hard ]
+    if [hard] [
+        warp.cut_x0 = bx0 mul cx
+        warp.cut_y0 = by0 mul cy
+        warp.cut_x1 = bx1 mul cx
+        warp.cut_y1 = by1 mul cy
+    ]
+    int to = none []
+    if [n eq 1] [ to = warp.through tower, ms, x0, y0, x1, y1 ]
+    else [ to = warp.smear tower, ms, n, x0, y0, x1, y1 ]
+    if [not lent] [ warp.drop_tower tower ]
+    sys.free one
+    sys.free back
+    if [to eq img] [ = got img, own, warp.moved_x, warp.moved_y ]
+    if [own] [ pix.drop img ]
+    = got to, true, 0, 0
+]
+
+# The colour of a solid, premultiplied. Adjustment layers are white: where they
+# are solid they work.
+int now_r = 0
+int now_g = 0
+int now_b = 0
+int now_a = 0
+fn read_color [int l, float lt] int [
+    now_r = 8192
+    now_g = 8192
+    now_b = 8192
+    now_a = 8192
+    if [m.layers[l].kind ne m.l_solid] [ = 0 ]
+    value.at [m.prop l, [none []], 'color'], lt
+    float a = low 1.0, [high 0.0, value.r3]
+    now_r = eighths [value.r0 mul a]
+    now_g = eighths [value.r1 mul a]
+    now_b = eighths [value.r2 mul a]
+    now_a = eighths a
+    = 0
+]
+
+# Tells most pictures apart when a file was changed on the disk.
+fn sample_of [int img] int [
+    int n = pix.imgs[img].w mul pix.imgs[img].h mul 4
+    int step = m.high 1, [n div 997]
+    int h = 17
+    int i = 0
+    while [i lt n] [
+        h = h mul 31 add pix.imgs[img].d[i]
+        i = i add step
+    ]
+    = h
+]
+
+fn kept_tower [int asset, int img] int [
+    int i = 0
+    if [not kept] [
+        kept = sys.alloc 8
+        while [i lt 8] [
+            kept[i] = Kept [[none []], 0, null, 0, 0, 0, [none []], 0]
+            i = i add 1
+        ]
+    ]
+    kept_tick = kept_tick add 1
+    int check = sample_of img
+    int old = 0
+    int mine = none []
+    i = 0
+    while [i lt 8] [
+        if [kept[i].asset eq asset] [ mine = i ]
+        if [kept[i].used lt kept[old].used] [ old = i ]
+        i = i add 1
+    ]
+    if [mine ge 0] [
+        if [kept[mine].slot eq img and kept[mine].d eq pix.imgs[img].d and kept[mine].w eq pix.imgs[img].w and kept[mine].h eq pix.imgs[img].h and kept[mine].check eq check] [
+            kept[mine].used = kept_tick
+            = kept[mine].tower
+        ]
+        old = mine
+    ]
+    if [kept[old].tower ge 0] [ warp.drop_tower kept[old].tower ]
+    shelf_key [0 sub 2 sub asset], check, pix.imgs[img].w, pix.imgs[img].h, 0, 0, 0, 0
+    int tower = warp.tower_of_all img, true
+    kept[old] = Kept [asset, img, pix.imgs[img].d, pix.imgs[img].w, pix.imgs[img].h, check, tower, kept_tick]
+    = tower
+]
+
+# The picture of an image or a video at this time, which belongs to `media`.
+# -1 when it is missing, -2 when there is nothing at this time.
+# How large it is, without rounding.
+float foot_w = 1.0
+float foot_h = 1.0
+fn footage [int l, float lt, float c] int [
+    int a = m.layers[l].asset
+    if [a lt 0 or a ge m.asset_count] [ = none [] ]
+    if [not m.assets[a].used or m.assets[a].w lt 1 or m.assets[a].h lt 1] [ = none [] ]
+    if [m.layers[l].kind eq m.l_image] [
+        int slot = media.image_for a, c
+        foot_w = media.exact_w
+        foot_h = media.exact_h
+        = slot
+    ]
+    float f = frame_in [[footage_time l, lt] mul high 0.01, m.assets[a].fps add 0.0005], m.assets[a].frames
+    if [f lt 0.0] [ = 0 sub 2 ]
+    int slot = media.video a, [floor f] as int, c
+    if [slot ge 0] [
+        foot_w = pix.imgs[slot].w
+        foot_h = pix.imgs[slot].h
+    ]
+    = slot
+]
+
+# Stands in for a file that is gone: quiet grey with a cross.
+fn stand_in [int l, float c, int x0, int y0, int x1, int y1] int [
+    int img = pix.take_raw x0, y0, [x1 sub x0], [y1 sub y0]
+    if [img lt 0] [ = img ]
+    ptr blend.Px d = pix.imgs[img].d as ptr blend.Px
+    float w = [m.layer_w l] mul c
+    float h = [m.layer_h l] mul c
+    float thick = high 0.7, [c mul 1.5]
+    float long = sqrt [[w mul w] add [h mul h]] add 0.001
+    int i = 0
+    int y = y0
+    while [y lt y1] [
+        int x = x0
+        while [x lt x1] [
+            float fx = x add 0.5
+            float fy = y add 0.5
+            float a = size [[fx mul h] sub [fy mul w]] div long
+            float b = size [[[w sub fx] mul h] sub [fy mul w]] div long
+            float edge = low [low fx, [w sub fx]], [low fy, [h sub fy]]
+            float near = low 1.0, [high 0.0, [thick add 0.5 sub low [low a, b], edge]]
+            int v = [1500.0 add [near mul 1100.0]] as int
+            d[i] = blend.Px [v, v, v, 8192]
+            i = i add 1
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = img
+]
+
+# The layer's own picture with masks and its first `upto` parts applied, inside
+# the rectangle. Always ours to change. `got_hard`: it ends at the borders of
+# the layer.
+bool got_hard = false
+
+fn content [int l, float lt, float c, int x0, int y0, int x1, int y1, int upto, int depth] int [
+    got_hard = false
+    if [depth gt deepest] [ = none [] ]
+    int img = none []
+    if [inside_n gt 1] [ img = blurred l, c, x0, y0, x1, y1, depth ]
+    else [ img = bare l, lt, c, x0, y0, x1, y1, depth ]
+    int kind = m.layers[l].kind
+    if [img eq 0 sub 2] [ = none [] ]
+    bool hard = kind ne m.l_shape and kind ne m.l_text and [kind ne m.l_comp or not m.layers[l].collapse]
+    if [img lt 0] [
+        if [not [has_effects l]] [ = none [] ]
+        # Some effects draw all by themselves.
+        space.box l
+        x0 = m.high x0, [warp.down [space.bx0 mul c]]
+        y0 = m.high y0, [warp.down [space.by0 mul c]]
+        x1 = m.low x1, [warp.up [space.bx1 mul c]]
+        y1 = m.low y1, [warp.up [space.by1 mul c]]
+        if [x1 le x0 or y1 le y0] [ = none [] ]
+        img = pix.take x0, y0, [x1 sub x0], [y1 sub y0]
+        if [img lt 0] [ = none [] ]
+    ]
+    if [has_masks l and kind ne m.l_adjust] [ mask_out img, l, lt, c ]
+    int bx = pix.imgs[img].x
+    int by = pix.imgs[img].y
+    int bw = pix.imgs[img].w
+    int bh = pix.imgs[img].h
+    img = worked_on img, l, lt, c, x0, y0, x1, y1, upto, depth
+    got_hard = false
+    if [img ge 0] [ got_hard = hard and pix.imgs[img].x eq bx and pix.imgs[img].y eq by and pix.imgs[img].w eq bw and pix.imgs[img].h eq bh ]
+    = img
+]
+
+# The mean of many moments, before masks and effects.
+fn blurred [int l, float c, int x0, int y0, int x1, int y1, int depth] int [
+    int n = inside_n
+    float t = inside_t
+    inside_n = 0
+    int comp = m.layers[l].comp
+    ptr int all = sys.alloc n
+    int have = 0
+    int ax = 0
+    int ay = 0
+    int zx = 0
+    int zy = 0
+    int i = 0
+    while [i lt n] [
+        int one = bare l, [layer_time l, [blur_time comp, t, i, n]], c, x0, y0, x1, y1, depth
+        if [one ge 0] [
+            int right = pix.imgs[one].x add pix.imgs[one].w
+            int bottom = pix.imgs[one].y add pix.imgs[one].h
+            if [have eq 0] [
+                ax = pix.imgs[one].x
+                ay = pix.imgs[one].y
+                zx = right
+                zy = bottom
+            ]
+            ax = m.low ax, pix.imgs[one].x
+            ay = m.low ay, pix.imgs[one].y
+            zx = m.high zx, right
+            zy = m.high zy, bottom
+            all[have] = one
+            have = have add 1
+        ]
+        i = i add 1
+    ]
+    int sum = none []
+    if [have gt 0] [ sum = pix.take ax, ay, [zx sub ax], [zy sub ay] ]
+    i = 0
+    while [i lt have] [
+        if [sum ge 0] [ warp.add_to sum, all[i], 0, 0 ]
+        pix.drop all[i]
+        i = i add 1
+    ]
+    if [sum ge 0] [ warp.share_all sum, [1.0 div n] ]
+    sys.free all
+    = sum
+]
+
+# Before masks and effects.
+fn bare [int l, float lt, float c, int x0, int y0, int x1, int y1, int depth] int [
+    int kind = m.layers[l].kind
+    if [kind eq m.l_shape] [ = vector.image l, lt, c, x0, y0, x1, y1 ]
+    if [kind eq m.l_text] [ = type.image l, lt, c, x0, y0, x1, y1 ]
+    if [kind eq m.l_adjust] [ = beneath l, lt, c, x0, y0, x1, y1, depth ]
+    if [kind eq m.l_comp] [
+        int inner = m.layers[l].asset
+        if [not [comp_there inner]] [ = none [] ]
+        mind_busy []
+        if [busy[inner] gt 0] [ = none [] ]
+        float f = frame_in [[footage_time l, lt] mul rate_of inner], m.comps[inner].frames
+        if [f lt 0.0] [ = 0 sub 2 ]
+        bool clip = not m.layers[l].collapse
+        if [clip] [
+            if [x1 le 0 or y1 le 0 or x0 ge m.comps[inner].w mul c or y0 ge m.comps[inner].h mul c] [ = 0 sub 2 ]
+        ]
+        busy[inner] = busy[inner] add 1
+        int img = draw inner, f, c, x0, y0, x1, y1, 0, [depth add 1], clip
+        busy[inner] = busy[inner] sub 1
+        = img
+    ]
+    # What is left has borders of its own.
+    x0 = m.high x0, 0
+    y0 = m.high y0, 0
+    x1 = m.low x1, [warp.up [[m.layer_w l] mul c sub 0.001]]
+    y1 = m.low y1, [warp.up [[m.layer_h l] mul c sub 0.001]]
+    if [x1 le x0 or y1 le y0] [ = 0 sub 2 ]
+    if [kind eq m.l_solid] [
+        read_color l, lt
+        int img = pix.take_raw x0, y0, [x1 sub x0], [y1 sub y0]
+        if [img lt 0] [ = img ]
+        = blend.plain_over img, now_r, now_g, now_b, now_a
+    ]
+    if [kind ne m.l_image and kind ne m.l_video] [ = none [] ]
+    int from = footage l, lt, c
+    if [from eq 0 sub 2] [ = from ]
+    if [from lt 0] [ = stand_in l, c, x0, y0, x1, y1 ]
+    ptr float a = sys.alloc 9
+    int k = 0
+    while [k lt 9] [
+        a[k] = 0.0
+        k = k add 1
+    ]
+    a[0] = c mul m.layer_w l div foot_w
+    a[4] = c mul m.layer_h l div foot_h
+    a[8] = 1.0
+    int tower = none []
+    if [kind eq m.l_image] [ tower = kept_tower m.layers[l].asset, from ]
+    bool lent = tower ge 0
+    if [not lent] [ tower = warp.tower from, true ]
+    # Not cut at the borders here: that happens at the end, only once.
+    warp.cut_x0 = 0.0 sub endless
+    warp.cut_y0 = 0.0 sub endless
+    warp.cut_x1 = endless
+    warp.cut_y1 = endless
+    int img = warp.through tower, a, x0, y0, x1, y1
+    sys.free a
+    if [not lent] [ warp.drop_tower tower ]
+    if [img eq from] [ = pix.fit from, x0, y0, [x1 sub x0], [y1 sub y0] ]
+    = img
+]
+
+# Masks, one after the other, into one coverage.
+fn mask_out [int img, int l, float lt, float c] int [
+    int x0 = pix.imgs[img].x
+    int y0 = pix.imgs[img].y
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int n = w mul h
+    ptr int all = null
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        if [mask_on l, i] [
+            int part = m.layers[l].part[i]
+            int mode = [value.of l, part, 'mode', lt add 0.5] as int
+            if [mode ge 1 and mode le 6] [
+                bool inverted = [value.of l, part, 'inverted', lt] gt 0.5
+                int k = eighths [[value.of l, part, 'opacity', lt] div 100.0]
+                ptr int one = vector.mask part, lt, c, x0, y0, [x0 add w], [y0 add h]
+                if [one] [
+                    if [not all] [
+                        all = sys.alloc n
+                        # Something to cut from, or something to add to.
+                        int start = 0
+                        if [mode eq 2 or mode eq 3 or mode eq 5] [ start = 8192 ]
+                        level all, n, start
+                    ]
+                    join_mask all, one, n, mode, k, inverted
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    if [not all] [ = 0 ]
+    blend.cover [pix.imgs[img].d as ptr blend.Px], all, n
+    sys.free all
+    = 0
+]
+fn level [ptr int d, int n, int x] int [
+    int i = 0
+    while [i lt n] [
+        d[i] = x
+        i = i add 1
+    ]
+    = 0
+]
+fn join_mask [ptr int all, ptr int one, int n, int mode, int k, bool inverted] int [
+    int i = 0
+    while [i lt n] [
+        int b = one[i]
+        if [inverted] [ b = 8192 sub b ]
+        b = [b mul k add 4096] shr 13
+        int a = all[i]
+        int both = [a mul b add 4096] shr 13
+        int to = both
+        if [mode eq 1] [ to = a add b sub both ]
+        if [mode eq 2] [ to = a sub both ]
+        if [mode eq 4] [ to = blend.most a, b ]
+        if [mode eq 5] [ to = blend.least a, b ]
+        if [mode eq 6] [ to = [blend.most a, b] sub [blend.least a, b] ]
+        all[i] = to
+        i = i add 1
+    ]
+    = 0
+]
+
+# Effects.
+
+fn worked_on [int img, int l, float lt, float c, int x0, int y0, int x1, int y1, int upto, int depth] int [
+    if [not m.layers[l].fx] [ = img ]
+    int i = 0
+    while [i lt upto and i lt m.layers[l].parts and img ge 0] [
+        if [effect_on l, i] [
+            int part = m.layers[l].part[i]
+            str key = m.part_key part
+            if [str.eq key, 'echo'] [ img = echo img, l, part, i, lt, c, x0, y0, x1, y1, depth ]
+            else [ if [not [str.eq key, 'posterize_time']] [
+                int map = map_for l, part, lt, c, x0, y0, x1, y1, depth
+                effect.input = map
+                img = effect.run img, part, l, lt, c
+                if [img ge 0] [ blend.limit img ]
+                effect.input = none []
+                if [map ge 0] [ pix.drop map ]
+            ] ]
+        ]
+        i = i add 1
+    ]
+    = img
+]
+
+# The layer that an effect reads, its middle on the middle of this one. -1 when
+# it uses none.
+fn map_for [int l, int part, float lt, float c, int x0, int y0, int x1, int y1, int depth] int [
+    int i = 0
+    while [i lt m.parts[part].count] [
+        int p = m.parts[part].props[i]
+        if [p ge 0] [ if [m.kind_of p eq cat.t_layer] [
+            value.at p, lt
+            int other = [floor [value.r0 add 0.5]] as int
+            if [other lt 0 or other ge m.layer_count] [ = none [] ]
+            if [not m.layers[other].used or m.layers[other].comp ne m.layers[l].comp] [ = none [] ]
+            int kind = m.layers[other].kind
+            if [kind eq m.l_null or kind eq m.l_audio or [m.looks_on kind]] [ = none [] ]
+            space.box other
+            float ox = space.bx0 add space.bx1
+            float oy = space.by0 add space.by1
+            space.box l
+            int dx = warp.down [[space.bx0 add space.bx1 sub ox] div 2.0 mul c add 0.5]
+            int dy = warp.down [[space.by0 add space.by1 sub oy] div 2.0 mul c add 0.5]
+            # The layer itself is taken without its effects.
+            int upto = m.layers[other].parts
+            if [other eq l] [ upto = 0 ]
+            int img = content other, [layer_time other, [m.to_comp l, lt]], c, [x0 sub dx], [y0 sub dy], [x1 sub dx], [y1 sub dy], upto, [depth add 6]
+            if [img ge 0] [
+                pix.imgs[img].x = pix.imgs[img].x add dx
+                pix.imgs[img].y = pix.imgs[img].y add dy
+            ]
+            = img
+        ] ]
+        i = i add 1
+    ]
+    = none []
+]
+
+fn union_of [int a, int b] int [
+    int x0 = m.low pix.imgs[a].x, pix.imgs[b].x
+    int y0 = m.low pix.imgs[a].y, pix.imgs[b].y
+    int x1 = m.high [pix.imgs[a].x add pix.imgs[a].w], [pix.imgs[b].x add pix.imgs[b].w]
+    int y1 = m.high [pix.imgs[a].y add pix.imgs[a].h], [pix.imgs[b].y add pix.imgs[b].h]
+    = pix.grow a, [pix.imgs[a].x sub x0], [pix.imgs[a].y sub y0], [x1 sub pix.imgs[a].x sub pix.imgs[a].w], [y1 sub pix.imgs[a].y sub pix.imgs[a].h]
+]
+
+# The layer as it was (or will be) some moments away, on or behind itself.
+fn echo [int img, int l, int part, int place_in, float lt, float c, int x0, int y0, int x1, int y1, int depth] int [
+    float many = low 100.0, [value.of l, part, 'count', lt]
+    if [not [many gt 0.001] or depth gt 6] [ = img ]
+    float step = [value.of l, part, 'time', lt] mul rate_of m.layers[l].comp
+    if [size m.layers[l].stretch gt 0.001] [ step = step mul 100.0 div m.layers[l].stretch ]
+    float power = value.of l, part, 'start', lt
+    float decay = value.of l, part, 'decay', lt
+    int how = [value.of l, part, 'operator', lt add 0.5] as int
+    int count = warp.up [many sub 0.001]
+    # From the back: the oldest echo first, or for those in front the layer.
+    int sum = img
+    if [how eq 4] [ sum = pix.take pix.imgs[img].x, pix.imgs[img].y, pix.imgs[img].w, pix.imgs[img].h ]
+    float weight = 1.0
+    int i = 1
+    while [i le count and sum ge 0] [
+        int k = i
+        if [how eq 4] [ k = count add 1 sub i ]
+        float strong = power
+        int j = 1
+        while [j lt k] [
+            strong = strong mul decay
+            j = j add 1
+        ]
+        if [k gt many] [ strong = strong mul [many add 1.0 sub k] ]
+        if [strong gt 0.0005] [
+            int one = content l, [lt add [step mul k]], c, x0, y0, x1, y1, place_in, [depth add 2]
+            if [one ge 0] [
+                sum = union_of sum, one
+                int mode = 0
+                if [how eq 0] [ mode = 8 ]
+                if [how eq 1] [ mode = 9 ]
+                if [how eq 2] [ mode = 3 ]
+                if [how eq 3] [ mode = 10 ]
+                if [how eq 6] [
+                    # The mean of all, by strength.
+                    weight = weight add strong
+                    sum = union_of sum, one
+                    int same = pix.fit one, pix.imgs[sum].x, pix.imgs[sum].y, pix.imgs[sum].w, pix.imgs[sum].h
+                    if [same ge 0] [
+                        blend.swap sum, same, [none []], [eighths [strong div weight]]
+                        pix.drop same
+                    ]
+                ] else [ if [sum ge 0] [ blend.onto sum, one, 0, 0, [eighths strong], mode, 0 ] ]
+                pix.drop one
+            ]
+        ]
+        i = i add 1
+    ]
+    if [how eq 4] [
+        if [sum lt 0] [ = img ]
+        blend.onto sum, img, 0, 0, 8192, 0, 0
+        pix.drop img
+    ]
+    = sum
+]
+
+# Adjustment layers.
+
+# Where the layer's own space lies in the composition, in whole pixels. That is
+# all there is to it while the layer is only moved, or when its effects do the
+# same to every pixel. Else see `turned`.
+int off_x = 0
+int off_y = 0
+fn offset_of [int l, float t, float s] int [
+    space.box l
+    float mx = [space.bx0 add space.bx1] div 2.0
+    float my = [space.by0 add space.by1] div 2.0
+    off_x = 0
+    off_y = 0
+    if [not [space.layer_matrix l, t]] [ = 0 ]
+    space.map mx, my
+    off_x = warp.down [[space.px sub mx] mul s add 0.5]
+    off_y = warp.down [[space.py sub my] mul s add 0.5]
+    = 0
+]
+
+# Is the layer turned or scaled, with effects for which that matters?
+fn turned [int l, float t] bool [
+    if [not [space.layer_matrix l, t]] [ = false ]
+    float off = [size [space.mat[0] sub 1.0]] add [size [space.mat[4] sub 1.0]] add [size space.mat[1]] add [size space.mat[3]]
+    off = off add [1000.0 mul [[size space.mat[6]] add [size space.mat[7]]]] add [size [space.mat[8] sub 1.0]]
+    if [off lt 0.0001] [ = false ]
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        if [effect_on l, i] [
+            str group = cat.entries[m.parts[m.layers[l].part[i]].entry].group
+            if [not str.eq group, 'Color'] [ = true ]
+        ]
+        i = i add 1
+    ]
+    = false
+]
+
+# A copy with its outermost pixels repeated, so turning it leaves its edge as
+# solid as it was.
+fn framed [int img] int [
+    int by = 3
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int to = pix.take [pix.imgs[img].x sub by], [pix.imgs[img].y sub by], [w add by add by], [h add by add by]
+    if [to lt 0] [ = to ]
+    ptr int a = pix.imgs[img].d
+    ptr int d = pix.imgs[to].d
+    int y = 0
+    int at = 0
+    while [y lt h add by add by] [
+        int row = [m.low [m.high [y sub by], 0], [h sub 1]] mul w
+        int x = 0
+        while [x lt w add by add by] [
+            int from = [row add [m.low [m.high [x sub by], 0], [w sub 1]]] mul 4
+            d[at] = a[from]
+            d[at add 1] = a[from add 1]
+            d[at add 2] = a[from add 2]
+            d[at add 3] = a[from add 3]
+            at = at add 4
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = to
+]
+
+# A picture seen through a matrix from its pixels to those of the result. The
+# picture itself stays.
+fn seen_through [int img, ptr float a, int x0, int y0, int x1, int y1] int [
+    int tower = warp.tower img, false
+    int to = warp.through tower, a, x0, y0, x1, y1
+    warp.drop_tower tower
+    if [to ne img] [ = to ]
+    to = pix.copy img
+    if [to ge 0] [
+        pix.imgs[to].x = pix.imgs[to].x add warp.moved_x
+        pix.imgs[to].y = pix.imgs[to].y add warp.moved_y
+    ]
+    = to
+]
+
+# What is in the composition, `ms` being the way there from the layer, as the
+# layer has it at the size c.
+fn into_layer [int img, ptr float ms, float c, int x0, int y0, int x1, int y1] int [
+    ptr float back = sys.alloc 9
+    int to = none []
+    if [warp.turn_back ms, back] [
+        int k = 0
+        while [k lt 6] [
+            back[k] = back[k] mul c
+            k = k add 1
+        ]
+        int wide = framed img
+        if [wide ge 0] [
+            to = seen_through wide, back, x0, y0, x1, y1
+            pix.drop wide
+        ]
+    ]
+    sys.free back
+    = to
+]
+
+# Everything below an adjustment layer, at any time, in the layer's space.
+fn beneath [int l, float lt, float s, int x0, int y0, int x1, int y1, int depth] int [
+    float t = m.to_comp l, lt
+    if [turned l, t] [
+        ptr float ms = sys.alloc 9
+        aim ms, 0, l, t, 1.0
+        float mx = [x0 add x1] div 2.0 div s
+        float my = [y0 add y1] div 2.0 div s
+        float d = s div [high 0.0001, [warp.stretch_at ms, mx, my]]
+        aim ms, 0, l, t, d
+        int found = none []
+        if [warp.around ms, [x0 div s], [y0 div s], [x1 div s], [y1 div s]] [
+            found = draw m.layers[l].comp, t, d, [warp.down warp.near_x], [warp.down warp.near_y], [warp.up warp.far_x], [warp.up warp.far_y], [m.layer_index l add 1], [depth add 1], true
+        ]
+        int out = none []
+        if [found ge 0] [
+            out = into_layer found, ms, s, x0, y0, x1, y1
+            pix.drop found
+        ]
+        sys.free ms
+        = out
+    ]
+    offset_of l, t, s
+    int dx = off_x
+    int dy = off_y
+    int img = draw m.layers[l].comp, t, s, [x0 add dx], [y0 add dy], [x1 add dx], [y1 add dy], [m.layer_index l add 1], [depth add 1], true
+    if [img ge 0] [
+        pix.imgs[img].x = pix.imgs[img].x sub dx
+        pix.imgs[img].y = pix.imgs[img].y sub dy
+    ]
+    = img
+]
+
+# Changes what lies below, where the layer is.
+fn adjust [int base, int l, float t, float s, int depth] int [
+    if [not [has_effects l] or depth gt deepest] [ = 0 ]
+    int k = eighths [space.opacity l, t]
+    int x0 = pix.imgs[base].x
+    int y0 = pix.imgs[base].y
+    int x1 = x0 add pix.imgs[base].w
+    int y1 = y0 add pix.imgs[base].h
+    int mask = finished l, t, s, x0, y0, x1, y1, [depth add 1]
+    if [mask lt 0] [ = 0 ]
+    float lt = layer_time l, t
+    if [turned l, t] [
+        int new = adjust_turned base, mask, l, t, lt, s, depth
+        if [new ge 0] [ put_adjusted base, new, mask, l, t, k ]
+        pix.drop mask
+        = 0
+    ]
+    offset_of l, t, s
+    int dx = off_x
+    int dy = off_y
+    int other = none []
+    if [size [m.to_layer l, t sub lt] gt 0.0001] [
+        other = beneath l, lt, s, [x0 sub dx], [y0 sub dy], [x1 sub dx], [y1 sub dy], depth
+    ] else [
+        other = pix.copy base
+        if [other ge 0] [
+            pix.imgs[other].x = x0 sub dx
+            pix.imgs[other].y = y0 sub dy
+        ]
+    ]
+    if [other ge 0] [ other = worked_on other, l, lt, s, [x0 sub dx], [y0 sub dy], [x1 sub dx], [y1 sub dy], m.layers[l].parts, depth ]
+    if [other ge 0] [
+        pix.imgs[other].x = pix.imgs[other].x add dx
+        pix.imgs[other].y = pix.imgs[other].y add dy
+        put_adjusted base, other, mask, l, t, k
+    ]
+    pix.drop mask
+    = 0
+]
+
+# Lays down what the effects made. Drops it.
+fn put_adjusted [int base, int other, int mask, int l, float t, int k] int [
+    if [m.layers[l].blend eq 0] [ blend.swap base, other, mask, k ]
+    else [
+        blend.cut other, mask, 0, 0, 8192, false, false
+        blend.onto base, other, 0, 0, k, m.layers[l].blend, [floor t] as int
+    ]
+    pix.drop other
+    = 0
+]
+
+# The effects of a layer that is turned or scaled: what lies below is brought
+# into the layer's own space, changed there, and brought back. -1 when nothing
+# of it is seen.
+fn adjust_turned [int base, int mask, int l, float t, float lt, float s, int depth] int [
+    int bx0 = pix.imgs[base].x
+    int by0 = pix.imgs[base].y
+    int bx1 = bx0 add pix.imgs[base].w
+    int by1 = by0 add pix.imgs[base].h
+    # Only where the layer is.
+    int mx0 = m.high bx0, pix.imgs[mask].x
+    int my0 = m.high by0, pix.imgs[mask].y
+    int mx1 = m.low bx1, [pix.imgs[mask].x add pix.imgs[mask].w]
+    int my1 = m.low by1, [pix.imgs[mask].y add pix.imgs[mask].h]
+    if [mx1 le mx0 or my1 le my0] [ = none [] ]
+    ptr float ms = sys.alloc 9
+    ptr float back = sys.alloc 9
+    int out = none []
+    aim ms, 0, l, t, s
+    if [warp.turn_back ms, back] [ if [warp.around back, [mx0 sub 2.0], [my0 sub 2.0], [mx1 add 2.0], [my1 add 2.0]] [
+        space.box l
+        float wide = reach_of l, lt, 1.0
+        # No larger than the layer, but with what its effects look at.
+        float x0 = high warp.near_x, [space.bx0 sub 4.0]
+        float y0 = high warp.near_y, [space.by0 sub 4.0]
+        float x1 = low warp.far_x, [space.bx1 add 4.0]
+        float y1 = low warp.far_y, [space.by1 add 4.0]
+        float c = warp.stretch_at ms, x0, y0
+        if [ms[6] ne 0.0 or ms[7] ne 0.0] [
+            c = high c, [warp.stretch_at ms, x1, y0]
+            c = high c, [warp.stretch_at ms, x0, y1]
+            c = high c, [warp.stretch_at ms, x1, y1]
+        ]
+        if [warp.around back, bx0, by0, bx1, by1] [
+            x0 = high [x0 sub wide], warp.near_x
+            y0 = high [y0 sub wide], warp.near_y
+            x1 = low [x1 add wide], warp.far_x
+            y1 = low [y1 add wide], warp.far_y
+        ]
+        if [x1 gt x0 and y1 gt y0 and c gt 0.0] [
+            float room = 4000000.0 add [4.0 mul pix.imgs[base].w mul pix.imgs[base].h]
+            float area = [x1 sub x0] mul [y1 sub y0]
+            if [area mul c mul c gt room] [ c = sqrt [room div area] ]
+            c = low c, [15000.0 div [high [x1 sub x0], [y1 sub y0]]]
+            int ix0 = warp.down [x0 mul c]
+            int iy0 = warp.down [y0 mul c]
+            int ix1 = [warp.up [x1 mul c]] add 1
+            int iy1 = [warp.up [y1 mul c]] add 1
+            int img = none []
+            if [size [m.to_layer l, t sub lt] gt 0.0001] [ img = beneath l, lt, c, ix0, iy0, ix1, iy1, depth ]
+            else [ img = into_layer base, ms, c, ix0, iy0, ix1, iy1 ]
+            if [img ge 0] [ img = worked_on img, l, lt, c, ix0, iy0, ix1, iy1, m.layers[l].parts, depth ]
+            if [img ge 0] [
+                int k = 0
+                while [k lt 9] [
+                    ms[k] = ms[k] div c
+                    ms[k add 1] = ms[k add 1] div c
+                    k = k add 3
+                ]
+                out = seen_through img, ms, mx0, my0, mx1, my1
+                pix.drop img
+            ]
+        ]
+    ] ]
+    sys.free ms
+    sys.free back
+    = out
+]

@@ -1,0 +1,91 @@
+# The coloured pieces of a bar in the timeline: they must be where a value
+# changes, and nowhere else.
+use '../src/model.zn' as m
+use '../src/session.zn' as s
+use '../src/timeline_rows.zn' as rows
+use '../src/timeline_keys.zn' as tk
+use '../src/catalog.zn' as cat
+
+int bad = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn t_near [float a, float b] bool [ = a gt [b sub 0.01] and a lt [b add 0.01] ]
+fn t_key [int p, float t, float x, int kind] int [
+    m.add_key p, t
+    int k = m.key_at p, t
+    m.props[p].keys[k].v[0] = x
+    m.props[p].keys[k].in_kind = kind
+    m.props[p].keys[k].out_kind = kind
+    = k
+]
+# Is piece i from a to b?
+fn t_piece [int i, float a, float b] bool [
+    if [i ge tk.span_count] [ = false ]
+    = [t_near tk.spans[i].a, a] and [t_near tk.spans[i].b, b]
+]
+
+fn t_shown [int l, int part, str key] bool [ = [rows.of_prop [m.prop l, part, key]] ge 0 ]
+
+fn main [] int [
+    s.init []
+    int none = 0 sub 1
+    int c = s.new_comp 640, 360, 30.0, 120
+    int l = s.add_solid 1.0, 0.0, 0.0
+    rows.refresh []
+    tk.set_of_layer l
+    tk.find_spans 0.0
+    check [tk.span_count eq 0], 'nothing moves'
+
+    # In, rest, out.
+    int p = m.prop l, none, 'position'
+    t_key p, 10.0, 0.0, m.k_linear
+    t_key p, 20.0, 300.0, m.k_linear
+    t_key p, 80.0, 300.0, m.k_linear
+    t_key p, 90.0, 0.0, m.k_linear
+    tk.set_of_layer l
+    tk.find_spans 0.0
+    check [tk.span_count eq 2 and [t_piece 0, 10.0, 20.0] and [t_piece 1, 80.0, 90.0]], 'rest is no movement'
+
+    # What another value does in between joins them where they touch.
+    int o = m.prop l, none, 'opacity'
+    t_key o, 15.0, 0.0, m.k_linear
+    t_key o, 40.0, 100.0, m.k_linear
+    tk.set_of_layer l
+    tk.find_spans 0.0
+    check [tk.span_count eq 2], 'still two pieces'
+    bool long_one = [t_piece 0, 10.0, 40.0] or [t_piece 1, 10.0, 40.0]
+    check long_one, 'pieces that touch are one'
+    tk.find_spans 25.0
+    check [tk.span_count eq 1], 'room around them joins them too'
+
+    # Hold keyframes jump, they do not move.
+    m.clear_keys o, 0.0
+    m.clear_keys p, 0.0
+    t_key p, 10.0, 0.0, m.k_hold
+    t_key p, 50.0, 300.0, m.k_hold
+    tk.set_of_layer l
+    tk.find_spans 0.0
+    check [tk.span_count eq 0], 'a hold is no movement'
+
+    # Colors between are there up to the number that is chosen.
+    int part = m.new_part l, [cat.find_entry cat.in_effect, 'gradient_overlay']
+    m.parts[part].open = true
+    s.show_rows s.rows_effects, false
+    int many = 0
+    while [many lt 4] [
+        m.set [m.prop l, part, 'middles'], 0.0, [many mul 1.0], 0.0, 0.0, 0.0
+        m.touch []
+        rows.refresh []
+        check [t_shown l, part, 'start_color'], 'the first color'
+        check [t_shown l, part, 'color_1' eq [many ge 1] and [t_shown l, part, 'color_1_at' eq [many ge 1]]], 'the first between'
+        check [t_shown l, part, 'color_2' eq [many ge 2] and [t_shown l, part, 'color_3' eq [many ge 3]]], 'the others between'
+        many = many add 1
+    ]
+    if [bad eq 0] [ io.print 'timeline ok' ]
+    = bad
+]

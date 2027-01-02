@@ -1,0 +1,666 @@
+# Working with many keyframes at once: selecting them, moving and scaling them
+# in time and value while the mouse drags, and shaping the way between them.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './session.zn' as s
+use './timeline_view.zn' as tv
+use './timeline_rows.zn' as rows
+extern fn sqrt [float x] float
+
+# A set of properties with keyframes: those of one row.
+pub ptr int bunch = null
+pub int bunch_count = 0
+int bunch_room = 0
+
+fn into_set [int p] int [
+    if [m.props[p].count eq 0] [ = 0 ]
+    if [not rows.fits p] [ = 0 ]
+    if [bunch_count eq bunch_room] [
+        int room = bunch_room mul 2 add 64
+        if [bunch] [ bunch = sys.realloc bunch, room ] else [ bunch = sys.alloc room ]
+        bunch_room = room
+    ]
+    bunch[bunch_count] = p
+    bunch_count = bunch_count add 1
+    = 1
+]
+fn part_into_set [int part] int [
+    int i = 0
+    while [i lt m.parts[part].count] [
+        into_set m.parts[part].props[i]
+        i = i add 1
+    ]
+    = 0
+]
+pub fn set_of_layer [int l] int [
+    bunch_count = 0
+    int i = 0
+    while [i lt m.layers[l].count] [
+        into_set m.layers[l].props[i]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt m.layers[l].parts] [
+        part_into_set m.layers[l].part[i]
+        i = i add 1
+    ]
+    = bunch_count
+]
+pub fn set_of_row [int r] int [
+    int kind = rows.list[r].kind
+    int l = rows.list[r].layer
+    int part = rows.list[r].part
+    if [kind eq rows.r_layer] [ = set_of_layer l ]
+    bunch_count = 0
+    if [kind eq rows.r_prop] [ into_set rows.list[r].prop ]
+    int i = 0
+    if [kind eq rows.r_group] [
+        while [i lt m.layers[l].count] [
+            int p = m.layers[l].props[i]
+            if [cat.params[m.props[p].param].entry eq rows.list[r].entry] [ into_set p ]
+            i = i add 1
+        ]
+    ]
+    if [kind eq rows.r_part] [ part_into_set part ]
+    if [kind eq rows.r_section] [
+        str section = cat.params[rows.list[r].entry].section
+        while [i lt m.parts[part].count] [
+            int p = m.parts[part].props[i]
+            if [str.eq cat.params[m.props[p].param].section, section] [ into_set p ]
+            i = i add 1
+        ]
+    ]
+    = bunch_count
+]
+
+# How a keyframe is drawn: 0 diamond, 1 hourglass, 2 square, 3 circle.
+pub fn shape_of [int p, int k] int [
+    int in_kind = m.props[p].keys[k].in_kind
+    int out_kind = m.props[p].keys[k].out_kind
+    if [k eq [m.props[p].count sub 1] and k gt 0] [
+        if [in_kind eq m.k_bezier] [ = 1 ]
+        if [in_kind eq m.k_hold] [ = 2 ]
+        = 0
+    ]
+    if [out_kind eq m.k_hold] [ = 2 ]
+    if [out_kind gt m.k_hold] [ = 3 ]
+    if [out_kind eq m.k_bezier or [in_kind eq m.k_bezier and k gt 0]] [ = 1 ]
+    = 0
+]
+
+# The keyframes of the set, one mark for each frame that has some.
+pub struct Mark [
+    pub float t
+    pub bool picked
+    pub int shape
+]
+pub ptr Mark dots = null
+pub int dot_count = 0
+int dot_room = 0
+
+pub fn gather [] int [
+    dot_count = 0
+    int i = 0
+    while [i lt bunch_count] [
+        int p = bunch[i]
+        int l = m.props[p].layer
+        int k = 0
+        while [k lt m.props[p].count] [
+            put_mark [m.to_comp l, m.props[p].keys[k].t], m.props[p].keys[k].picked, [shape_of p, k]
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    = dot_count
+]
+fn put_mark [float t, bool picked, int shape] int [
+    int at = dot_count
+    while [at gt 0] [
+        if [dots[at sub 1].t lt [t add 0.01]] [ break ]
+        at = at sub 1
+    ]
+    if [at gt 0] [
+        if [dots[at sub 1].t gt [t sub 0.01]] [
+            if [picked] [ dots[at sub 1].picked = true ]
+            if [dots[at sub 1].shape ne shape] [ dots[at sub 1].shape = 0 ]
+            = 0
+        ]
+    ]
+    if [dot_count eq dot_room] [
+        int room = dot_room mul 2 add 128
+        if [dots] [ dots = sys.realloc dots, room ] else [ dots = sys.alloc room ]
+        dot_room = room
+    ]
+    int i = dot_count
+    while [i gt at] [
+        dots[i] = dots[i sub 1]
+        i = i sub 1
+    ]
+    dots[at] = Mark [t, picked, shape]
+    dot_count = dot_count add 1
+    = 1
+]
+
+# The times in which something of the set moves: from keyframe to keyframe where
+# the value is not the same or not still. Each gets `pad` frames on both sides,
+# and those that touch become one.
+pub struct Span [
+    pub float a
+    pub float b
+]
+pub ptr Span spans = null
+pub int span_count = 0
+int span_room = 0
+
+fn moves_from [int p, int k] bool [
+    int next = k add 1
+    int out_kind = m.props[p].keys[k].out_kind
+    if [out_kind eq m.k_hold] [ = false ]
+    if [m.props[p].keys[k].path gt 0 and m.props[p].keys[next].path gt 0] [ = true ]
+    bool eased = out_kind ne m.k_linear or m.props[p].keys[next].in_kind ne m.k_linear
+    int i = 0
+    while [i lt 4] [
+        if [m.props[p].keys[k].v[i] ne m.props[p].keys[next].v[i]] [ = true ]
+        if [eased] [
+            if [m.props[p].keys[k].out_speed[i] ne 0.0 or m.props[p].keys[next].in_speed[i] ne 0.0] [ = true ]
+        ]
+        i = i add 1
+    ]
+    = false
+]
+pub fn find_spans [float pad] int [
+    span_count = 0
+    int i = 0
+    while [i lt bunch_count] [
+        int p = bunch[i]
+        int l = m.props[p].layer
+        int k = 0
+        while [k lt [m.props[p].count sub 1]] [
+            if [moves_from p, k] [
+                int from = k
+                while [k lt [m.props[p].count sub 1]] [
+                    if [not [moves_from p, k]] [ break ]
+                    k = k add 1
+                ]
+                float a = m.to_comp l, m.props[p].keys[from].t
+                float b = m.to_comp l, m.props[p].keys[k].t
+                if [b lt a] [ put_span [b sub pad], [a add pad] ] else [ put_span [a sub pad], [b add pad] ]
+            ] else [ k = k add 1 ]
+        ]
+        i = i add 1
+    ]
+    = span_count
+]
+fn put_span [float a, float b] int [
+    # What it touches goes into it.
+    int i = 0
+    int n = 0
+    while [i lt span_count] [
+        if [spans[i].b lt [a sub 0.01] or spans[i].a gt [b add 0.01]] [
+            spans[n] = spans[i]
+            n = n add 1
+        ] else [
+            if [spans[i].a lt a] [ a = spans[i].a ]
+            if [spans[i].b gt b] [ b = spans[i].b ]
+        ]
+        i = i add 1
+    ]
+    if [n eq span_room] [
+        int room = span_room mul 2 add 32
+        if [spans] [ spans = sys.realloc spans, room ] else [ spans = sys.alloc room ]
+        span_room = room
+    ]
+    spans[n] = Span [a, b]
+    span_count = n add 1
+    = span_count
+]
+
+# Selecting. A selected keyframe also selects its property and its layer.
+
+pub fn pick [int p, int k, bool on] int [
+    m.props[p].keys[k].picked = on
+    if [on] [
+        m.props[p].picked = true
+        m.layers[m.props[p].layer].picked = true
+        s.focus = p
+    ]
+    = 0
+]
+# Every keyframe of the set at this frame of the composition.
+pub fn pick_set_at [float t, bool on] int [
+    int i = 0
+    int n = 0
+    while [i lt bunch_count] [
+        int k = m.key_at bunch[i], [m.to_layer m.props[bunch[i]].layer, t]
+        if [k ge 0] [
+            pick bunch[i], k, on
+            n = n add 1
+        ]
+        i = i add 1
+    ]
+    = n
+]
+pub fn pick_all_of [int p] int [
+    int k = 0
+    while [k lt m.props[p].count] [
+        pick p, k, true
+        k = k add 1
+    ]
+    = k
+]
+# way 1: at the playhead and after it, -1: at it and before.
+pub fn pick_side [int l, int way] int [
+    set_of_layer l
+    s.clear_keys []
+    int i = 0
+    int n = 0
+    while [i lt bunch_count] [
+        int p = bunch[i]
+        int k = 0
+        while [k lt m.props[p].count] [
+            float t = m.to_comp l, m.props[p].keys[k].t
+            bool on = t ge [s.playhead sub 0.01]
+            if [way lt 0] [ on = t le [s.playhead add 0.01] ]
+            if [on] [
+                pick p, k, true
+                n = n add 1
+            ]
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    = n
+]
+
+# The first and last selected keyframe in frames of the composition.
+pub float early = 0.0
+pub float late = 0.0
+pub int picked = 0
+pub fn measure [] int [
+    picked = 0
+    int i = 0
+    while [i lt m.prop_count] [
+        if [m.props[i].used and m.props[i].count gt 0] [
+            int l = m.props[i].layer
+            int k = 0
+            while [k lt m.props[i].count] [
+                if [m.props[i].keys[k].picked] [
+                    float t = m.to_comp l, m.props[i].keys[k].t
+                    if [picked eq 0 or t lt early] [ early = t ]
+                    if [picked eq 0 or t gt late] [ late = t ]
+                    picked = picked add 1
+                ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = picked
+]
+
+# Dragging. `hold` keeps a copy of every property with selected keyframes, each
+# step starts again from the copy, and `settle` ends it.
+
+struct Held [
+    int prop
+    int from
+    int count
+]
+ptr Held stock = null
+int stock_count = 0
+int stock_room = 0
+ptr m.Key kept = null
+int kept_count = 0
+int kept_room = 0
+pub bool dragging = false
+
+fn hold_one [int p] int [
+    if [stock_count eq stock_room] [
+        int room = stock_room mul 2 add 64
+        if [stock] [ stock = sys.realloc stock, room ] else [ stock = sys.alloc room ]
+        stock_room = room
+    ]
+    int n = m.props[p].count
+    if [kept_count add n gt kept_room] [
+        int room = [kept_count add n] mul 2 add 128
+        if [kept] [ kept = sys.realloc kept, room ] else [ kept = sys.alloc room ]
+        kept_room = room
+    ]
+    stock[stock_count] = Held [p, kept_count, n]
+    stock_count = stock_count add 1
+    int k = 0
+    while [k lt n] [
+        kept[kept_count add k] = m.props[p].keys[k]
+        k = k add 1
+    ]
+    kept_count = kept_count add n
+    = 0
+]
+pub fn hold [] int [
+    stock_count = 0
+    kept_count = 0
+    int i = 0
+    while [i lt m.prop_count] [
+        if [m.props[i].used and m.props[i].count gt 0] [
+            int k = 0
+            while [k lt m.props[i].count] [
+                if [m.props[i].keys[k].picked] [
+                    hold_one i
+                    break
+                ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    dragging = stock_count gt 0
+    = stock_count
+]
+pub fn back [] int [
+    int i = 0
+    while [i lt stock_count] [
+        int p = stock[i].prop
+        int k = 0
+        # A keyframe that was removed meanwhile took its words along.
+        if [m.props[p].count eq stock[i].count] [
+            while [k lt stock[i].count] [
+                m.props[p].keys[k] = kept[stock[i].from add k]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn sort [int p] int [
+    int i = 1
+    while [i lt m.props[p].count] [
+        if [m.props[p].keys[i].t lt m.props[p].keys[i sub 1].t] [
+            m.Key moving = m.props[p].keys[i]
+            int k = i
+            while [k gt 0] [
+                if [m.props[p].keys[k sub 1].t le moving.t] [ break ]
+                m.props[p].keys[k] = m.props[p].keys[k sub 1]
+                k = k sub 1
+            ]
+            m.props[p].keys[k] = moving
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Moves the selected keyframes by whole or part frames and by this much in value.
+# `dim` -1 changes every number of a property, 9 only its time.
+pub fn shift [float by, float up, int dim] int [
+    = change by, 0.0, 1.0, up, 0.0, 1.0, dim, false
+]
+# Scales their time and value around a place.
+pub fn scale [float pivot, float times, float middle, float taller] int [
+    = change 0.0, pivot, times, 0.0, middle, taller, [0 sub 1], true
+]
+
+fn change [float by, float pivot, float times, float up, float middle, float taller, int dim, bool whole] int [
+    back []
+    int i = 0
+    while [i lt stock_count] [
+        int p = stock[i].prop
+        int l = m.props[p].layer
+        int param = m.props[p].param
+        int dims = m.dims_of p
+        int k = 0
+        while [k lt m.props[p].count] [
+            if [m.props[p].keys[k].picked] [
+                float t = m.to_comp l, m.props[p].keys[k].t
+                float to = t add by
+                if [times ne 1.0] [
+                    to = pivot add [[t sub pivot] mul times]
+                    if [whole] [ to = tv.round to ]
+                ]
+                m.props[p].keys[k].t = m.to_layer l, to
+                int d = 0
+                while [d lt 4] [
+                    if [times ne 1.0 or taller ne 1.0] [
+                        float steeper = taller div times
+                        m.props[p].keys[k].in_speed[d] = m.props[p].keys[k].in_speed[d] mul steeper
+                        m.props[p].keys[k].out_speed[d] = m.props[p].keys[k].out_speed[d] mul steeper
+                    ]
+                    if [d lt dims and [dim lt 0 or dim eq d]] [
+                        float v = m.props[p].keys[k].v[d] add up
+                        if [taller ne 1.0] [ v = middle add [[v sub middle] mul taller] ]
+                        m.props[p].keys[k].v[d] = tv.between v, cat.params[param].lo, cat.params[param].hi
+                    ]
+                    d = d add 1
+                ]
+            ]
+            k = k add 1
+        ]
+        sort p
+        i = i add 1
+    ]
+    = stock_count
+]
+
+# Of two keyframes on one frame the one that was dragged stays.
+pub fn settle [] int [
+    int i = 0
+    while [i lt stock_count] [
+        int p = stock[i].prop
+        int k = 1
+        while [k lt m.props[p].count] [
+            if [m.props[p].keys[k].t sub m.props[p].keys[k sub 1].t lt 0.01] [
+                int gone = k
+                if [m.props[p].keys[k].picked and not m.props[p].keys[k sub 1].picked] [ gone = k sub 1 ]
+                m.remove_key p, gone
+            ] else [ k = k add 1 ]
+        ]
+        i = i add 1
+    ]
+    stock_count = 0
+    dragging = false
+    = 0
+]
+pub fn cancel [] int [
+    back []
+    stock_count = 0
+    dragging = false
+    = m.touch []
+]
+
+# Eases as curves from (0, 0) to (1, 1) with two handles, as in web pages.
+
+fn length [float a, float b, float c] float [ = sqrt [[a mul a] add [b mul b] add [c mul c]] ]
+
+# Is the way from keyframe k to the next one bent?
+pub fn bent [int p, int k] bool [
+    if [m.kind_of p ne cat.t_point or m.dims_of p lt 2] [ = false ]
+    if [k lt 0 or k add 1 ge m.props[p].count] [ = false ]
+    int d = 0
+    while [d lt 3 and d lt m.dims_of p] [
+        if [m.props[p].keys[k].tan_out[d] ne 0.0 or m.props[p].keys[k add 1].tan_in[d] ne 0.0] [ = true ]
+        d = d add 1
+    ]
+    = false
+]
+pub fn any_bent [int p] bool [
+    if [m.kind_of p ne cat.t_point] [ = false ]
+    int k = 0
+    while [k lt m.props[p].count] [
+        if [bent p, k] [ = true ]
+        k = k add 1
+    ]
+    = false
+]
+# How long the way from keyframe k to the next one is.
+pub fn path_length [int p, int k] float [
+    float total = 0.0
+    m.motion_point p, k, 0.0
+    float x = m.on_path[0]
+    float y = m.on_path[1]
+    float z = m.on_path[2]
+    int i = 1
+    while [i le 64] [
+        m.motion_point p, k, [i div 64.0]
+        total = total add length [m.on_path[0] sub x], [m.on_path[1] sub y], [m.on_path[2] sub z]
+        x = m.on_path[0]
+        y = m.on_path[1]
+        z = m.on_path[2]
+        i = i add 1
+    ]
+    = total
+]
+
+# What the speeds of keyframe k and the next one are measured by, for number d.
+fn rise [int p, int k, int d] float [
+    if [m.kind_of p eq cat.t_path] [
+        if [d eq 0] [ = 1.0 ]
+        = 0.0
+    ]
+    if [bent p, k] [
+        # Only the length of a speed counts on a bent path.
+        if [d eq 0] [ = path_length p, k ]
+        = 0.0
+    ]
+    = m.props[p].keys[k add 1].v[d] sub m.props[p].keys[k].v[d]
+]
+
+pub fn curve_after [int p, int k, float x1, float y1, float x2, float y2] int [
+    if [k lt 0 or k add 1 ge m.props[p].count or not cat.blends [m.kind_of p]] [ = 0 ]
+    float long = m.props[p].keys[k add 1].t sub m.props[p].keys[k].t
+    if [long le 0.0] [ = 0 ]
+    float a = tv.between x1, 0.001, 1.0
+    float b = tv.between [1.0 sub x2], 0.001, 1.0
+    if [bent p, k] [
+        y1 = tv.largest y1, 0.0
+        y2 = tv.least y2, 1.0
+    ]
+    m.props[p].keys[k].out_kind = m.k_bezier
+    m.props[p].keys[k].out_ease = a
+    m.props[p].keys[k add 1].in_kind = m.k_bezier
+    m.props[p].keys[k add 1].in_ease = b
+    int d = 0
+    while [d lt 4] [
+        float high = rise p, k, d
+        m.props[p].keys[k].out_speed[d] = y1 mul high div [a mul long]
+        m.props[p].keys[k add 1].in_speed[d] = [1.0 sub y2] mul high div [b mul long]
+        d = d add 1
+    ]
+    = 1
+]
+
+# The ways between selected keyframes. A single one means the way after it, or
+# before it when it is the last. Call with 0, 1, 2 until it is false.
+pub int way_prop = 0
+pub int way_key = 0
+pub fn way [int index] bool [
+    int i = 0
+    while [i lt m.prop_count] [
+        if [m.props[i].used and m.props[i].count gt 1] [
+            int n = m.props[i].count
+            bool pair = false
+            int k = 0
+            while [k lt [n sub 1]] [
+                if [m.props[i].keys[k].picked and m.props[i].keys[k add 1].picked] [
+                    pair = true
+                    if [index eq 0] [
+                        way_prop = i
+                        way_key = k
+                        = true
+                    ]
+                    index = index sub 1
+                ]
+                k = k add 1
+            ]
+            k = 0
+            while [k lt n and not pair] [
+                if [m.props[i].keys[k].picked] [
+                    if [index eq 0] [
+                        way_prop = i
+                        way_key = m.low k, [n sub 2]
+                        = true
+                    ]
+                    index = index sub 1
+                ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = false
+]
+
+pub fn apply_curve [float x1, float y1, float x2, float y2] int [
+    int i = 0
+    while [way i] [
+        curve_after way_prop, way_key, x1, y1, x2, y2
+        i = i add 1
+    ]
+    if [i eq 0] [
+        s.say 'Select keyframes first.', true
+        = 0
+    ]
+    = s.done 'Change easing', 0
+]
+
+# The ease that was copied: its kind and its handles.
+pub int copied = 0
+pub float cx1 = 0.0
+pub float cy1 = 0.0
+pub float cx2 = 1.0
+pub float cy2 = 1.0
+
+# The handles of the way after keyframe k, into cx1 to cy2 without copying.
+pub float hx1 = 0.0
+pub float hy1 = 0.0
+pub float hx2 = 1.0
+pub float hy2 = 1.0
+pub fn read_curve [int p, int k] bool [
+    float long = m.props[p].keys[k add 1].t sub m.props[p].keys[k].t
+    int best = 0
+    int d = 1
+    while [d lt m.dims_of p] [
+        if [tv.size [rise p, k, d] gt [tv.size [rise p, k, best]]] [ best = d ]
+        d = d add 1
+    ]
+    float high = rise p, k, best
+    hx1 = 1.0 div 3.0
+    hy1 = hx1
+    hx2 = 2.0 div 3.0
+    hy2 = hx2
+    if [m.props[p].keys[k].out_kind eq m.k_bezier] [
+        hx1 = m.props[p].keys[k].out_ease
+        hy1 = 0.0
+        if [high ne 0.0] [ hy1 = m.props[p].keys[k].out_speed[best] mul hx1 mul long div high ]
+    ]
+    if [m.props[p].keys[k add 1].in_kind eq m.k_bezier] [
+        hx2 = 1.0 sub m.props[p].keys[k add 1].in_ease
+        hy2 = 1.0
+        if [high ne 0.0] [ hy2 = 1.0 sub [m.props[p].keys[k add 1].in_speed[best] mul [1.0 sub hx2] mul long div high] ]
+    ]
+    = high ne 0.0
+]
+
+pub bool have_ease = false
+pub fn copy_ease [] bool [
+    if [not way 0] [ = false ]
+    copied = m.props[way_prop].keys[way_key].out_kind
+    read_curve way_prop, way_key
+    cx1 = hx1
+    cy1 = hy1
+    cx2 = hx2
+    cy2 = hy2
+    have_ease = true
+    = true
+]
+pub fn paste_ease [] int [
+    if [not have_ease] [ = 0 ]
+    if [copied le m.k_bezier] [ = apply_curve cx1, cy1, cx2, cy2 ]
+    int i = 0
+    while [way i] [
+        if [cat.blends [m.kind_of way_prop]] [ m.props[way_prop].keys[way_key].out_kind = copied ]
+        i = i add 1
+    ]
+    if [i eq 0] [ = 0 ]
+    = s.done 'Paste ease', 0
+]

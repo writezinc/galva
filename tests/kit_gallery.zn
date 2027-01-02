@@ -1,0 +1,331 @@
+# Every control and icon in one window, to look at and to try by hand.
+# F2 changes between dark and light, F3 to F8 open things. With the word `watch`
+# behind the program the state goes to gallery.txt, for tests/kit_gallery.sh.
+use 'rve' as rve
+use io
+use '../src/kit.zn' as kit
+use '../src/theme.zn' as theme
+use '../src/icons.zn' as icons
+
+str name = null
+str words = null
+str find = null
+str font = null
+float opacity = 72.0
+float x_at = 960.0
+float y_at = 540.5
+float turn = 45.0
+float frame = 42.0
+float level = 0.4
+float r = 0.18
+float g = 0.4
+float b = 1.0
+float a = 0.8
+int tint = 16222835
+bool snap = true
+bool loud = true
+bool eye = true
+bool open = true
+int size = 0
+int side = 1
+int tab = 0
+int blend = 4
+int row = 1
+int action = 0
+int answer = 0
+int bar = 0
+str log = null
+str canvas = null
+bool writing = false
+str picked = null
+str blends = 'Normal,Dissolve,-Darker,Darken,Multiply,Color burn,-Lighter,Add,Lighten,Screen,-Contrast,Overlay,Soft light,Hard light,Linear light,Vivid light,Pin light,-Difference,Difference,Exclusion'
+
+fn own [str old, str new] str [
+    if [old] [ sys.free old ]
+    = str.slice new, 0, [str.len new]
+]
+
+fn fill_menu [int which] int [
+    kit.menu_start []
+    if [which gt 0] [ kit.menu_title [kit.join 'Menu ', [kit.number_text which, 0]] ]
+    kit.menu_item 1, icons.plus, 'New composition', 'Ctrl+N'
+    kit.menu_item 2, icons.duplicate, 'Duplicate', 'Ctrl+D'
+    kit.menu_item 3, icons.paste, 'Paste', 'Ctrl+V'
+    kit.menu_off []
+    kit.menu_gap []
+    kit.menu_item 4, null, 'Snap to grid', null
+    kit.menu_check snap
+    kit.menu_sub icons.ease, 'Keyframe'
+    kit.menu_item 5, icons.key, 'Linear', null
+    kit.menu_item 6, icons.key_ease, 'Easy ease', 'F9'
+    kit.menu_item 7, icons.key_hold, 'Hold', 'Ctrl+Alt+H'
+    kit.menu_sub_end []
+    kit.menu_gap []
+    = kit.menu_item 8, icons.trash, 'Delete', 'Delete'
+]
+
+fn controls [float x, float y, float w, float h] int [
+    kit.panel x, y, w, h
+    x = x add 16.0
+    y = y add 12.0
+    w = w sub 32.0
+    float left = x
+    tab = kit.tabs 10, x, y, w, tab, 'Properties,Effects,Presets'
+    y = y add 40.0
+    if [kit.main_button 1, x, y, 0.0, 'Export'] [ action = 101 ]
+    x = x add kit.last_w add 8.0
+    if [kit.button 2, x, y, 0.0, 'Import'] [ action = 102 ]
+    x = x add kit.last_w add 8.0
+    kit.button_with 3, x, y, 0.0, icons.plus, 'Effect'
+    x = x add kit.last_w add 8.0
+    kit.danger_button 4, x, y, 0.0, 'Delete'
+    x = x add kit.last_w add 8.0
+    kit.plain_button 5, x, y, 60.0, 'Remove'
+    x = left
+    y = y add 38.0
+    if [kit.icon_toggle 6, x, y, 32.0, icons.select, [size eq 0], 'Select', 'V'] [ size = 0 ]
+    if [kit.icon_toggle 7, [x add 34.0], y, 32.0, icons.pen, [size eq 1], 'Pen', 'G'] [ size = 1 ]
+    if [kit.icon_button 8, [x add 68.0], y, 32.0, icons.undo, 'Undo', 'Ctrl+Z'] [ action = 103 ]
+    kit.off = true
+    kit.icon_button 9, [x add 102.0], y, 32.0, icons.redo, 'Redo', 'Ctrl+Shift+Z'
+    kit.button 11, [x add 142.0], [y add 2.0], 0.0, 'Off'
+    kit.off = false
+    if [kit.switch_icon 12, [x add 200.0], [y add 4.0], 24.0, icons.eye, eye, 'Show'] [ eye = not eye ]
+    if [kit.switch_icon 13, [x add 224.0], [y add 4.0], 24.0, icons.speaker, loud, 'Sound'] [ loud = not loud ]
+    snap = kit.check 14, [x add 260.0], [y add 2.0], 'Snap', snap
+    snap = kit.switch 15, [x add 324.0], [y add 2.0], snap
+    y = y add 44.0
+    size = kit.segments 16, x, y, 200.0, size, 'Full,Half,Third'
+    side = kit.icon_segments 17, [x add 212.0], y, 0.0, side, 'text_left,text_center,text_right', 'Left,Middle,Right'
+    y = y add 40.0
+    open = kit.section 18, x, y, w, 'Transform', open
+    y = y add 30.0
+    if [open] [
+        kit.label [x add 16.0], y, 90.0, 'Position'
+        kit.lead = 'X'
+        x_at = kit.number 20, [x add 120.0], y, 110.0, x_at, [0.0 sub 99999.0], 99999.0, 1.0, null
+        kit.lead = 'Y'
+        y_at = kit.number 21, [x add 236.0], y, 110.0, y_at, [0.0 sub 99999.0], 99999.0, 1.0, null
+        y = y add 34.0
+        kit.label [x add 16.0], y, 90.0, 'Opacity'
+        opacity = kit.number 22, [x add 120.0], y, 70.0, opacity, 0.0, 100.0, 0.5, '%'
+        opacity = kit.slider 23, [x add 200.0], y, 146.0, opacity, 0.0, 100.0
+        y = y add 34.0
+        kit.label [x add 16.0], y, 90.0, 'Rotation'
+        turn = kit.angle 24, [x add 120.0], y, 110.0, turn
+        frame = kit.time_field 25, [x add 236.0], y, 110.0, frame, 30.0
+        y = y add 34.0
+        kit.label [x add 16.0], y, 90.0, 'Row style'
+        kit.bare = true
+        level = kit.number 26, [x add 120.0], y, 70.0, level, 0.0, 10.0, 0.1, 'px'
+        blend = kit.choice 27, [x add 200.0], y, 146.0, blend, blends
+        kit.bare = false
+        y = y add 34.0
+    ]
+    kit.label [x add 16.0], y, 90.0, 'Fill'
+    if [kit.color 30, [x add 120.0], y, 110.0, r, g, b, a] [
+        r = kit.red
+        g = kit.green
+        b = kit.blue
+        a = kit.alpha
+    ]
+    tint = kit.color_int 31, [x add 236.0], y, 110.0, tint
+    y = y add 34.0
+    kit.label [x add 16.0], y, 90.0, 'Blend, font'
+    blend = kit.choice 32, [x add 120.0], y, 110.0, blend, blends
+    if [kit.choice_text 33, [x add 236.0], y, 110.0, font, 'Inter\nMono\nSerif'] [ font = own font, kit.text ]
+    y = y add 38.0
+    if [kit.field 34, x, y, 170.0, name, 'Name'] [ name = own name, kit.text ]
+    if [kit.search 35, [x add 178.0], y, 168.0, find, 'Search'] [ find = own find, kit.text ]
+    y = y add 38.0
+    if [kit.area 36, x, y, [w], 82.0, words, 'Type an expression'] [ words = own words, kit.text ]
+    y = y add 94.0
+    kit.progress x, [y add 4.0], w, 0.6
+    int i = 0
+    while [i lt 4] [
+        kit.key_mark [x add 8.0 add i mul 24.0], [y add 28.0], 13.0, i, theme.mu, false
+        kit.key_mark [x add 120.0 add i mul 24.0], [y add 28.0], 13.0, i, theme.mu, true
+        i = i add 1
+    ]
+    = 0
+]
+
+fn lists [float x, float y, float w, float h] int [
+    kit.panel x, y, w, h
+    float at = kit.scroll 50, [x add 6.0], [y add 8.0], [w sub 12.0], 230.0, 336.0
+    float top = y add 8.0 sub at
+    int i = 0
+    while [i lt 12] [
+        str icon = icons.shape
+        if [i mod 3 eq 1] [ icon = icons.text ]
+        if [i mod 3 eq 2] [ icon = icons.comp ]
+        if [kit.right_click [x add 6.0], top, [w sub 12.0], 28.0] [
+            row = i
+            fill_menu 0
+            kit.menu_open 60, kit.mx, kit.my
+        ]
+        if [kit.row [kit.id 51, i], [x add 6.0], top, [w sub 12.0], 28.0, icon, [kit.join 'Layer with quite a long name ', [kit.number_text [i add 1], 0]], [[i mod 3] mul 10.0], [row eq i]] [ row = i ]
+        # A button that is only there under the mouse.
+        if [kit.near [x add 6.0], top, [w sub 12.0], 28.0] [
+            if [kit.icon_button [kit.id 52, i], [x add 160.0], [top add 3.0], 22.0, icons.plus, 'Add', ''] [ action = 700 add i ]
+        ]
+        int to = kit.reorder [kit.id 51, i], [x add 6.0], top, [w sub 12.0], 28.0, i, 12
+        if [to ge 0] [ action = 400 add i mul 20 add to ]
+        top = top add 28.0
+        i = i add 1
+    ]
+    kit.scroll_end []
+    if [kit.empty_with 55, x, [y add 240.0], w, [h sub 240.0], icons.presets, 'No effects yet', 'Pick one from the list on the right, or drag it onto a layer.', 'Browse effects'] [ kit.toast 'Copied 3 layers' ]
+    = 0
+]
+
+fn icon_page [float x, float y, float w, float h] int [
+    kit.panel x, y, w, h
+    float cell = 34.0
+    int each = [[w sub 24.0] div cell] as int
+    int i = 0
+    int from = 0
+    while [i lt icons.count] [
+        int to = from
+        while [to lt str.len icons.names and [str.at icons.names, to] ne 44] [ to = to add 1 ]
+        str n = kit.temp [str.slice icons.names, from, to]
+        float ix = x add 12.0 add [i mod each] mul cell
+        float iy = y add 12.0 add [i div each] mul cell
+        if [iy add 20.0 lt y add h] [
+            kit.icon [icons.named n], [ix add 5.0], [iy add 5.0], 20.0, theme.tx
+            kit.tip_on ix, iy, 30.0, 30.0, n, null
+        ]
+        from = to add 1
+        i = i add 1
+    ]
+    = 0
+]
+
+# Text that a panel edits by itself, as the viewer does.
+fn free_text [float x, float y, float w, float h] int [
+    if [kit.click 57, x, y, w, h] [
+        writing = true
+        kit.focus_on 58
+    ]
+    if [not writing] [
+        kit.words x, y, w, h, 'Click here and type', 13.0, 400, theme.mu, 1
+        = 0
+    ]
+    kit.type_here 58, x, y, w, h
+    if [not kit.focused 58] [ writing = false ]
+    if [[str.len kit.typed] gt 0] [ canvas = own canvas, [kit.join canvas, kit.typed] ]
+    if [kit.key eq kit.key_back and [str.len canvas] gt 0] [
+        kit.use_key []
+        canvas = own canvas, [kit.temp [str.slice canvas, 0, [str.len canvas sub 1]]]
+    ]
+    if [kit.key eq kit.key_escape] [
+        kit.use_key []
+        writing = false
+        kit.focus_on 0
+    ]
+    kit.words x, y, w, h, [kit.join canvas, kit.composing], 13.0, 600, theme.tx, 1
+    = 0
+]
+
+fn say [str label, str value] int [
+    str more = str.concat log, [kit.join3 label, value, '\n']
+    sys.free log
+    log = more
+    = 0
+]
+fn write_state [] int [
+    log = own log, ''
+    say 'x ', [kit.number_text x_at, 2]
+    say 'opacity ', [kit.number_text opacity, 2]
+    say 'time ', [kit.number_text frame, 2]
+    say 'name ', name
+    say 'words ', words
+    say 'blend ', [kit.number_text blend, 0]
+    say 'font ', font
+    say 'row ', [kit.number_text row, 0]
+    say 'action ', [kit.number_text action, 0]
+    say 'answer ', [kit.number_text answer, 0]
+    say 'picked ', picked
+    say 'canvas ', canvas
+    say 'tint ', [kit.number_text tint, 0]
+    bool ok = fs.write_text 'gallery.txt', log
+    = 0
+]
+
+fn main [int argc, ptr str argv] int [
+    bool watched = argc gt 1
+    if [not rve.stage_open 'Galva controls', 1180, 760] [ = 1 ]
+    kit.start []
+    name = own null, 'Title'
+    words = own null, 'wiggle(2, 30)\ntime * 90'
+    find = own null, ''
+    font = own null, 'Inter'
+    log = own null, ''
+    picked = own null, ''
+    canvas = own null, ''
+    while [not kit.quit] [
+        kit.wait 1000
+        if [kit.fresh] [
+            kit.begin []
+            float w = kit.w
+            float h = kit.h
+            kit.icon icons.mark, 12.0, 9.0, 24.0, theme.tx
+            bar = kit.menu_bar 70, 46.0, 7.0, 28.0, 'File,Edit,Layer'
+            if [bar ge 0] [
+                fill_menu [bar add 1]
+                kit.menu_bar_show []
+            ]
+            lists 6.0, 42.0, 300.0, [h sub 48.0]
+            controls 312.0, 42.0, 380.0, [h sub 48.0]
+            icon_page 698.0, 42.0, [w sub 704.0], [h sub 48.0]
+            free_text 720.0, [h sub 80.0], [w sub 740.0], 40.0
+            if [kit.chord 'Ctrl+S'] [ action = 500 ]
+            if [kit.chord 'V'] [ action = 501 ]
+            int did = kit.menu_picked 60 add kit.menu_picked 70
+            if [did gt 0] [ action = did ]
+            did = kit.answer 80
+            if [did gt 0] [ answer = did ]
+            str file = kit.picked_file 81
+            if [file] [
+                action = 200
+                picked = own picked, file
+            ]
+            if [kit.toast_pressed 82] [ action = 300 ]
+            if [kit.chord 'F2'] [
+                if [theme.dark] [ theme.set_light [] ]
+                else [ theme.set_dark [] ]
+                kit.again []
+            ]
+            if [kit.chord 'F3'] [ kit.dialog_open 90 ]
+            if [kit.chord 'F4'] [ kit.ask 80, 'Save changes to Untitled?', 'If you do not save, the changes since the last save are lost.', 'Save', 'Do not save', false ]
+            if [kit.chord 'F5'] [ kit.open_file 81, 'Import', 'Pictures:png,jpg,svg;Projects:galva', true ]
+            if [kit.chord 'F7'] [ kit.save_file 81, 'Save project as', 'Projects:galva', 'Untitled' ]
+            if [kit.chord 'F8'] [ kit.open_folder 81, 'Where to save' ]
+            if [kit.chord 'F6'] [
+                kit.toast_with 82, 'Deleted 2 layers', 'Undo'
+                kit.problem 'The file could not be read. Is it still there?'
+            ]
+            if [kit.dialog 90, 'New composition', 440.0, 300.0] [
+                float x = kit.in_x
+                float y = kit.in_y
+                kit.label x, y, 80.0, 'Name'
+                if [kit.field 91, [x add 90.0], y, [kit.in_w sub 90.0], name, 'Name'] [ name = own name, kit.text ]
+                y = y add 44.0
+                kit.label x, y, 80.0, 'Size'
+                kit.lead = 'W'
+                x_at = kit.number 92, [x add 90.0], y, 100.0, x_at, 1.0, 16384.0, 1.0, 'px'
+                blend = kit.choice 93, [x add 198.0], y, [kit.in_w sub 198.0], blend, blends
+                if [kit.dialog_buttons 'Create', 'Cancel' eq 1] [
+                    action = 90
+                    kit.dialog_close 90
+                ]
+                kit.dialog_end []
+            ]
+            kit.finish []
+            if [watched] [ write_state [] ]
+        ]
+    ]
+    kit.stop []
+    rve.stage_close []
+    = 0
+]

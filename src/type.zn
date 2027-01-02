@@ -1,0 +1,2109 @@
+# Text layers: laying out letters with Pango, moving them with animators and
+# painting their outlines.
+#
+# The first line stands on y = 0. Text without a box lines up at x = 0: it
+# starts there, ends there or has its middle there. A box reaches from
+# -width / 2 to width / 2 and lines up inside.
+#
+# Letters are laid out at one size and scaled, so the size can be animated
+# without anything jumping.
+use './model.zn' as m
+use './value.zn' as value
+use './pix.zn' as pix
+use './outline.zn' as o
+use './raster.zn' as r
+link 'pangocairo-1.0'
+link 'pango-1.0'
+link 'gobject-2.0'
+link 'glib-2.0'
+link 'fontconfig'
+link 'cairo'
+link 'm'
+extern fn floor [float x] float
+extern fn sin [float x] float
+extern fn cos [float x] float
+extern fn atan2 [float y, float x] float
+extern fn sqrt [float x] float
+extern fn getpid [] int
+extern fn FcConfigAppFontAddDir [ptr char config, str folder] int
+extern fn g_free [ptr char memory] int
+extern fn g_object_ref [ptr char object] ptr char
+extern fn g_object_unref [ptr char object] int
+extern fn pango_cairo_font_map_new [] ptr char
+extern fn pango_font_map_create_context [ptr char map] ptr char
+extern fn pango_font_map_list_families [ptr char map, ptr char list, ptr int count] int
+extern fn pango_font_family_get_name [ptr char family] str
+extern fn pango_cairo_context_set_font_options [ptr char pango_ctx, ptr char options] int
+extern fn pango_context_set_round_glyph_positions [ptr char pango_ctx, bool on] int
+extern fn pango_context_get_metrics [ptr char pango_ctx, ptr char desc, ptr char language] ptr char
+extern fn pango_font_metrics_get_ascent [ptr char metrics] int
+extern fn pango_font_metrics_get_descent [ptr char metrics] int
+extern fn pango_font_metrics_unref [ptr char metrics] int
+extern fn pango_font_description_new [] ptr char
+extern fn pango_font_description_free [ptr char desc] int
+extern fn pango_font_description_set_family [ptr char desc, str family] int
+extern fn pango_font_description_set_absolute_size [ptr char desc, float size] int
+extern fn pango_font_description_set_weight [ptr char desc, int weight] int
+extern fn pango_font_description_set_style [ptr char desc, int style] int
+extern fn pango_layout_new [ptr char pango_ctx] ptr char
+extern fn pango_layout_set_font_description [ptr char layout, ptr char desc] int
+extern fn pango_layout_set_text [ptr char layout, str label, int length] int
+extern fn pango_layout_set_width [ptr char layout, int width] int
+extern fn pango_layout_set_wrap [ptr char layout, int wrap] int
+extern fn pango_layout_set_attributes [ptr char layout, ptr char list] int
+extern fn pango_layout_get_line_count [ptr char layout] int
+extern fn pango_layout_get_lines_readonly [ptr char layout] ptr char
+extern fn pango_layout_get_line_readonly [ptr char layout, int line] ptr char
+extern fn pango_layout_get_text [ptr char layout] str
+extern fn pango_layout_get_log_attrs_readonly [ptr char layout, ptr int count] ptr int
+extern fn pango_layout_index_to_line_x [ptr char layout, int index, int trailing, ptr int line, ptr int x] int
+extern fn pango_layout_line_x_to_index [ptr char line, int x, ptr int index, ptr int trailing] int
+extern fn pango_attr_list_new [] ptr char
+extern fn pango_attr_list_insert [ptr char list, ptr char attribute] int
+extern fn pango_attr_list_unref [ptr char list] int
+extern fn pango_attr_letter_spacing_new [int spacing] ptr char
+extern fn pango_attr_font_features_new [str features] ptr char
+extern fn pango_attr_family_new [str family] ptr char
+extern fn pango_attr_weight_new [int weight] ptr char
+extern fn pango_attr_style_new [int style] ptr char
+extern fn pango_attr_size_new_absolute [int size] ptr char
+extern fn pango_cairo_font_get_scaled_font [ptr char font] ptr char
+extern fn cairo_font_options_create [] ptr char
+extern fn cairo_font_options_destroy [ptr char options] int
+extern fn cairo_font_options_set_antialias [ptr char options, int antialias] int
+extern fn cairo_font_options_set_hint_style [ptr char options, int style] int
+extern fn cairo_font_options_set_hint_metrics [ptr char options, int metrics] int
+extern fn cairo_scaled_font_get_font_face [ptr char font] ptr char
+extern fn cairo_scaled_font_get_font_matrix [ptr char font, ptr float matrix] int
+extern fn cairo_scaled_font_get_font_options [ptr char font, ptr char options] int
+extern fn cairo_set_font_face [ptr char ctx, ptr char face] int
+extern fn cairo_set_font_matrix [ptr char ctx, ptr float matrix] int
+extern fn cairo_set_font_options [ptr char ctx, ptr char options] int
+extern fn cairo_set_matrix [ptr char ctx, ptr float matrix] int
+extern fn cairo_set_source_rgb [ptr char ctx, float r, float g, float b] int
+extern fn cairo_new_path [ptr char ctx] int
+extern fn cairo_glyph_path [ptr char ctx, ptr float glyphs, int count] int
+extern fn cairo_show_glyphs [ptr char ctx, ptr float glyphs, int count] int
+extern fn cairo_copy_path [ptr char ctx] ptr char
+extern fn cairo_path_destroy [ptr char path] int
+extern fn cairo_image_surface_create [int format, int width, int height] ptr char
+extern fn cairo_image_surface_get_data [ptr char surface] ptr int
+extern fn cairo_image_surface_get_stride [ptr char surface] int
+extern fn cairo_surface_status [ptr char surface] int
+extern fn cairo_surface_flush [ptr char surface] int
+extern fn cairo_surface_destroy [ptr char surface] int
+extern fn cairo_create [ptr char surface] ptr char
+extern fn cairo_destroy [ptr char ctx] int
+
+# The parts of Pango's and Cairo's structs that are read here.
+struct ListNode [
+    ptr char data
+    ptr char next
+]
+struct LayoutLine [
+    ptr char layout
+    int start
+    int length
+    ptr char runs
+]
+struct Run [
+    ptr char item
+    ptr char glyphs
+]
+struct RunItem [
+    int offset
+    int length
+    int chars
+    ptr char shaper
+    ptr char language
+    ptr char font
+]
+struct RunGlyphs [
+    int count
+    # Five ints each: number, width, x and y offset, flags.
+    ptr int list
+    ptr int clusters
+]
+struct RunLook [
+    ptr char kind
+    # The bytes it is for, up to `end`.
+    int start
+    int end
+]
+struct DrawnPath [
+    int status
+    ptr float data
+    int count
+]
+
+# Pixels an em while laying out, and Pango's units in them.
+float layout_size = 64.0
+float em = 65536.0
+# Pixels an em while reading outlines.
+float book_size = 1024.0
+
+# All in ems, x from the start of its line.
+struct Glyph [
+    int drawn
+    float x
+    float y
+    float wide
+    # The middle of all glyphs that belong together, and which those are.
+    float middle
+    int cluster
+    int line
+    int letter
+    int word
+    int mix
+]
+
+struct Lay [
+    bool used
+    int age
+    # What it was made from.
+    str words
+    str family
+    int weight
+    bool italic
+    float tracking
+    float wrap
+    bool loose
+    int mixes
+    ptr float marks
+    str names
+    # What came out.
+    ptr char layout
+    float ascent
+    float descent
+    int count
+    ptr Glyph glyphs
+    int lines
+    ptr float widths
+    # How many line heights each line is below the first, and how large its
+    # letters are.
+    ptr float drops
+    ptr float tall
+    int letters
+    int total_words
+]
+
+# A glyph of a font as an outline in ems, contours first to last of `book`.
+struct Drawn [
+    int font
+    int number
+    int first
+    int last
+    bool color
+    # Its outside alone, for strokes; -1 until it is needed.
+    int rim_first
+    int rim_last
+    float x0
+    float y0
+    float x1
+    float y1
+]
+
+pub float bx0 = 0.0
+pub float by0 = 0.0
+pub float bx1 = 0.0
+pub float by1 = 0.0
+
+ptr char map = null
+ptr char context = null
+# The process that made it. Pango finds fonts in a thread of its own, which a
+# forked process does not have, so every process makes its own font map.
+int owner = 0
+ptr char pen = null
+ptr float face_matrix = null
+ptr float one_glyph = null
+ptr int pair = null
+ptr int x_found = null
+
+ptr Lay lays = null
+int lay_room = 12
+int clock_now = 0
+
+ptr ptr char fonts = null
+int font_count = 0
+int font_room = 256
+ptr o.Shape book = null
+ptr Drawn drawn = null
+int drawn_count = 0
+int drawn_room = 0
+ptr int slots = null
+int slot_count = 0
+
+# Letters that follow each other and look alike: from one to before another.
+# Together they cover the whole text; without styles there is one.
+struct Mix [
+    int from
+    int to
+    # The font of the text when there is none.
+    str family
+    int weight
+    bool italic
+    float grown
+    float tracking
+    float lead
+    float shift
+    bool filled
+    arr float 4 fill
+    float line_width
+    arr float 4 line
+]
+ptr Mix mixes = null
+int mix_count = 0
+int mix_room = 0
+ptr str mix_names = null
+int mix_name_count = 0
+int mix_name_room = 0
+# All of them that changes where letters are, to compare.
+ptr float marks_now = null
+str names_now = ''
+
+# For painting.
+ptr float work = null
+ptr float moved = null
+ptr o.Shape shape = null
+ptr r.Paint paint = null
+
+# Fonts.
+
+# Makes the fonts in a folder, and below it, usable. Call it before anything
+# else here; without it only installed fonts are found.
+pub fn init [str folder] int [
+    if [folder] [ if [str.len folder gt 0] [ FcConfigAppFontAddDir null, folder ] ]
+    if [context] [ if [owner eq getpid []] [ close [] ] ]
+    = 0
+]
+
+fn open [] int [
+    if [context] [
+        if [owner eq getpid []] [ = 0 ]
+        abandon []
+    ]
+    owner = getpid []
+    map = pango_cairo_font_map_new []
+    context = pango_font_map_create_context map
+    ptr char options = cairo_font_options_create []
+    cairo_font_options_set_antialias options, 2
+    cairo_font_options_set_hint_style options, 1
+    cairo_font_options_set_hint_metrics options, 1
+    pango_cairo_context_set_font_options context, options
+    pango_context_set_round_glyph_positions context, false
+    cairo_font_options_destroy options
+    ptr char surface = cairo_image_surface_create 0, 1, 1
+    pen = cairo_create surface
+    cairo_surface_destroy surface
+    if [not lays] [
+        lays = sys.alloc lay_room
+        int i = 0
+        while [i lt lay_room] [
+            lays[i].used = false
+            lays[i].age = 0
+            i = i add 1
+        ]
+        fonts = sys.alloc font_room
+        book = o.make []
+        shape = o.make []
+        face_matrix = sys.alloc 6
+        one_glyph = sys.alloc 3
+        pair = sys.alloc 4
+        x_found = sys.alloc 1
+        work = sys.alloc 6
+        moved = sys.alloc 6
+        paint = sys.alloc 1
+    ]
+    = 0
+]
+
+# What another process made is left alone, its locks may be held for ever.
+fn abandon [] int [
+    int i = 0
+    while [i lt lay_room] [
+        lays[i].used = false
+        lays[i].age = 0
+        i = i add 1
+    ]
+    i = 0
+    while [i lt slot_count] [
+        slots[i] = 0 sub 1
+        i = i add 1
+    ]
+    font_count = 0
+    drawn_count = 0
+    o.clear book
+    context = null
+    = 0
+]
+
+fn close [] int [
+    forget []
+    cairo_destroy pen
+    g_object_unref context
+    g_object_unref map
+    context = null
+    = 0
+]
+
+# Drops every layout, font and outline that is kept.
+fn forget [] int [
+    int i = 0
+    while [i lt lay_room] [
+        drop_lay i
+        i = i add 1
+    ]
+    i = 0
+    while [i lt font_count] [
+        g_object_unref fonts[i]
+        i = i add 1
+    ]
+    font_count = 0
+    drawn_count = 0
+    o.clear book
+    i = 0
+    while [i lt slot_count] [
+        slots[i] = 0 sub 1
+        i = i add 1
+    ]
+    = 0
+]
+
+pub int family_count = 0
+ptr str family_names = null
+str family_text = null
+
+# One installed family, sorted by name. Belongs to this file.
+pub fn family [int i] str [
+    if [i lt 0 or i ge family_count] [ = '' ]
+    = family_names[i]
+]
+
+# All of them, one a line. Belongs to this file.
+pub fn families [] str [
+    if [not family_names] [
+        open []
+        list_families []
+    ]
+    if [not family_text] [
+        int size = 1
+        int i = 0
+        while [i lt family_count] [
+            size = size add [str.len family_names[i]] add 1
+            i = i add 1
+        ]
+        bytes all = bytes.alloc size
+        int at = 0
+        i = 0
+        while [i lt family_count] [
+            str name = family_names[i]
+            int long = str.len name
+            int k = 0
+            while [k lt long] [
+                bytes.set all, at, [str.at name, k]
+                at = at add 1
+                k = k add 1
+            ]
+            i = i add 1
+            if [i lt family_count] [
+                bytes.set all, at, 10
+                at = at add 1
+            ]
+        ]
+        bytes part = bytes.slice all, 0, at
+        family_text = bytes.to_str part
+        bytes.free part
+        bytes.free all
+    ]
+    = family_text
+]
+
+fn small [int c] int [
+    if [c ge 65 and c le 90] [ = c add 32 ]
+    = c
+]
+fn comes_before [str a, str b] bool [
+    int n = str.len a
+    int k = str.len b
+    int i = 0
+    while [i lt n and i lt k] [
+        int x = small [[str.at a, i] band 255]
+        int y = small [[str.at b, i] band 255]
+        if [x ne y] [ = x lt y ]
+        i = i add 1
+    ]
+    = n lt k
+]
+
+fn list_families [] int [
+    if [family_names] [
+        int i = 0
+        while [i lt family_count] [
+            sys.free family_names[i]
+            i = i add 1
+        ]
+        sys.free family_names
+        if [family_text] [ sys.free family_text ]
+        family_text = null
+    ]
+    ptr ptr char found = sys.alloc 1
+    pango_font_map_list_families map, [found as ptr char], pair
+    ptr ptr char list = found[0] as ptr ptr char
+    int n = pair[0]
+    family_names = sys.alloc [n add 1]
+    family_count = 0
+    int i = 0
+    while [i lt n] [
+        str name = pango_font_family_get_name list[i]
+        i = i add 1
+        if [str.eq name, 'Inter'] [ continue ]
+        if [str.eq name, 'Inter Variable'] [ name = 'Inter' ]
+        int at = family_count
+        while [at gt 0] [
+            if [not comes_before name, family_names[at sub 1]] [ break ]
+            family_names[at] = family_names[at sub 1]
+            at = at sub 1
+        ]
+        family_names[at] = m.own name
+        family_count = family_count add 1
+    ]
+    g_free found[0]
+    sys.free found
+    = family_count
+]
+
+# Glyphs.
+
+fn font_slot [ptr char font] int [
+    int i = 0
+    while [i lt font_count] [
+        if [fonts[i] eq font] [ = i ]
+        i = i add 1
+    ]
+    if [font_count eq font_room] [
+        font_room = font_room mul 2
+        fonts = sys.realloc fonts, font_room
+    ]
+    fonts[font_count] = g_object_ref font
+    font_count = font_count add 1
+    = font_count sub 1
+]
+
+fn slot_of [int font, int number] int [
+    int h = number mul 65599 add [font mul 668265263]
+    h = h bxor [h shr 15]
+    h = h band [slot_count sub 1]
+    while [slots[h] ge 0] [
+        int d = slots[h]
+        if [drawn[d].font eq font and drawn[d].number eq number] [ break ]
+        h = [h add 1] band [slot_count sub 1]
+    ]
+    = h
+]
+
+fn more_slots [] int [
+    if [slots] [ sys.free slots ]
+    slot_count = slot_count mul 2
+    if [slot_count eq 0] [ slot_count = 2048 ]
+    slots = sys.alloc slot_count
+    int i = 0
+    while [i lt slot_count] [
+        slots[i] = 0 sub 1
+        i = i add 1
+    ]
+    i = 0
+    while [i lt drawn_count] [
+        int at = slot_of drawn[i].font, drawn[i].number
+        slots[at] = i
+        i = i add 1
+    ]
+    = 0
+]
+
+# Sets the font of a Cairo context to `size` pixels an em.
+fn hold [ptr char ctx, int font, float pixels] bool [
+    ptr char scaled = pango_cairo_font_get_scaled_font fonts[font]
+    if [not scaled] [ = false ]
+    ptr char options = cairo_font_options_create []
+    cairo_scaled_font_get_font_options scaled, options
+    cairo_font_options_set_hint_style options, 1
+    cairo_font_options_set_antialias options, 2
+    cairo_scaled_font_get_font_matrix scaled, face_matrix
+    int i = 0
+    while [i lt 4] [
+        face_matrix[i] = face_matrix[i] mul pixels div layout_size
+        i = i add 1
+    ]
+    face_matrix[4] = 0.0
+    face_matrix[5] = 0.0
+    cairo_set_font_face ctx, [cairo_scaled_font_get_font_face scaled]
+    cairo_set_font_matrix ctx, face_matrix
+    cairo_set_font_options ctx, options
+    cairo_font_options_destroy options
+    = true
+]
+
+fn set_glyph [int number] int [
+    ptr int id = one_glyph as ptr int
+    id[0] = number
+    id[1] = 0
+    one_glyph[1] = 0.0
+    one_glyph[2] = 0.0
+    = 0
+]
+
+float book_scale = 1.0
+fn book_corner [float x, float y] int [ = o.point book, [x mul book_scale], [y mul book_scale], 0.0, 0.0, 0.0, 0.0 ]
+
+# The outline of a glyph, kept from its first use on. A font of a style has its
+# size, `grown`, in it, so its outlines come in ems of the text all the same.
+fn draw_glyph [int font, int number, bool color, float grown] int [
+    if [drawn_count mul 2 ge slot_count] [ more_slots [] ]
+    int slot = slot_of font, number
+    if [slots[slot] ge 0] [ = slots[slot] ]
+    if [drawn_count eq drawn_room] [
+        drawn_room = drawn_room mul 2 add 512
+        if [drawn] [ drawn = sys.realloc drawn, drawn_room ]
+        else [ drawn = sys.alloc drawn_room ]
+    ]
+    int me = drawn_count
+    drawn_count = drawn_count add 1
+    slots[slot] = me
+    drawn[me] = Drawn [font, number, book.count, book.count, color, [0 sub 1], [0 sub 1], 0.0, 0.0, 0.0, 0.0]
+    if [color] [
+        # A square around it is enough: these come as finished pictures.
+        drawn[me].x0 = 0.0 sub [0.1 mul grown]
+        drawn[me].y0 = 0.0 sub [1.1 mul grown]
+        drawn[me].x1 = 1.4 mul grown
+        drawn[me].y1 = 0.35 mul grown
+        = me
+    ]
+    if [number ge 268435456] [
+        # No font knows this character: an empty box.
+        book_scale = grown
+        o.begin book, true
+        book_corner 0.08, 0.0
+        book_corner 0.08, [0.0 sub 0.7]
+        book_corner 0.5, [0.0 sub 0.7]
+        book_corner 0.5, 0.0
+        o.begin book, true
+        book_corner 0.13, [0.0 sub 0.05]
+        book_corner 0.45, [0.0 sub 0.05]
+        book_corner 0.45, [0.0 sub 0.65]
+        book_corner 0.13, [0.0 sub 0.65]
+    ] else [
+        if [hold pen, font, book_size] [
+            set_glyph number
+            cairo_new_path pen
+            cairo_glyph_path pen, one_glyph, 1
+            ptr char path = cairo_copy_path pen
+            read_path [path as ptr DrawnPath]
+            cairo_path_destroy path
+            cairo_new_path pen
+        ]
+    ]
+    drawn[me].last = book.count
+    o.identity work
+    o.no_bounds []
+    o.bound_fill book, work, drawn[me].first, drawn[me].last
+    if [o.has_bounds []] [
+        drawn[me].x0 = o.left
+        drawn[me].y0 = o.top
+        drawn[me].x1 = o.right
+        drawn[me].y1 = o.bottom
+    ]
+    = me
+]
+
+# Letters of variable fonts are made of overlapping parts, which a stroke would
+# show.
+fn need_rim [int d] int [
+    if [drawn[d].rim_first ge 0] [ = 0 ]
+    drawn[d].rim_first = drawn[d].first
+    drawn[d].rim_last = drawn[d].last
+    if [not rim] [
+        rim = o.make []
+        rough = o.make []
+    ]
+    o.clear rough
+    o.append_part rough, book, null, drawn[d].first, drawn[d].last
+    if [o.untangle rim, rough, 0.0002] [
+        drawn[d].rim_first = book.count
+        o.append book, rim, null
+        drawn[d].rim_last = book.count
+    ]
+    = 0
+]
+ptr o.Shape rim = null
+ptr o.Shape rough = null
+
+fn read_path [ptr DrawnPath found] int [
+    if [found.status ne 0] [ = 0 ]
+    ptr float d = found.data
+    ptr int head = found.data as ptr int
+    float k = 1.0 div book_size
+    int i = 0
+    int n = found.count
+    # A contour is started by its first line or curve.
+    bool waiting = false
+    float x = 0.0
+    float y = 0.0
+    while [i lt n] [
+        int kind = head[i mul 4]
+        int long = head[i mul 4 add 1]
+        int at = [i add 1] mul 2
+        if [long lt 1] [ break ]
+        if [kind eq 1 or kind eq 2] [
+            if [waiting] [
+                o.begin book, true
+                book_corner x, y
+                waiting = false
+            ]
+        ]
+        if [kind eq 0] [ waiting = true ]
+        if [kind eq 0 or kind eq 1] [
+            x = d[at] mul k
+            y = d[at add 1] mul k
+            if [kind eq 1] [ book_corner x, y ]
+        ]
+        if [kind eq 2] [
+            int last = [book.n sub 1] mul 6
+            book.d[last add 4] = d[at] mul k sub book.d[last]
+            book.d[last add 5] = d[at add 1] mul k sub book.d[last add 1]
+            x = d[at add 4] mul k
+            y = d[at add 5] mul k
+            o.point book, x, y, [d[at add 2] mul k sub x], [d[at add 3] mul k sub y], 0.0, 0.0
+        ]
+        i = i add long
+    ]
+    = 0
+]
+
+# Layouts.
+
+fn drop_lay [int i] int [
+    if [not lays[i].used] [ = 0 ]
+    sys.free lays[i].words
+    sys.free lays[i].family
+    g_object_unref lays[i].layout
+    sys.free lays[i].glyphs
+    sys.free lays[i].widths
+    sys.free lays[i].drops
+    sys.free lays[i].tall
+    if [lays[i].marks] [ sys.free lays[i].marks ]
+    lays[i].marks = null
+    sys.free lays[i].names
+    lays[i].used = false
+    lays[i].age = 0
+    = 0
+]
+
+# Are the styles the same that this layout was made with?
+fn same_mixes [int i] bool [
+    if [lays[i].mixes ne mix_count] [ = false ]
+    if [mix_count lt 2] [ = true ]
+    int k = mix_count mul 7 sub 1
+    while [k ge 0] [
+        if [lays[i].marks[k] ne marks_now[k]] [ = false ]
+        k = k sub 1
+    ]
+    = str.eq lays[i].names, names_now
+]
+fn keep_mixes [int i] int [
+    lays[i].mixes = mix_count
+    lays[i].names = m.own names_now
+    lays[i].marks = null
+    if [mix_count lt 2] [ = 0 ]
+    int n = mix_count mul 7
+    lays[i].marks = sys.alloc n
+    int k = 0
+    while [k lt n] [
+        lays[i].marks[k] = marks_now[k]
+        k = k add 1
+    ]
+    = 0
+]
+
+fn for_bytes [ptr char list, ptr char look, int start, int end] int [
+    ptr RunLook at = look as ptr RunLook
+    at.start = start
+    at.end = end
+    = pango_attr_list_insert list, look
+]
+# Tells Pango how each piece of the text looks.
+fn dress_layout [int i, str name, bool loose] int [
+    ptr char layout = lays[i].layout
+    str words = pango_layout_get_text layout
+    int long = str.len words
+    number_letters layout, words
+    ptr char list = pango_attr_list_new []
+    bool spaced = loose
+    int byte = 0
+    int k = 0
+    while [k lt mix_count] [
+        int start = byte
+        while [byte lt long and [letter_at[byte] lt mixes[k].to]] [ byte = byte add 1 ]
+        if [k eq mix_count sub 1] [ byte = long ]
+        if [byte gt start] [
+            if [mixes[k].family] [
+                str family = mixes[k].family
+                if [str.eq family, 'Inter'] [ family = 'Inter Variable,Inter' ]
+                for_bytes list, [pango_attr_family_new family], start, byte
+            ]
+            for_bytes list, [pango_attr_weight_new mixes[k].weight], start, byte
+            for_bytes list, [pango_attr_style_new [mixes[k].italic as int mul 2]], start, byte
+            if [mixes[k].grown ne 1.0] [ for_bytes list, [pango_attr_size_new_absolute [[mixes[k].grown mul em] as int]], start, byte ]
+            if [mixes[k].tracking ne 0.0] [
+                spaced = true
+                int spacing = [mixes[k].tracking mul mixes[k].grown mul em div 1000.0] as int
+                for_bytes list, [pango_attr_letter_spacing_new spacing], start, byte
+            ]
+        ]
+        k = k add 1
+    ]
+    if [spaced] [ pango_attr_list_insert list, [pango_attr_font_features_new 'liga=0, clig=0, dlig=0'] ]
+    pango_layout_set_attributes layout, list
+    pango_attr_list_unref list
+    = 0
+]
+
+# The piece a letter is in.
+fn mix_of [int letter] int [
+    int lo = 0
+    int hi = mix_count sub 1
+    while [lo lt hi] [
+        int mid = [lo add hi add 1] div 2
+        if [mixes[mid].from le letter] [ lo = mid ] else [ hi = mid sub 1 ]
+    ]
+    = lo
+]
+
+# The layout for these settings and `mixes`; the last few are kept. `wrap` is in ems, 0 for
+# none. `loose` keeps letters apart that would join into one sign.
+fn lay_out [str words, str name, int weight, bool italic, float tracking, float wrap, bool loose] int [
+    if [not words] [ words = '' ]
+    if [not name] [ name = '' ]
+    clock_now = clock_now add 1
+    int oldest = 0
+    int i = 0
+    while [i lt lay_room] [
+        if [lays[i].used] [
+            if [lays[i].weight eq weight and lays[i].italic eq italic and lays[i].tracking eq tracking and lays[i].wrap eq wrap and lays[i].loose eq loose] [
+                if [[str.eq lays[i].words, words] and [str.eq lays[i].family, name] and [same_mixes i]] [
+                    lays[i].age = clock_now
+                    = i
+                ]
+            ]
+        ]
+        if [lays[i].age lt lays[oldest].age] [ oldest = i ]
+        i = i add 1
+    ]
+    i = oldest
+    drop_lay i
+    if [font_count gt 200 or drawn_count gt 30000] [ forget [] ]
+    ptr char desc = pango_font_description_new []
+    # The font that comes with Galva goes by a longer name.
+    if [str.eq name, 'Inter'] [ pango_font_description_set_family desc, 'Inter Variable,Inter' ]
+    else [ pango_font_description_set_family desc, name ]
+    pango_font_description_set_weight desc, weight
+    if [italic] [ pango_font_description_set_style desc, 2 ]
+    pango_font_description_set_absolute_size desc, em
+    ptr char layout = pango_layout_new context
+    pango_layout_set_font_description layout, desc
+    pango_layout_set_text layout, words, [str.len words]
+    if [wrap gt 0.0 and wrap lt 16000.0] [
+        int wide = [wrap mul em add 1.0] as int
+        pango_layout_set_wrap layout, 2
+        pango_layout_set_width layout, wide
+    ]
+    lays[i].layout = layout
+    if [mix_count gt 1] [ dress_layout i, name, loose ]
+    else [ if [tracking ne 0.0 or loose] [
+        ptr char list = pango_attr_list_new []
+        int spacing = [tracking mul em div 1000.0] as int
+        if [tracking ne 0.0] [ pango_attr_list_insert list, [pango_attr_letter_spacing_new spacing] ]
+        pango_attr_list_insert list, [pango_attr_font_features_new 'liga=0, clig=0, dlig=0']
+        pango_layout_set_attributes layout, list
+        pango_attr_list_unref list
+    ] ]
+    keep_mixes i
+    lays[i].used = true
+    lays[i].age = clock_now
+    lays[i].words = m.own words
+    lays[i].family = m.own name
+    lays[i].weight = weight
+    lays[i].italic = italic
+    lays[i].tracking = tracking
+    lays[i].wrap = wrap
+    lays[i].loose = loose
+    ptr char metrics = pango_context_get_metrics context, desc, null
+    lays[i].ascent = [pango_font_metrics_get_ascent metrics] div em
+    lays[i].descent = [pango_font_metrics_get_descent metrics] div em
+    pango_font_metrics_unref metrics
+    pango_font_description_free desc
+    = read_layout i
+]
+
+# Which letter and which word every byte belongs to.
+ptr int letter_at = null
+ptr int word_at = null
+int at_room = 0
+
+int letters_found = 0
+int words_found = 0
+fn number_letters [ptr char layout, str words] int [
+    int n = str.len words
+    if [n add 1 gt at_room] [
+        if [letter_at] [
+            sys.free letter_at
+            sys.free word_at
+        ]
+        at_room = n mul 2 add 64
+        letter_at = sys.alloc at_room
+        word_at = sys.alloc at_room
+    ]
+    ptr int marks = pango_layout_get_log_attrs_readonly layout, pair
+    int chars = pair[0]
+    int letter = 0 sub 1
+    int word = 0 sub 1
+    bool between = true
+    int char_at = 0 sub 1
+    int k = 0
+    while [k lt n] [
+        int c = [str.at words, k] band 255
+        # Bytes that continue a character keep its numbers.
+        if [[c band 192] ne 128] [
+            char_at = char_at add 1
+            int mark = 16
+            if [char_at lt chars] [ mark = marks[char_at] ]
+            bool line_end = c eq 10 or c eq 13
+            # Bits of PangoLogAttr: 8 is white space, 16 a place for the caret.
+            if [[mark band 16] ne 0 and not line_end] [ letter = letter add 1 ]
+            bool white = [mark band 8] ne 0 or line_end
+            if [between and not white] [ word = word add 1 ]
+            between = white
+        ]
+        letter_at[k] = m.high letter, 0
+        word_at[k] = m.high word, 0
+        k = k add 1
+    ]
+    letter_at[n] = m.high letter, 0
+    word_at[n] = m.high word, 0
+    letters_found = letter add 1
+    words_found = word add 1
+    = 0
+]
+
+# How many letters of a text begin before a byte. Ends of lines are none.
+pub fn letters_before [str words, int byte] int [
+    open []
+    ptr char layout = pango_layout_new context
+    pango_layout_set_text layout, words, [str.len words]
+    str text = pango_layout_get_text layout
+    number_letters layout, text
+    int n = 0
+    if [byte ge str.len text] [ n = letters_found ]
+    else [
+        int k = 0
+        while [k lt byte] [
+            if [[str.at text, k] ne 10 and [str.at text, k] ne 13] [ n = letter_at[byte sub 1] add 1 ]
+            k = k add 1
+        ]
+    ]
+    g_object_unref layout
+    = n
+]
+
+fn read_layout [int i] int [
+    int lines = pango_layout_get_line_count lays[i].layout
+    # Pango replaces what is not proper text, so ask it for the words.
+    str words = pango_layout_get_text lays[i].layout
+    int long = str.len words
+    number_letters lays[i].layout, words
+    lays[i].letters = letters_found
+    lays[i].total_words = words_found
+    lays[i].lines = lines
+    lays[i].widths = sys.alloc [lines add 1]
+    lays[i].widths[0] = 0.0
+    lays[i].drops = sys.alloc [lines add 1]
+    lays[i].tall = sys.alloc [lines add 1]
+    lays[i].drops[0] = 0.0
+    lays[i].tall[0] = 1.0
+    float drop = 0.0
+    int room = long add 16
+    lays[i].glyphs = sys.alloc room
+    int n = 0
+    int line = 0
+    ptr ListNode node = [pango_layout_get_lines_readonly lays[i].layout] as ptr ListNode
+    while [line lt lines] [
+        if [not node] [ break ]
+        ptr LayoutLine row = node.data as ptr LayoutLine
+        float x = 0.0
+        ptr ListNode run_node = row.runs as ptr ListNode
+        # The largest letters of a line say how far it is from the one above.
+        float lead = 0.0
+        float tall = 0.0
+        if [not run_node] [
+            int here = mix_of letter_at[m.low long, row.start]
+            lead = mixes[here].grown mul mixes[here].lead
+            tall = mixes[here].grown
+        ]
+        while [run_node] [
+            ptr Run run = run_node.data as ptr Run
+            ptr RunItem item = run.item as ptr RunItem
+            ptr RunGlyphs signs = run.glyphs as ptr RunGlyphs
+            ptr int list = signs.list
+            ptr int clusters = signs.clusters
+            int offset = item.offset
+            int font = 0 sub 1
+            if [item.font] [ font = font_slot item.font ]
+            int count = signs.count
+            int g = 0
+            while [g lt count] [
+                # Everything of one cluster turns about one middle.
+                int end = g
+                float wide = 0.0
+                while [end lt count] [
+                    if [clusters[end] ne clusters[g]] [ break ]
+                    wide = wide add [list[end mul 5 add 1] div em]
+                    end = end add 1
+                ]
+                int byte = m.low long, [offset add clusters[g]]
+                int mix = mix_of letter_at[byte]
+                float grown = mixes[mix].grown
+                tall = o.most tall, grown
+                lead = o.most lead, [grown mul mixes[mix].lead]
+                float middle = x add [wide div 2.0]
+                int cluster = n
+                while [g lt end] [
+                    int number = list[g mul 5]
+                    float step = list[g mul 5 add 1] div em
+                    if [font ge 0 and number ne 268435455] [
+                        if [n eq room] [
+                            room = room mul 2
+                            lays[i].glyphs = sys.realloc lays[i].glyphs, room
+                        ]
+                        bool color = [list[g mul 5 add 4] band 2] ne 0
+                        int d = draw_glyph font, number, color, grown
+                        float gx = x add [list[g mul 5 add 2] div em]
+                        float gy = list[g mul 5 add 3] div em sub mixes[mix].shift
+                        int letter = letter_at[byte]
+                        int word = word_at[byte]
+                        lays[i].glyphs[n] = Glyph [d, gx, gy, step, middle, cluster, line, letter, word, mix]
+                        n = n add 1
+                    ]
+                    x = x add step
+                    g = g add 1
+                ]
+            ]
+            run_node = run_node.next as ptr ListNode
+        ]
+        lays[i].widths[line] = x
+        if [line gt 0] [ drop = drop add lead ]
+        lays[i].drops[line] = drop
+        lays[i].tall[line] = tall
+        line = line add 1
+        node = node.next as ptr ListNode
+    ]
+    lays[i].count = n
+    = i
+]
+
+# What a text layer looks like at a time.
+int rl = 0
+int rp = 0
+float rt = 0.0
+int now = 0
+float size = 0.0
+float leading = 0.0
+float box_width = 0.0
+int align = 0
+bool moving = false
+
+fn num [str key] float [ = value.of rl, rp, key, rt ]
+fn whole [str key] int [
+    float v = num key
+    = [floor [v add 0.5]] as int
+]
+fn read [str key] int [ = value.at [m.prop rl, rp, key], rt ]
+
+fn fetch [int l, float t] bool [
+    rl = l
+    rp = 0 sub 1
+    rt = t
+    if [[m.prop l, rp, 'source'] lt 0] [ = false ]
+    open []
+    size = num 'size'
+    leading = [num 'leading'] div 100.0
+    box_width = num 'box'
+    align = whole 'align'
+    circle = num 'circle'
+    around = num 'around'
+    find_way []
+    int weight = [whole 'weight'] mul 100 add 100
+    bool italic = [num 'italic'] gt 0.5
+    float tracking = num 'tracking'
+    if [not [size gt 0.0001]] [ = false ]
+    moving = false
+    bool loose = false
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        if [[m.part_space part] eq animator_space and m.parts[part].on] [
+            moving = true
+            rp = part
+            if [[whole 'by'] eq 0] [ loose = true ]
+        ]
+        i = i add 1
+    ]
+    rp = 0 sub 1
+    gather weight, italic, tracking
+    # Words are only valid until the next value is read.
+    read 'font'
+    str name = m.own value.words
+    read 'source'
+    str words = value.words
+    now = lay_out words, name, weight, italic, tracking, [box_width div size], loose
+    sys.free name
+    if [on_way] [ lay_along [] ]
+    = true
+]
+
+# Which pieces the text has, from its styles. `family`, `weight` and the others
+# are those of the text.
+fn gather [int weight, bool italic, float tracking] int [
+    int i = 0
+    while [i lt mix_name_count] [
+        sys.free mix_names[i]
+        i = i add 1
+    ]
+    mix_name_count = 0
+    int styles = 0
+    i = 0
+    while [i lt m.layers[rl].parts] [
+        if [is_style m.layers[rl].part[i]] [ styles = styles add 1 ]
+        i = i add 1
+    ]
+    if [styles mul 2 add 2 gt mix_room] [
+        if [mixes] [
+            sys.free mixes
+            sys.free marks_now
+            sys.free cuts
+        ]
+        mix_room = styles mul 4 add 8
+        mixes = sys.alloc mix_room
+        marks_now = sys.alloc [mix_room mul 7]
+        cuts = sys.alloc mix_room
+    ]
+    if [styles gt mix_name_room] [
+        if [mix_names] [ sys.free mix_names ]
+        mix_name_room = styles mul 2
+        mix_names = sys.alloc mix_name_room
+    ]
+    rp = 0 sub 1
+    bool filled = [num 'fill_on'] gt 0.5
+    float wide = 0.0
+    if [[num 'stroke_on'] gt 0.5] [ wide = num 'stroke_width' ]
+    read 'stroke'
+    arr float 4 line = [value.r0, value.r1, value.r2, value.r3]
+    read 'fill'
+    Mix plain = Mix [0, 1000000000, null, weight, italic, 1.0, tracking, 1.0, 0.0, filled, [value.r0, value.r1, value.r2, value.r3], wide, [line[0], line[1], line[2], line[3]]]
+    mixes[0] = plain
+    mix_count = 1
+    if [styles eq 0] [ = 0 ]
+    # Where one begins or ends, in order.
+    cuts[0] = 0
+    i = 0
+    while [i lt m.layers[rl].parts] [
+        int part = m.layers[rl].part[i]
+        i = i add 1
+        if [not [is_style part]] [ continue ]
+        rp = part
+        int from = [whole 'from'] sub 1
+        int to = whole 'to'
+        if [to le from] [ continue ]
+        cut_at from
+        cut_at to
+    ]
+    i = 0
+    while [i lt mix_count] [
+        mixes[i] = plain
+        mixes[i].from = cuts[i]
+        if [i add 1 lt mix_count] [ mixes[i].to = cuts[i add 1] ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt m.layers[rl].parts] [
+        rp = m.layers[rl].part[i]
+        if [is_style rp] [ add_style weight ]
+        i = i add 1
+    ]
+    # What there is to compare.
+    str names = m.own ''
+    i = 0
+    while [i lt mix_count] [
+        ptr float to = marks_now
+        int at = i mul 7
+        to[at] = mixes[i].from mul 1.0
+        to[at add 1] = mixes[i].weight mul 1.0
+        to[at add 2] = [mixes[i].italic as int] mul 1.0
+        to[at add 3] = mixes[i].grown
+        to[at add 4] = mixes[i].tracking
+        to[at add 5] = mixes[i].lead
+        to[at add 6] = mixes[i].shift
+        str more = ''
+        if [mixes[i].family] [ more = mixes[i].family ]
+        str line_end = str.concat more, '|'
+        str longer = str.concat names, line_end
+        sys.free line_end
+        sys.free names
+        names = longer
+        i = i add 1
+    ]
+    if [names_kept] [ sys.free names_now ]
+    names_now = names
+    names_kept = true
+    rp = 0 sub 1
+    = 0
+]
+bool names_kept = false
+ptr int cuts = null
+fn is_style [int part] bool [ = [m.part_space part] eq style_space and m.parts[part].on ]
+fn cut_at [int letter] int [
+    if [letter le 0] [ = 0 ]
+    int k = mix_count
+    while [k gt 0] [
+        if [cuts[k sub 1] le letter] [ break ]
+        k = k sub 1
+    ]
+    if [cuts[k sub 1] eq letter] [ = 0 ]
+    int j = mix_count
+    while [j gt k] [
+        cuts[j] = cuts[j sub 1]
+        j = j sub 1
+    ]
+    cuts[k] = letter
+    mix_count = mix_count add 1
+    = 0
+]
+# What the style that is being read changes.
+fn add_style [int weight] int [
+    int from = m.high 0, [[whole 'from'] sub 1]
+    int to = whole 'to'
+    if [to le from] [ = 0 ]
+    int heavy = whole 'weight'
+    int lean = whole 'italic'
+    float grown = [o.within [num 'size'], 1.0, 10000.0] div 100.0
+    float tracking = num 'tracking'
+    float lead = [num 'leading'] div 100.0
+    float shift = [num 'shift'] div 100.0
+    int fill_how = whole 'fill_on'
+    int line_how = whole 'stroke_on'
+    float wide = num 'stroke_width'
+    read 'stroke'
+    arr float 4 line = [value.r0, value.r1, value.r2, value.r3]
+    read 'fill'
+    arr float 4 fill = [value.r0, value.r1, value.r2, value.r3]
+    str family = null
+    read 'font'
+    if [value.words] [
+        if [[str.len value.words] gt 0] [
+            family = m.own value.words
+            mix_names[mix_name_count] = family
+            mix_name_count = mix_name_count add 1
+        ]
+    ]
+    int i = 0
+    while [i lt mix_count] [
+        if [mixes[i].from ge from and mixes[i].from lt to] [
+            if [family] [ mixes[i].family = family ]
+            if [heavy gt 0] [ mixes[i].weight = heavy mul 100 ]
+            if [lean gt 0] [ mixes[i].italic = lean eq 2 ]
+            mixes[i].grown = mixes[i].grown mul grown
+            mixes[i].tracking = mixes[i].tracking add tracking
+            mixes[i].lead = mixes[i].lead mul lead
+            mixes[i].shift = mixes[i].shift add shift
+            if [fill_how gt 0] [ mixes[i].filled = fill_how eq 2 ]
+            if [line_how eq 1] [ mixes[i].line_width = 0.0 ]
+            if [line_how eq 2] [ mixes[i].line_width = wide ]
+            int k = 0
+            while [k lt 4] [
+                if [fill_how eq 2] [ mixes[i].fill[k] = fill[k] ]
+                if [line_how eq 2] [ mixes[i].line[k] = line[k] ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# As in catalog.zn; plain numbers keep this file independent of it.
+int animator_space = 4
+int style_space = 6
+int mask_space = 3
+
+# Where a line starts, in the units of the layer.
+fn line_start [int line] float [
+    float wide = lays[now].widths[line] mul size
+    float room = 0.0
+    if [box_width gt 0.0] [ room = box_width ]
+    if [align eq 0] [ = 0.0 sub [room div 2.0] ]
+    if [align eq 2] [ = room div 2.0 sub wide ]
+    = 0.0 sub [wide div 2.0]
+]
+
+# Animators.
+
+# What they add up to for one glyph.
+struct Look [
+    float x
+    float y
+    float sx
+    float sy
+    float angle
+    float skew
+    float opacity
+    float tracking
+    float blur
+    arr float 4 fill
+]
+ptr Look looks = null
+int look_room = 0
+# How much every unit is affected, and the order they take turns in.
+ptr float amounts = null
+ptr int turns = null
+int unit_room = 0
+
+fn clip [float x] float [ = o.within x, 0.0, 1.0 ]
+
+# An easing curve through (0, 0) and (1, 1) with two handles.
+fn ease [float x, float ax, float ay, float bx, float by] float [
+    if [x le 0.0] [ = 0.0 ]
+    if [x ge 1.0] [ = 1.0 ]
+    float lo = 0.0
+    float hi = 1.0
+    float u = x
+    int i = 0
+    while [i lt 40] [
+        float v = 1.0 sub u
+        float at = 3.0 mul v mul v mul u mul ax add [3.0 mul v mul u mul u mul bx] add [u mul u mul u]
+        if [o.size_of [at sub x] lt 0.0000001] [ break ]
+        if [at lt x] [ lo = u ] else [ hi = u ]
+        u = [lo add hi] div 2.0
+        i = i add 1
+    ]
+    float v = 1.0 sub u
+    = 3.0 mul v mul v mul u mul ay add [3.0 mul v mul u mul u mul by] add [u mul u mul u]
+]
+
+# How far a unit is inside a range, from 0 to 1. `from` and `to` are in units.
+# Shapes: square, ramp up, ramp down, triangle, round, smooth.
+pub fn coverage [int unit, float from, float to, int kind, float smooth, float high, float low] float [
+    if [from gt to] [
+        float t = from
+        from = to
+        to = t
+    ]
+    float at = unit add 0.5
+    float c = 0.0
+    if [kind eq 0] [
+        if [smooth gt 0.0001] [
+            float in = clip [[at sub from] div smooth add 0.5]
+            float out = clip [[to sub at] div smooth add 0.5]
+            c = o.most [in add out sub 1.0], 0.0
+        ] else [ if [at ge from and at lt to] [ c = 1.0 ] ]
+    ] else [
+        float x = 0.0
+        if [to sub from gt 0.0000001] [ x = [at sub from] div [to sub from] ]
+        else [ if [at ge from] [ x = 1.0 ] ]
+        if [kind eq 1] [ c = clip x ]
+        if [kind eq 2] [ c = 1.0 sub [clip x] ]
+        if [kind ge 3] [ c = clip [2.0 mul [o.least x, [1.0 sub x]]] ]
+        if [kind eq 4] [ c = ease c, 0.0, 0.5, 0.5, 1.0 ]
+        if [kind eq 5] [ c = ease c, 0.5, 0.0, 0.5, 1.0 ]
+    ]
+    if [high eq 0.0 and low eq 0.0] [ = c ]
+    float ax = o.most low, 0.0
+    float ay = o.most [0.0 sub low], 0.0
+    float bx = o.least [1.0 sub high], 1.0
+    float by = o.least [1.0 add high], 1.0
+    = ease c, ax, ay, bx, by
+]
+
+# Random but gliding, over time and from one unit to the next.
+float beat = 0.0
+bool wiggly = false
+fn shake [float c, int unit, int channel] float [
+    if [not wiggly] [ = c ]
+    int half = unit div 2
+    int seed = rp mul 31 add channel
+    float a = o.drift seed, half, beat
+    if [[unit band 1] eq 1] [
+        float b = o.drift seed, [half add 1], beat
+        a = [a add b] div 2.0
+    ]
+    = c mul a
+]
+
+fn units_for [int n] int [
+    if [n le unit_room] [ = 0 ]
+    if [amounts] [
+        sys.free amounts
+        sys.free turns
+    ]
+    unit_room = n mul 2 add 64
+    amounts = sys.alloc unit_room
+    turns = sys.alloc unit_room
+    = 0
+]
+
+# Fills `amounts` for the animator that is being read. Returns what it goes by.
+fn select [] int [
+    int by = whole 'by'
+    int n = lays[now].letters
+    if [by eq 1] [ n = lays[now].total_words ]
+    if [by eq 2] [ n = lays[now].lines ]
+    units_for [n add 1]
+    float offset = num 'offset'
+    float from = [[num 'start'] add offset] mul n div 100.0
+    float to = [[num 'end'] add offset] mul n div 100.0
+    int kind = whole 'shape'
+    float smooth = [num 'smooth'] div 100.0
+    float high = [num 'ease_high'] div 100.0
+    float low = [num 'ease_low'] div 100.0
+    float amount = [num 'amount'] div 100.0
+    float speed = num 'wiggles'
+    wiggly = speed gt 0.0
+    beat = rt div m.comps[m.layers[rl].comp].fps mul speed
+    int i = 0
+    while [i lt n] [
+        turns[i] = i
+        i = i add 1
+    ]
+    if [[num 'random'] gt 0.5] [
+        i = n sub 1
+        while [i gt 0] [
+            float dice = o.hash rp, i, 77
+            int other = m.low i, [[[dice add 1.0] div 2.0 mul [i add 1]] as int]
+            int t = turns[i]
+            turns[i] = turns[other]
+            turns[other] = t
+            i = i sub 1
+        ]
+    ]
+    amounts[m.high n, 0] = 0.0
+    i = 0
+    while [i lt n] [
+        float c = coverage turns[i], from, to, kind, smooth, high, low
+        amounts[i] = amount mul c
+        i = i add 1
+    ]
+    = by
+]
+
+# How much an animator affects one unit.
+pub fn amount_at [int l, int part, float t, int unit] float [
+    if [not fetch l, t] [ = 0.0 ]
+    rp = part
+    select []
+    = amounts[unit]
+]
+
+fn animate [] int [
+    int n = lays[now].count
+    ptr Glyph g = lays[now].glyphs
+    if [n gt look_room] [
+        if [looks] [ sys.free looks ]
+        look_room = n mul 2
+        looks = sys.alloc look_room
+    ]
+    Look plain = Look [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, [0.0, 0.0, 0.0, 0.0]]
+    int i = 0
+    while [i lt n] [
+        looks[i] = plain
+        looks[i].fill = mixes[g[i].mix].fill
+        i = i add 1
+    ]
+    int k = 0
+    while [k lt m.layers[rl].parts] [
+        int part = m.layers[rl].part[k]
+        if [[m.part_space part] eq animator_space and m.parts[part].on] [
+            rp = part
+            add_animator [select []], n, g
+        ]
+        k = k add 1
+    ]
+    rp = 0 sub 1
+    # Tracking pushes what follows, then the line is lined up again.
+    i = 0
+    while [i lt n] [
+        int first = i
+        int line = g[i].line
+        float pushed = 0.0
+        while [i lt n] [
+            if [g[i].line ne line] [ break ]
+            float wide = looks[i].tracking mul size div 1000.0
+            looks[i].tracking = pushed
+            i = i add 1
+            if [i lt n] [ if [g[i].line eq line and g[i].cluster ne g[i sub 1].cluster] [ pushed = pushed add wide ] ]
+        ]
+        float back = 0.0
+        if [align eq 1] [ back = pushed div 2.0 ]
+        if [align eq 2] [ back = pushed ]
+        while [first lt i] [
+            looks[first].x = looks[first].x add looks[first].tracking sub back
+            first = first add 1
+        ]
+    ]
+    = 0
+]
+
+fn add_animator [int by, int n, ptr Glyph g] int [
+    read 'position'
+    float px = value.r0
+    float py = value.r1
+    read 'scale'
+    float sx = value.r0 div 100.0 sub 1.0
+    float sy = value.r1 div 100.0 sub 1.0
+    float angle = num 'rotation'
+    float skew = num 'skew'
+    float opacity = [num 'opacity'] div 100.0 sub 1.0
+    float tracking = num 'tracking'
+    float blur = num 'blur'
+    bool filled = [num 'fill_on'] gt 0.5
+    read 'fill'
+    arr float 4 to = [value.r0, value.r1, value.r2, value.r3]
+    int i = 0
+    while [i lt n] [
+        int unit = g[i].letter
+        if [by eq 1] [ unit = g[i].word ]
+        if [by eq 2] [ unit = g[i].line ]
+        float c = amounts[unit]
+        if [c ne 0.0] [
+            looks[i].x = looks[i].x add [px mul [shake c, unit, 1]]
+            looks[i].y = looks[i].y add [py mul [shake c, unit, 2]]
+            float grown = shake c, unit, 3
+            looks[i].sx = looks[i].sx mul [1.0 add [sx mul grown]]
+            looks[i].sy = looks[i].sy mul [1.0 add [sy mul grown]]
+            looks[i].angle = looks[i].angle add [angle mul [shake c, unit, 4]]
+            looks[i].skew = looks[i].skew add [skew mul [shake c, unit, 5]]
+            looks[i].tracking = looks[i].tracking add [tracking mul [shake c, unit, 6]]
+            looks[i].blur = looks[i].blur add [blur mul [shake c, unit, 7]]
+            float faded = clip [shake c, unit, 8]
+            looks[i].opacity = looks[i].opacity mul [1.0 add [opacity mul faded]]
+            if [filled] [
+                float much = clip [shake c, unit, 9]
+                int k = 0
+                while [k lt 4] [
+                    float was = looks[i].fill[k]
+                    looks[i].fill[k] = was add [[to[k] sub was] mul much]
+                    k = k add 1
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Text on a circle around the layer's origin: 0 is straight, more has the
+# letters outside with their feet on it, less has them inside.
+float circle = 0.0
+# Where on it x = 0 lies, in degrees from its top (or its bottom inside).
+float around = 0.0
+# Or on the path of a mask: x = 0 is at the length `way_from` of it, and a unit
+# of x is `way_each` long there.
+bool on_way = false
+bool way_back = false
+bool way_turns = true
+float way_from = 0.0
+float way_each = 1.0
+ptr o.Shape trail = null
+fn find_way [] int [
+    on_way = false
+    int want = whole 'along'
+    if [want le 0] [ = 0 ]
+    int i = 0
+    while [i lt m.layers[rl].parts] [
+        int part = m.layers[rl].part[i]
+        i = i add 1
+        if [[m.part_space part] ne mask_space] [ continue ]
+        want = want sub 1
+        if [want gt 0] [ continue ]
+        value.at [m.prop rl, part, 'path'], rt
+        int slot = value.path_slot
+        if [m.paths[slot].n lt 2] [ = 0 ]
+        if [not trail] [ trail = o.make [] ]
+        o.load trail, m.paths[slot].d, m.paths[slot].n, m.paths[slot].closed
+        on_way = [o.walk trail] gt 0.001
+        break
+    ]
+    if [not on_way] [ = 0 ]
+    way_back = [num 'along_back'] gt 0.5
+    way_turns = [num 'along_turn'] gt 0.5
+    # One line, straight, without a box around it.
+    circle = 0.0
+    box_width = 0.0
+    = 1
+]
+fn lay_along [] int [
+    float first = num 'along_start'
+    float last = o.way_long sub [num 'along_end']
+    way_each = 1.0
+    way_from = first
+    if [align eq 1] [ way_from = [first add last] div 2.0 ]
+    if [align eq 2] [ way_from = last ]
+    if [[num 'along_fit'] lt 0.5 or last le first] [ = 0 ]
+    # From one end to the other, however long the words are.
+    float wide = 0.0
+    int widest = 0
+    int i = 0
+    while [i lt lays[now].lines] [
+        if [lays[now].widths[i] gt wide] [
+            wide = lays[now].widths[i]
+            widest = i
+        ]
+        i = i add 1
+    ]
+    wide = wide mul size
+    if [wide le 0.0] [ = 0 ]
+    way_each = [last sub first] div wide
+    way_from = first sub [[line_start widest] mul way_each]
+    = 1
+]
+fn along [float x, float y] int [
+    float d = way_from add [x mul way_each]
+    if [way_back] [ d = o.way_long sub d ]
+    o.walk_to d
+    float u = o.way_u
+    float v = o.way_v
+    if [way_back] [
+        u = 0.0 sub u
+        v = 0.0 sub v
+    ]
+    bent_angle = [atan2 v, u] mul 57.29577951308232
+    bent_x = o.way_x sub [v mul y]
+    bent_y = o.way_y add [u mul y]
+    if [not way_turns] [
+        bent_angle = 0.0
+        bent_x = o.way_x
+        bent_y = o.way_y add y
+    ]
+    = 1
+]
+fn off_way [float x, float y] int [
+    float d = o.walk_near x, y
+    o.walk_to d
+    float u = o.way_u
+    float v = o.way_v
+    if [way_back] [
+        u = 0.0 sub u
+        v = 0.0 sub v
+        d = o.way_long sub d
+    ]
+    bent_x = [d sub way_from] div way_each
+    bent_y = [y sub o.way_y] mul u sub [[x sub o.way_x] mul v]
+    if [not way_turns] [ bent_y = y sub o.way_y ]
+    = 1
+]
+pub float bent_x = 0.0
+pub float bent_y = 0.0
+pub float bent_angle = 0.0
+# Where a point of the straight text lies.
+pub fn bend [float x, float y] int [
+    bent_x = x
+    bent_y = y
+    bent_angle = 0.0
+    if [on_way] [ = along x, y ]
+    if [circle eq 0.0] [ = 0 ]
+    float a = x div circle add [around mul 0.017453292519943]
+    bent_x = [circle sub y] mul [sin a]
+    bent_y = [y sub circle] mul [cos a]
+    bent_angle = a mul 57.29577951308232
+    = 1
+]
+# The way back, for the mouse.
+pub fn unbend [int l, float t, float x, float y] int [
+    bent_x = x
+    bent_y = y
+    if [not fetch l, t] [ = 0 ]
+    if [on_way] [ = off_way x, y ]
+    if [circle eq 0.0] [ = 0 ]
+    float far = sqrt [x mul x add [y mul y]]
+    float a = 0.0
+    if [circle gt 0.0] [
+        a = atan2 x, [0.0 sub y]
+        bent_y = circle sub far
+    ] else [
+        a = atan2 [0.0 sub x], y
+        bent_y = circle add far
+    ]
+    a = a sub [around mul 0.017453292519943]
+    a = a sub [6.283185307179586 mul [floor [a div 6.283185307179586 add 0.5]]]
+    bent_x = a mul circle
+    = 1
+]
+pub fn is_bent [] bool [ = on_way or circle ne 0.0 ]
+
+# Painting.
+
+# From ems of glyph i to pixels, in `work`.
+fn aim [int i, float s] int [
+    ptr Glyph g = lays[now].glyphs
+    float start = line_start g[i].line
+    float line = lays[now].drops[g[i].line] mul leading mul size
+    work[0] = size
+    work[1] = 0.0
+    work[2] = 0.0
+    work[3] = size
+    work[4] = start add [g[i].x mul size]
+    work[5] = line add [g[i].y mul size]
+    if [moving] [
+        float middle = start add [g[i].middle mul size]
+        o.place moved, middle, line, [middle add looks[i].x], [line add looks[i].y], looks[i].sx, looks[i].sy, looks[i].skew, looks[i].angle
+        o.multiply work, work, moved
+    ]
+    if [on_way or circle ne 0.0] [
+        float middle = start add [g[i].middle mul size]
+        if [moving] [ middle = middle add looks[i].x ]
+        bend middle, line
+        o.place moved, middle, line, bent_x, bent_y, 1.0, 1.0, 0.0, bent_angle
+        o.multiply work, work, moved
+    ]
+    int n = 0
+    while [n lt 6] [
+        work[n] = work[n] mul s
+        n = n add 1
+    ]
+    = 0
+]
+
+# The rectangle of a glyph in pixels.
+float gx0 = 0.0
+float gy0 = 0.0
+float gx1 = 0.0
+float gy1 = 0.0
+fn spread_out [int d, float extra] int [
+    float ax = drawn[d].x0
+    float ay = drawn[d].y0
+    float bx = drawn[d].x1
+    float by = drawn[d].y1
+    float cx = work[0] mul [ax add bx] add [work[2] mul [ay add by]]
+    float cy = work[1] mul [ax add bx] add [work[3] mul [ay add by]]
+    float hx = [o.size_of work[0]] mul [bx sub ax] add [[o.size_of work[2]] mul [by sub ay]]
+    float hy = [o.size_of work[1]] mul [bx sub ax] add [[o.size_of work[3]] mul [by sub ay]]
+    cx = cx div 2.0 add work[4]
+    cy = cy div 2.0 add work[5]
+    gx0 = cx sub [hx div 2.0] sub extra
+    gx1 = cx add [hx div 2.0] add extra
+    gy0 = cy sub [hy div 2.0] sub extra
+    gy1 = cy add [hy div 2.0] add extra
+    = 0
+]
+fn bare [int d] bool [ = drawn[d].first eq drawn[d].last and not drawn[d].color ]
+fn seen [int x0, int y0, int x1, int y1] bool [ = gx1 gt x0 and gx0 lt x1 and gy1 gt y0 and gy0 lt y1 ]
+
+fn grow_to [] int [
+    o.left = o.least o.left, gx0
+    o.top = o.least o.top, gy0
+    o.right = o.most o.right, gx1
+    o.bottom = o.most o.bottom, gy1
+    = 0
+]
+
+float line_width = 0.0
+# Takes fill and stroke of a piece of the text.
+fn wear [int mix] int [
+    line_width = mixes[mix].line_width
+    paint.kind = mixes[mix].filled as int
+    paint.stroked = line_width gt 0.0
+    int k = 0
+    while [k lt 4] [
+        paint.first[k] = mixes[mix].fill[k]
+        paint.line[k] = mixes[mix].line[k]
+        k = k add 1
+    ]
+    = 0
+]
+
+# How far beyond its outline glyph i shows, in pixels.
+fn bleed [int i, float s] float [
+    float extra = 0.0
+    line_width = mixes[lays[now].glyphs[i].mix].line_width
+    if [line_width gt 0.0] [
+        float half = line_width div size div 2.0
+        extra = half mul [o.most [o.length work[0], work[2]], [o.length work[1], work[3]]]
+    ]
+    if [moving] [ if [looks[i].blur gt 0.0] [ extra = extra add [r.blur_reach [looks[i].blur mul 0.3 mul s]] ] ]
+    = extra
+]
+
+# The layer at a time (its own) and scale, as a picture. Only pixels between
+# (x0, y0) and (x1, y1) matter. Returns -1 when there is nothing to see.
+pub fn image [int l, float t, float s, int x0, int y0, int x1, int y1] int [
+    int none = 0 sub 1
+    if [not fetch l, t] [ = none ]
+    if [moving] [ animate [] ]
+    ptr Glyph g = lays[now].glyphs
+    int n = lays[now].count
+    o.no_bounds []
+    int i = 0
+    while [i lt n] [
+        if [not bare g[i].drawn] [
+            aim i, s
+            spread_out g[i].drawn, [bleed i, s]
+            if [seen x0, y0, x1, y1] [ grow_to [] ]
+        ]
+        i = i add 1
+    ]
+    if [not r.window_around 0.0, x0, y0, x1, y1] [ = none ]
+    x0 = r.wx
+    y0 = r.wy
+    x1 = x0 add r.w
+    y1 = y0 add r.h
+    int img = pix.take x0, y0, r.w, r.h
+    if [img lt 0] [ = img ]
+    paint.opacity = 1.0
+    if [not moving] [
+        i = 0
+        while [i lt mix_count] [
+            still img, i, s, x0, y0, x1, y1
+            i = i add 1
+        ]
+        = img
+    ]
+    i = 0
+    while [i lt n] [
+        if [not bare g[i].drawn] [ one_letter img, i, s, x0, y0, x1, y1 ]
+        i = i add 1
+    ]
+    = img
+]
+
+# All letters of a piece at once: one fill, one stroke.
+fn still [int img, int mix, float s, int x0, int y0, int x1, int y1] int [
+    ptr Glyph g = lays[now].glyphs
+    int n = lays[now].count
+    bool colored = false
+    int i = 0
+    if [mix_count gt 1] [
+        o.no_bounds []
+        while [i lt n] [
+            if [g[i].mix eq mix and not bare g[i].drawn] [
+                aim i, s
+                spread_out g[i].drawn, [bleed i, s]
+                if [seen x0, y0, x1, y1] [ grow_to [] ]
+            ]
+            i = i add 1
+        ]
+        if [not r.window_around 0.0, x0, y0, x1, y1] [ = 0 ]
+    ]
+    wear mix
+    r.start_fill []
+    o.clear shape
+    i = 0
+    while [i lt n] [
+        int d = g[i].drawn
+        if [g[i].mix eq mix and not bare d] [
+            aim i, s
+            spread_out d, [bleed i, s]
+            if [seen x0, y0, x1, y1] [
+                if [drawn[d].color] [ colored = true ]
+                else [
+                    r.add_fill book, work, drawn[d].first, drawn[d].last
+                    if [paint.stroked] [
+                        need_rim d
+                        o.append_part shape, book, work, drawn[d].rim_first, drawn[d].rim_last
+                    ]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    r.end_fill []
+    if [paint.stroked] [
+        o.identity work
+        r.stroke shape, work, [line_width mul s], 0, 1, 0.0, 0.0, 0.0
+    ]
+    r.paint img, paint, work
+    if [not colored] [ = 0 ]
+    i = 0
+    while [i lt n] [
+        int d = g[i].drawn
+        if [drawn[d].color and g[i].mix eq mix] [
+            aim i, s
+            spread_out d, 0.0
+            if [seen x0, y0, x1, y1] [ emoji img, d, 1.0, 0.0, x0, y0, x1, y1 ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn one_letter [int img, int i, float s, int x0, int y0, int x1, int y1] int [
+    int d = lays[now].glyphs[i].drawn
+    float opacity = clip looks[i].opacity
+    if [not [opacity gt 0.0]] [ = 0 ]
+    wear lays[now].glyphs[i].mix
+    aim i, s
+    spread_out d, [bleed i, s]
+    if [not seen x0, y0, x1, y1] [ = 0 ]
+    float sigma = [o.most looks[i].blur, 0.0] mul 0.3 mul s
+    if [drawn[d].color] [ = emoji img, d, opacity, sigma, x0, y0, x1, y1 ]
+    int reach = 0
+    if [sigma gt 0.02] [ reach = r.blur_reach sigma ]
+    o.no_bounds []
+    grow_to []
+    # Blurring needs what lies just outside as well.
+    if [not r.window_around 0.0, [x0 sub reach], [y0 sub reach], [x1 add reach], [y1 add reach]] [ = 0 ]
+    r.start_fill []
+    r.add_fill book, work, drawn[d].first, drawn[d].last
+    r.end_fill []
+    if [paint.stroked] [
+        need_rim d
+        o.clear shape
+        o.append_part shape, book, null, drawn[d].rim_first, drawn[d].rim_last
+        r.stroke shape, work, [line_width div size], 0, 1, 0.0, 0.0, 0.0
+    ]
+    if [reach gt 0] [
+        r.blur r.cover, r.w, r.h, sigma
+        if [paint.stroked] [ r.blur r.edge, r.w, r.h, sigma ]
+    ]
+    int k = 0
+    while [k lt 4] [
+        paint.first[k] = looks[i].fill[k]
+        k = k add 1
+    ]
+    paint.opacity = opacity
+    = r.paint img, paint, work
+]
+
+# A glyph that brings its own colours, through Cairo. `work` leads to pixels.
+fn emoji [int img, int d, float opacity, float sigma, int x0, int y0, int x1, int y1] int [
+    o.no_bounds []
+    grow_to []
+    int reach = 0
+    if [sigma gt 0.02] [ reach = r.blur_reach sigma ]
+    if [not r.window_around 0.0, [x0 sub reach], [y0 sub reach], [x1 add reach], [y1 add reach]] [ = 0 ]
+    float det = work[0] mul work[3] sub [work[1] mul work[2]]
+    if [o.size_of det lt 0.0001 or r.w gt 16000 or r.h gt 16000] [ = 0 ]
+    ptr char surface = cairo_image_surface_create 0, r.w, r.h
+    if [[cairo_surface_status surface] ne 0] [
+        cairo_surface_destroy surface
+        = 0
+    ]
+    ptr char ctx = cairo_create surface
+    int k = 0
+    while [k lt 4] [
+        work[k] = work[k] div layout_size
+        k = k add 1
+    ]
+    work[4] = work[4] sub r.wx
+    work[5] = work[5] sub r.wy
+    cairo_set_matrix ctx, work
+    cairo_set_source_rgb ctx, 1.0, 1.0, 1.0
+    if [hold ctx, drawn[d].font, layout_size] [
+        set_glyph drawn[d].number
+        cairo_show_glyphs ctx, one_glyph, 1
+    ]
+    cairo_destroy ctx
+    cairo_surface_flush surface
+    ptr int from = cairo_image_surface_get_data surface
+    int stride = [cairo_image_surface_get_stride surface] div 4
+    int n = r.w mul r.h
+    # Blue, green, red and alpha one after another, as single pictures.
+    ptr int single = sys.alloc n
+    ptr int hidden = sys.alloc n
+    ptr int to = pix.imgs[img].d
+    int wide = pix.imgs[img].w
+    int tall = pix.imgs[img].h
+    int all = [opacity mul 8192.0 add 0.5] as int
+    int c = 3
+    while [c ge 0] [
+        int y = 0
+        while [y lt r.h] [
+            int x = 0
+            while [x lt r.w] [
+                single[y mul r.w add x] = [[[from[y mul stride add x] shr [c mul 8]] band 255] mul 8224 add 128] shr 8
+                x = x add 1
+            ]
+            y = y add 1
+        ]
+        if [reach gt 0] [ r.blur single, r.w, r.h, sigma ]
+        if [c eq 3] [
+            int i = 0
+            while [i lt n] [
+                hidden[i] = 8192 sub [[single[i] mul all add 4096] shr 13]
+                i = i add 1
+            ]
+        ]
+        int place = 2 sub c
+        if [c eq 3] [ place = 3 ]
+        y = 0
+        while [y lt r.h] [
+            int ty = y add r.wy sub pix.imgs[img].y
+            int x = 0
+            while [x lt r.w and ty ge 0 and ty lt tall] [
+                int tx = x add r.wx sub pix.imgs[img].x
+                if [tx ge 0 and tx lt wide] [
+                    int at = y mul r.w add x
+                    int out = [ty mul wide add tx] mul 4 add place
+                    to[out] = [single[at] mul all add [to[out] mul hidden[at]] add 4096] shr 13
+                ]
+                x = x add 1
+            ]
+            y = y add 1
+        ]
+        c = c sub 1
+    ]
+    cairo_surface_destroy surface
+    sys.free single
+    sys.free hidden
+    = 0
+]
+
+# How far the letters reach, in layer units, strokes included and blur not.
+# False when there is nothing to see.
+pub fn box [int l, float t] bool [
+    if [not fetch l, t] [ = false ]
+    if [moving] [ animate [] ]
+    ptr Glyph g = lays[now].glyphs
+    int n = lays[now].count
+    float x0 = 1000000000.0
+    float y0 = x0
+    float x1 = 0.0 sub x0
+    float y1 = x1
+    int i = 0
+    while [i lt n] [
+        int d = g[i].drawn
+        if [not bare d] [
+            aim i, 1.0
+            o.no_bounds []
+            if [drawn[d].color] [
+                spread_out d, 0.0
+                grow_to []
+            ] else [ o.bound_fill book, work, drawn[d].first, drawn[d].last ]
+            float half = mixes[g[i].mix].line_width div size div 2.0
+            float rx = half mul [o.length work[0], work[2]]
+            float ry = half mul [o.length work[1], work[3]]
+            x0 = o.least x0, [o.left sub rx]
+            y0 = o.least y0, [o.top sub ry]
+            x1 = o.most x1, [o.right add rx]
+            y1 = o.most y1, [o.bottom add ry]
+        ]
+        i = i add 1
+    ]
+    bx0 = x0
+    by0 = y0
+    bx1 = x1
+    by1 = y1
+    = x0 le x1 and y0 le y1
+]
+
+# Editing. Places are bytes in the text; animators are left out. All in layer
+# units.
+pub float caret_x = 0.0
+pub float caret_y = 0.0
+pub float caret_h = 0.0
+
+# The top of the caret before a byte, and its height.
+pub fn caret [int l, float t, int at] bool [
+    if [not fetch l, t] [ = false ]
+    int end = str.len [pango_layout_get_text lays[now].layout]
+    at = m.high 0, [m.low at, end]
+    pango_layout_index_to_line_x lays[now].layout, at, 0, pair, x_found
+    int line = m.high 0, [m.low pair[0], [lays[now].lines sub 1]]
+    caret_x = [line_start line] add [x_found[0] div em mul size]
+    float tall = lays[now].tall[line]
+    caret_y = [lays[now].drops[line] mul leading sub [lays[now].ascent mul tall]] mul size
+    caret_h = [lays[now].ascent add lays[now].descent] mul size mul tall
+    = true
+]
+
+# The byte nearest to a point.
+pub fn hit [int l, float t, float x, float y] int [
+    if [not fetch l, t] [ = 0 ]
+    # The last line whose upper edge is above it; between two lines that is in
+    # the middle of the gap.
+    int k = 0
+    int line = 1
+    while [line lt lays[now].lines] [
+        float over = lays[now].drops[line sub 1] mul leading add [lays[now].descent mul lays[now].tall[line sub 1]]
+        float under = lays[now].drops[line] mul leading sub [lays[now].ascent mul lays[now].tall[line]]
+        if [y div size ge [[over add under] div 2.0] and leading gt 0.0001] [ k = line ]
+        line = line add 1
+    ]
+    ptr char row = pango_layout_get_line_readonly lays[now].layout, k
+    float along = [x sub [line_start k]] div size mul em
+    int units = [o.within along, [0.0 sub 2000000000.0], 2000000000.0] as int
+    pango_layout_line_x_to_index row, units, pair, x_found
+    int byte = pair[0]
+    str words = pango_layout_get_text lays[now].layout
+    int end = str.len words
+    # Past the middle of a letter means after it.
+    int skip = x_found[0]
+    while [skip gt 0 and byte lt end] [
+        byte = byte add 1
+        while [byte lt end] [
+            if [[[str.at words, byte] band 192] ne 128] [ break ]
+            byte = byte add 1
+        ]
+        skip = skip sub 1
+    ]
+    = m.high 0, [m.low byte, end]
+]
+
+# The boxes behind a selection, one for each line: x0, y0, x1, y1 each in
+# `span_box`. Returns how many.
+pub ptr float span_box = null
+int span_room = 0
+pub fn span [int l, float t, int from, int to] int [
+    if [from gt to] [
+        int swap = from
+        from = to
+        to = swap
+    ]
+    if [from eq to] [ = 0 ]
+    if [not fetch l, t] [ = 0 ]
+    if [lays[now].lines gt span_room] [
+        if [span_box] [ sys.free span_box ]
+        span_room = lays[now].lines mul 2
+        span_box = sys.alloc [span_room mul 4]
+    ]
+    int n = 0
+    int line = 0
+    while [line lt lays[now].lines] [
+        ptr LayoutLine row = [pango_layout_get_line_readonly lays[now].layout, line] as ptr LayoutLine
+        int start = row.start
+        int end = start add row.length
+        int a = m.high start, from
+        int b = m.low end, to
+        # The end of a line shows too when the selection goes on after it.
+        if [a lt b or [a eq b and to gt end and from le end]] [
+            float left = edge_x line, a
+            float right = edge_x line, b
+            if [left gt right] [
+                float swap = left
+                left = right
+                right = swap
+            ]
+            float tall = lays[now].tall[line]
+            float top = [lays[now].drops[line] mul leading sub [lays[now].ascent mul tall]] mul size
+            span_box[n mul 4] = left
+            span_box[n mul 4 add 1] = top
+            span_box[n mul 4 add 2] = o.most right, [left add [size mul 0.1]]
+            span_box[n mul 4 add 3] = top add [[lays[now].ascent add lays[now].descent] mul size mul tall]
+            n = n add 1
+        ]
+        line = line add 1
+    ]
+    = n
+]
+
+fn edge_x [int line, int byte] float [
+    pango_layout_index_to_line_x lays[now].layout, byte, 0, pair, x_found
+    # The end of a wrapped line is also the start of the next.
+    if [pair[0] ne line] [ = [line_start line] add [lays[now].widths[line] mul size] ]
+    = [line_start line] add [x_found[0] div em mul size]
+]

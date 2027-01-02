@@ -1,0 +1,382 @@
+# Motion tracking: follows track points through the frames of a layer and
+# writes the way as keyframes.
+#
+# The work is done by a copy of this process, so the window stays quick. It
+# leaves what it finds in shared memory, and `pump` turns that into keyframes.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './value.zn' as value
+use './space.zn' as space
+use './pix.zn' as pix
+use './media.zn' as media
+use './render.zn' as render
+use './finder.zn' as finder
+use './shared.zn' as sh
+link 'm'
+extern fn sqrt [float x] float
+
+pub bool running = false
+pub str problem = ''
+# The frame it began with and the last one that was looked at, how many there
+# are to do, and which way it goes.
+pub int from_frame = 0
+pub int frame = 0
+pub int done = 0
+pub int total = 0
+pub int way = 1
+pub int layer = 0
+
+# How it ended for each point.
+pub int fine = 0
+pub int flat = 1
+pub int lost = 2
+pub int left = 3
+pub int point_count = 0
+int most = 64
+pub ptr int points = null
+# 0 to 3 as above, and the last frame where it was seen.
+pub ptr int ends = null
+pub ptr int end_frames = null
+# Points that can slip along an edge.
+pub ptr bool slips = null
+
+int child = 0
+# Word 0: frames done, 1: finished, from 8 on two words for each point: how it
+# ended and after how many frames. Then from 256 on three numbers for every
+# point of every frame: place and likeness, 0 when it was not seen.
+ptr int note = null
+int note_words = 0
+ptr float found = null
+ptr float last_key = null
+
+fn no [str why] bool [
+    problem = why
+    = false
+]
+
+pub fn is_point [int part] bool [ = str.eq [m.part_key part], 'track_point' ]
+
+# The track points of a layer that are on, only the selected ones if there are
+# any. Fills `points`.
+pub fn collect [int l, bool only_picked] int [
+    if [not points] [
+        points = sys.alloc most
+        ends = sys.alloc most
+        end_frames = sys.alloc most
+        slips = sys.alloc most
+        last_key = sys.alloc most
+    ]
+    point_count = 0
+    int i = 0
+    bool some = false
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        i = i add 1
+        if [m.parts[part].picked and only_picked] [ if [is_point part] [ some = true ] ]
+    ]
+    i = 0
+    while [i lt m.layers[l].parts and point_count lt most] [
+        int part = m.layers[l].part[i]
+        i = i add 1
+        if [not [is_point part] or not m.parts[part].on] [ continue ]
+        if [some and not m.parts[part].picked] [ continue ]
+        points[point_count] = part
+        point_count = point_count add 1
+    ]
+    = point_count
+]
+
+# The frames in which a layer shows something.
+pub fn first_of [int l] int [ = m.high 0, m.layers[l].first ]
+pub fn last_of [int l] int [ = [m.low m.comps[m.layers[l].comp].frames, m.layers[l].last] sub 1 ]
+
+# In the copy.
+
+struct Way [
+    float x
+    float y
+    float vx
+    float vy
+    float wide
+    float reach
+    bool turns
+    int channel
+    bool further
+    int missing
+    bool over
+]
+
+fn show [int i, int l, float t, float x, float y, float wide, float reach, int channel] bool [
+    int far = [finder.margin wide, reach] as int add 1
+    int x0 = [x as int] sub far
+    int y0 = [y as int] sub far
+    int w = far mul 2 add 1
+    int img = render.piece l, t, x0, y0, [x0 add w], [y0 add w]
+    if [img lt 0] [ = false ]
+    finder.show i, x0, y0, w, w, pix.imgs[img].d, pix.imgs[img].x, pix.imgs[img].y, pix.imgs[img].w, pix.imgs[img].h, channel
+    pix.drop img
+    = true
+]
+
+fn end_with [int i, int how, int k] int [
+    note[8 add [i mul 2]] = how
+    note[9 add [i mul 2]] = k
+    = 0
+]
+
+fn work [int l] int [
+    media.patient = true
+    media.halt = null
+    media.brief = true
+    ptr Way ways = sys.alloc point_count
+    int i = 0
+    int alive = 0
+    while [i lt point_count] [
+        int part = points[i]
+        float own = m.to_layer l, from_frame
+        value.at [m.prop l, part, 'point'], own
+        ways[i] = Way [value.r0, value.r1, 0.0, 0.0, [value.of l, part, 'wide', own], [value.of l, part, 'reach', own], [value.of l, part, 'turns', own] gt 0.5, [value.of l, part, 'channel', own] as int, [value.of l, part, 'lost', own] gt 0.5, 0, false]
+        int hold = 1
+        if [show i, l, from_frame, ways[i].x, ways[i].y, ways[i].wide, ways[i].reach, ways[i].channel] [
+            hold = finder.begin i, ways[i].x, ways[i].y, ways[i].wide, ways[i].turns
+        ]
+        if [hold eq 1] [
+            end_with i, flat, 0
+            ways[i].over = true
+        ] else [ alive = alive add 1 ]
+        if [hold eq 2] [ note[8 add [most mul 2] add i] = 1 ]
+        i = i add 1
+    ]
+    # Rendering measures other layers, so this is kept.
+    space.box l
+    float bx0 = space.bx0
+    float by0 = space.by0
+    float bx1 = space.bx1
+    float by1 = space.by1
+    bool bounded = m.layers[l].kind ne m.l_shape and m.layers[l].kind ne m.l_text
+    int k = 1
+    while [k le total and alive gt 0] [
+        float t = from_frame add [way mul k]
+        i = 0
+        while [i lt point_count] [
+            if [ways[i].over] [
+                i = i add 1
+                continue
+            ]
+            int gone = ways[i].missing
+            float reach = ways[i].reach
+            float steps = 1.0
+            float sure = 0.55
+            if [gone gt 0] [
+                # Out of sight it may have gone further than it does in a frame.
+                reach = reach mul [1.0 add [0.25 mul [m.low gone, 8]]]
+                steps = m.low [gone add 1], 5
+                sure = 0.75
+            ]
+            # It may go on as it did, or be shaken back: both places count.
+            float gx = ways[i].vx mul steps div 2.0
+            float gy = ways[i].vy mul steps div 2.0
+            float x = ways[i].x add gx
+            float y = ways[i].y add gy
+            reach = reach add sqrt [[gx mul gx] add [gy mul gy]]
+            bool ok = show i, l, t, x, y, ways[i].wide, reach, ways[i].channel
+            if [ok] [ ok = finder.follow i, x, y, reach, sure ]
+            int out = 0
+            if [ok] [
+                x = finder.found_x
+                y = finder.found_y
+            ]
+            if [bounded and [x lt bx0 or y lt by0 or x gt bx1 or y gt by1]] [ out = left ]
+            if [ok and out eq 0] [
+                float share = 1.0 div [gone add 1.0]
+                ways[i].vx = [x sub ways[i].x] mul share
+                ways[i].vy = [y sub ways[i].y] mul share
+                ways[i].x = x
+                ways[i].y = y
+                ways[i].missing = 0
+                int at = [k mul point_count add i] mul 3
+                found[at] = x
+                found[at add 1] = y
+                found[at add 2] = m.low 1000, [m.high 1, [[finder.alike mul 1000.0] as int]] div 10.0
+            ] else [
+                if [out eq 0] [ out = lost ]
+                ways[i].missing = gone add 1
+                if [not ways[i].further or gone gt 150] [
+                    ways[i].over = true
+                    alive = alive sub 1
+                    end_with i, out, [k sub gone sub 1]
+                ]
+            ]
+            i = i add 1
+        ]
+        sh.store note, k
+        media.tidy []
+        k = k add 1
+    ]
+    i = 0
+    while [i lt point_count] [
+        if [not ways[i].over and ways[i].missing gt 0] [ end_with i, lost, [k sub 1 sub ways[i].missing] ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# For the editor.
+
+# Follows the points of a layer from this frame on, forwards (1) or back (-1),
+# for so many frames or, with 0, to its end. False when it can not begin.
+pub fn start [int l, int at_frame, int which_way, int frames, bool only_picked] bool [
+    if [running] [ = no 'Tracking is still at work.' ]
+    int kind = m.layers[l].kind
+    if [kind eq m.l_null or kind eq m.l_audio or kind eq m.l_adjust or [m.looks_on kind]] [ = no 'There is no picture on this layer to follow.' ]
+    if [collect l, only_picked eq 0] [ = no 'Add a track point first.' ]
+    int first = first_of l
+    int last = last_of l
+    if [at_frame lt first or at_frame gt last] [ = no 'Move the playhead to where the layer shows.' ]
+    int long = last sub at_frame
+    if [which_way lt 0] [ long = at_frame sub first ]
+    if [frames gt 0] [ long = m.low long, frames ]
+    if [long lt 1] [ = no 'The layer ends here.' ]
+    int i = 0
+    while [i lt point_count] [
+        int p = m.prop l, points[i], 'point'
+        if [m.props[p].expr_on] [ = no 'An expression moves this point. Switch it off first.' ]
+        i = i add 1
+    ]
+    int words = 256 add [[long add 1] mul point_count mul 6]
+    if [note and words gt note_words] [
+        sh.unmap note, [note_words mul 4]
+        note = null
+    ]
+    if [not note] [
+        note_words = m.high words, 65536
+        note = sh.memory note_words
+        if [not note] [ = no 'There is not enough memory.' ]
+        found = [sh.at note, 256] as ptr float
+    ]
+    i = 0
+    while [i lt words] [
+        note[i] = 0
+        i = i add 1
+    ]
+    from_frame = at_frame
+    frame = at_frame
+    way = which_way
+    total = long
+    done = 0
+    layer = l
+    child = sh.split []
+    if [child eq 0] [
+        sh.ignore_broken_pipes []
+        work l
+        sh.store [sh.at note, 1], 1
+        sh.leave 0
+    ]
+    if [child lt 0] [ = no 'There is not enough memory.' ]
+    problem = ''
+    running = true
+    float own = m.to_layer l, at_frame
+    i = 0
+    while [i lt point_count] [
+        m.add_key [m.prop l, points[i], 'point'], own
+        m.set [m.prop l, points[i], 'match'], own, 100.0, 0.0, 0.0, 0.0
+        m.add_key [m.prop l, points[i], 'match'], own
+        ends[i] = fine
+        slips[i] = false
+        last_key[i] = own
+        i = i add 1
+    ]
+    = true
+]
+
+# Keyframes between two times, that the new way does not need any more.
+fn clear_between [int p, float a, float b] int [
+    if [a gt b] [
+        float was = a
+        a = b
+        b = was
+    ]
+    int i = m.props[p].count sub 1
+    while [i ge 0] [
+        float t = m.props[p].keys[i].t
+        if [t gt a add 0.001 and t lt b sub 0.001] [ m.remove_key p, i ]
+        i = i sub 1
+    ]
+    = 0
+]
+
+fn write [int k] int [
+    float own = m.to_layer layer, [from_frame add [way mul k]]
+    int i = 0
+    while [i lt point_count] [
+        int at = [k mul point_count add i] mul 3
+        if [found[at add 2] gt 0.0] [
+            int p = m.prop layer, points[i], 'point'
+            int q = m.prop layer, points[i], 'match'
+            clear_between p, last_key[i], own
+            clear_between q, last_key[i], own
+            m.set p, own, found[at], found[at add 1], 0.0, 0.0
+            m.set q, own, found[at add 2], 0.0, 0.0, 0.0
+            last_key[i] = own
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Every tick. 0 when nothing is new, 1 when there are new keyframes, 2 when it
+# has just ended.
+pub fn pump [] int [
+    if [not running] [ = 0 ]
+    bool over = sh.ended child
+    int now = sh.load note
+    int was = done
+    while [done lt now] [
+        done = done add 1
+        write done
+    ]
+    frame = from_frame add [way mul done]
+    if [not over] [
+        if [done gt was] [ = 1 ]
+        = 0
+    ]
+    running = false
+    child = 0
+    if [note[1] ne 1] [ problem = 'Tracking stopped unexpectedly.' ]
+    int i = 0
+    while [i lt point_count] [
+        ends[i] = note[8 add [i mul 2]]
+        end_frames[i] = from_frame add [way mul note[9 add [i mul 2]]]
+        if [ends[i] eq fine] [ end_frames[i] = frame ]
+        slips[i] = note[8 add [most mul 2] add i] eq 1
+        i = i add 1
+    ]
+    = 2
+]
+
+# Ends it. What was found so far stays.
+pub fn stop [] int [
+    if [not running] [ = 0 ]
+    pump []
+    if [running] [ sh.stop child ]
+    running = false
+    child = 0
+    = 0
+]
+
+# Ends it without writing anything more.
+pub fn abandon [] int [
+    if [not running] [ = 0 ]
+    sh.stop child
+    running = false
+    child = 0
+    = 0
+]
+
+# Waits until it is done; for the command line and for tests.
+pub fn finish [] int [
+    while [running] [
+        if [pump [] eq 0] [ sh.rest 3000 ]
+    ]
+    = 0
+]

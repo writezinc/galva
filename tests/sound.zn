@@ -1,0 +1,94 @@
+use '../src/model.zn' as m
+use '../src/sound.zn' as sound
+use '../src/media.zn' as media
+extern fn system [str command] int
+extern fn clock [] long
+int bad = 0
+int none = 0
+ptr int out = null
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn left_of [int i] int [
+    int v = out[i] band 65535
+    if [v ge 32768] [ v = v sub 65536 ]
+    = v
+]
+fn right_of [int i] int [ = out[i] shr 16 ]
+fn about [int a, int b, int room] bool [ = a sub b le room and b sub a le room ]
+fn main [] int [
+    m.init []
+    none = 0 sub 1
+    out = sys.alloc 48000
+    media.patient = true
+    # A steady 8000 left and -4000 right for one second.
+    system 'python3 -c "import wave,struct; w=wave.open(\'sound_test.wav\',\'wb\'); w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000); w.writeframes(struct.pack(\'<hh\',8000,-4000)*48000); w.close()"'
+    int c = m.new_comp 'Main', 100, 100, 30.0, 300
+    int a = m.new_asset m.a_audio, 'sound_test.wav', 'Tone', 0, 0, 30.0, 30, true
+    int l = m.new_layer c, m.l_audio, 'Tone', a
+    m.layers[l].last = 30
+    check [sound.mix c, 0, 4800, out eq 1], 'something to hear'
+    int minus = 0 sub 4000
+    check [about [left_of 100], 8000, 1 and about [right_of 4000], minus, 1], 'plain'
+    m.layers[l].first = 3
+    m.layers[l].start = 3.0
+    sound.mix c, 4700, 200, out
+    check [[left_of 99] eq 0 and about [left_of 101], 8000, 1], 'starts at its sample'
+    check [sound.mix c, 0, 4000, out eq 0 and out[5] eq 0], 'silence before'
+    m.layers[l].first = 0
+    m.layers[l].start = 0.0
+    int level = m.prop l, none, 'level'
+    int pan = m.prop l, none, 'pan'
+    m.set_one level, 0.0, [0.0 sub 6.0206]
+    sound.mix c, 0, 4800, out
+    check [about [left_of 100], 4000, 1], 'half as strong'
+    m.set_one level, 0.0, [0.0 sub 96.0]
+    sound.mix c, 0, 4800, out
+    check [[left_of 100] eq 0], 'the lowest level is silence'
+    m.set_one level, 0.0, 24.0
+    sound.mix c, 0, 4800, out
+    check [[left_of 100] gt 32000 and [left_of 100] lt 32768 and [right_of 100] lt [0 sub 32000]], 'too loud is bent, not turned over'
+    m.set_one level, 0.0, 0.0
+    m.set_one pan, 0.0, 50.0
+    sound.mix c, 0, 4800, out
+    check [about [left_of 100], 4000, 1 and about [right_of 100], minus, 1], 'pan'
+    m.set_one pan, 0.0, 0.0
+    m.add_key pan, 0.0
+    m.set_one pan, 30.0, 100.0
+    sound.mix c, 24000, 480, out
+    check [about [left_of 0], 4000, 2 and about [left_of 240], 3960, 2], 'an animated pan'
+    m.remove_key pan, 1
+    m.layers[l].stretch = 50.0
+    m.layers[l].last = 60
+    sound.mix c, 23900, 200, out
+    check [about [left_of 90], 8000, 1 and [left_of 110] eq 0], 'twice as fast ends sooner'
+    m.layers[l].stretch = 100.0
+    int main = m.new_comp 'Outer', 100, 100, 25.0, 300
+    int inner = m.new_layer main, m.l_comp, 'Main', c
+    m.layers[inner].first = 1
+    m.layers[inner].start = 1.0
+    sound.mix main, 1900, 100, out
+    check [[left_of 19] eq 0 and about [left_of 21], 8000, 1], 'a composition inside'
+    m.layers[inner].audible = false
+    check [sound.mix main, 1900, 100, out eq 0], 'muted'
+    m.layers[inner].audible = true
+    int other = m.new_layer main, m.l_null, 'Solo', none
+    m.layers[other].solo = true
+    check [sound.mix main, 1900, 100, out eq 0], 'solo elsewhere'
+    check [sound.mix 99, 0, 100, out eq 0], 'no such composition'
+    int start = clock []
+    int i = 0
+    while [i lt 10] [
+        sound.mix c, 0, 48000, out
+        i = i add 1
+    ]
+    system 'rm -f sound_test.wav'
+    int each = [clock [] sub start] div 10
+    io.print 'one second takes [each] us'
+    if [bad eq 0] [ io.print 'sound ok' ]
+    = bad
+]

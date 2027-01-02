@@ -1,0 +1,1187 @@
+# Light on layers with depth, and the shadows they throw on each other.
+#
+# A finished picture of a layer comes in, in output pixels. Every pixel is
+# followed back to where it lies in the composition's space, and the lights that
+# reach that place are added up there. For shadows the straight way from there
+# to the light is followed: where it goes through another layer decides how
+# much gets past. All of that is one matrix a layer, light and shadow, so a
+# shadow is as sharp as the picture of the layer that throws it.
+#
+# render.zn draws those pictures and keeps them here, for the next frame too when
+# nothing in them changes. Each is kept in several strengths of blur: the further
+# a shadow falls, the softer it is.
+use './model.zn' as m
+use './value.zn' as value
+use './space.zn' as space
+use './expr_run.zn' as run
+use './pix.zn' as pix
+use './warp.zn' as warp
+link 'm'
+extern fn sqrt [float x] float
+extern fn floor [float x] float
+extern fn cos [float x] float
+extern fn pow [float x, float y] float
+
+pub int point = 0
+pub int spot = 1
+pub int parallel = 2
+pub int ambient = 3
+
+# How a layer throws and shows shadows.
+pub int not_at_all = 0
+pub int as_well = 1
+pub int only = 2
+
+struct Lamp [
+    int kind
+    # Colour times intensity.
+    float r
+    float g
+    float b
+    float x
+    float y
+    float z
+    # Where it points.
+    float fx
+    float fy
+    float fz
+    # The cosines where the cone ends and where it starts to fade.
+    float outer
+    float inner
+    int fall
+    float radius
+    float distance
+    bool shadows
+    float dark
+    float soft
+]
+ptr Lamp lamp_list = null
+int lamp_room = 0
+pub int lamp_count = 0
+# Does any of them throw shadows?
+pub bool any_shadows = false
+
+fn none [] int [ = 0 sub 1 ]
+fn low [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+fn high [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+fn own [int l, str key, float t] float [ = value.of l, [none []], key, t ]
+fn is_on [int l, str key, float t] bool [ = [own l, key, t] gt 0.5 ]
+
+# The lights that are on in a composition. Returns how many.
+pub fn gather [int c, float t] int [
+    lamp_count = 0
+    any_shadows = false
+    int i = 0
+    while [i lt m.comps[c].count] [
+        int l = m.comps[c].order[i]
+        if [m.layers[l].kind eq m.l_light] [ if [space.visible l, t] [ add_lamp l, t ] ]
+        i = i add 1
+    ]
+    = lamp_count
+]
+
+fn add_lamp [int l, float t] int [
+    if [lamp_count eq lamp_room] [
+        lamp_room = lamp_room mul 2 add 8
+        if [lamp_list] [ lamp_list = sys.realloc lamp_list, lamp_room ]
+        else [ lamp_list = sys.alloc lamp_room ]
+    ]
+    float lt = m.to_layer l, t
+    int i = lamp_count
+    lamp_count = lamp_count add 1
+    lamp_list[i].kind = [own l, 'kind', lt] as int
+    float power = [high 0.0, [own l, 'intensity', lt]] div 100.0
+    value.at [m.prop l, [none []], 'color'], lt
+    lamp_list[i].r = value.r0 mul power
+    lamp_list[i].g = value.r1 mul power
+    lamp_list[i].b = value.r2 mul power
+    # Half of the cone. A full half circle and more shines everywhere.
+    float half = [low 180.0, [high 0.0, [own l, 'cone', lt]]] mul 0.008726646259971648
+    float feather = [low 100.0, [high 0.0, [own l, 'feather', lt]]] div 100.0
+    lamp_list[i].outer = cos half
+    lamp_list[i].inner = [cos [half mul [1.0 sub feather]]] add 0.000001
+    lamp_list[i].fall = [own l, 'falloff', lt] as int
+    lamp_list[i].radius = high 0.01, [own l, 'radius', lt]
+    lamp_list[i].distance = high 0.01, [own l, 'distance', lt]
+    lamp_list[i].dark = [low 100.0, [high 0.0, [own l, 'darkness', lt]]] div 100.0
+    lamp_list[i].soft = high 0.0, [own l, 'softness', lt]
+    bool shades = is_on l, 'shadows', lt
+    shades = shades and lamp_list[i].kind ne ambient and lamp_list[i].dark gt 0.0 and power gt 0.0
+    lamp_list[i].shadows = shades
+    if [shades] [ any_shadows = true ]
+    run.place l, t
+    lamp_list[i].x = run.world_m[3]
+    lamp_list[i].y = run.world_m[7]
+    lamp_list[i].z = run.world_m[11]
+    float long = sqrt [[run.world_m[2] mul run.world_m[2]] add [run.world_m[6] mul run.world_m[6]] add [run.world_m[10] mul run.world_m[10]]]
+    if [not [long gt 0.0000001]] [ long = 1.0 ]
+    lamp_list[i].fx = run.world_m[2] div long
+    lamp_list[i].fy = run.world_m[6] div long
+    lamp_list[i].fz = run.world_m[10] div long
+    = i
+]
+
+# What a layer does with light, as `material` found it.
+pub int casts = 0
+pub int takes = 0
+bool lit = false
+float through = 0.0
+float m_ambient = 1.0
+float m_diffuse = 1.0
+float m_specular = 0.0
+float m_shine = 1.0
+float m_metal = 0.0
+
+# How much light comes through, from 0 to 1.
+pub fn lets [int l, float t] float [ = [own l, 'transmission', [m.to_layer l, t]] div 100.0 ]
+pub fn casting [int l, float t] int [ = [own l, 'casts', [m.to_layer l, t]] as int ]
+pub fn taking [int l, float t] int [ = [own l, 'takes', [m.to_layer l, t]] as int ]
+
+# Will a layer look different with the lights that were gathered?
+pub fn touches [int l, float t] bool [
+    if [lamp_count eq 0] [ = false ]
+    if [is_on l, 'lit', [m.to_layer l, t]] [ = true ]
+    = any_shadows and [taking l, t] ne not_at_all
+]
+
+fn material [int l, float t] int [
+    float lt = m.to_layer l, t
+    takes = [own l, 'takes', lt] as int
+    lit = is_on l, 'lit', lt
+    through = [own l, 'transmission', lt] div 100.0
+    m_ambient = [own l, 'ambient', lt] div 100.0
+    m_diffuse = [own l, 'diffuse', lt] div 100.0
+    m_specular = [own l, 'specular', lt] div 100.0
+    m_shine = pow 2.0, [1.0 add [[own l, 'shininess', lt] mul 0.09]]
+    m_metal = [own l, 'metal', lt] div 100.0
+    = 0
+]
+
+# The pictures of layers that throw shadows. Level 0 is the picture itself.
+# Level n from 1 is blurred, and 2 to the power of n - 1 times smaller.
+int deepest = 13
+struct Cast [
+    int layer
+    # What it was made from, as numbers that are the same for the same picture.
+    int sig0
+    int sig1
+    # Output pixels for one unit of the composition.
+    float s
+    # Pixels of level 0 for one unit of the layer.
+    float k
+    int levels
+    bool used
+    # Numbers a pixel: 4 with colours, 1 for how much it covers alone.
+    int each
+]
+ptr Cast lib = null
+ptr int lib_pics = null
+int lib_room = 0
+int lib_count = 0
+# How blurred level 1 is, as the standard deviation in its pixels. Every
+# further level is twice as much.
+float first_blur = 1.5
+
+pub fn find_cast [int l, int sig0, int sig1, float s] int [
+    int i = 0
+    while [i lt lib_count] [
+        if [lib[i].layer eq l and lib[i].sig0 eq sig0 and lib[i].sig1 eq sig1 and lib[i].s eq s] [
+            lib[i].used = true
+            = i
+        ]
+        i = i add 1
+    ]
+    = none []
+]
+
+# Keeps a picture with `k` pixels a unit, which it takes over. It needs an
+# empty border. -1 stands for a layer with nothing in it. Without `colors` only
+# how much it covers counts.
+pub fn keep_cast [int l, int sig0, int sig1, float s, float k, int img, bool colors] int [
+    if [lib_count eq lib_room] [
+        lib_room = lib_room mul 2 add 16
+        if [lib] [
+            lib = sys.realloc lib, lib_room
+            lib_pics = sys.realloc lib_pics, [lib_room mul deepest]
+        ] else [
+            lib = sys.alloc lib_room
+            lib_pics = sys.alloc [lib_room mul deepest]
+        ]
+    ]
+    int i = lib_count
+    lib_count = lib_count add 1
+    lib[i] = Cast [l, sig0, sig1, s, k, 0, true, 1]
+    int each = 1
+    if [colors] [ each = 4 ]
+    lib[i].each = each
+    if [img lt 0] [ = i ]
+    if [not colors] [
+        int cover = cover_of img
+        pix.drop img
+        img = cover
+        if [img lt 0] [ = i ]
+    ]
+    lib_pics[i mul deepest] = img
+    lib[i].levels = 1
+    int from = img
+    bool more = true
+    while [more and lib[i].levels lt deepest] [
+        int soft = blurred from, each
+        if [soft lt 0] [ break ]
+        lib_pics[i mul deepest add lib[i].levels] = soft
+        lib[i].levels = lib[i].levels add 1
+        more = pix.imgs[from].w gt 4 or pix.imgs[from].h gt 4
+        int half = none []
+        if [more] [ half = halved from, each ]
+        if [from ne img] [ pix.drop from ]
+        from = half
+        if [half lt 0] [ more = false ]
+    ]
+    if [from ge 0 and from ne img] [ pix.drop from ]
+    = i
+]
+
+# A frame is finished. What it used may stay for the next one.
+pub fn forget [bool all] int [
+    int i = 0
+    int left = 0
+    while [i lt lib_count] [
+        bool stays = lib[i].used and not all
+        int k = 0
+        while [k lt lib[i].levels] [
+            int img = lib_pics[i mul deepest add k]
+            if [stays] [ lib_pics[left mul deepest add k] = img ]
+            else [ pix.drop img ]
+            k = k add 1
+        ]
+        if [stays] [
+            if [left ne i] [ lib[left] = lib[i] ]
+            lib[left].used = false
+            left = left add 1
+        ]
+        i = i add 1
+    ]
+    lib_count = left
+    = 0
+]
+
+# Room for a picture of `each` whole numbers a pixel: 4 for the colours and how
+# much it covers, or 1 for how much it covers alone.
+fn room_for [int x, int y, int w, int h, int each] int [
+    int tall = h
+    if [each eq 1] [ tall = [h add 3] div 4 ]
+    int img = pix.take_raw x, y, w, tall
+    if [img ge 0] [ pix.imgs[img].h = h ]
+    = img
+]
+# How much a picture covers, as a picture of its own.
+fn cover_of [int from] int [
+    int w = pix.imgs[from].w
+    int h = pix.imgs[from].h
+    int img = room_for pix.imgs[from].x, pix.imgs[from].y, w, h, 1
+    if [img lt 0] [ = img ]
+    ptr int a = pix.imgs[from].d
+    ptr int b = pix.imgs[img].d
+    int n = w mul h
+    int i = 0
+    while [i lt n] [
+        b[i] = a[i mul 4 add 3]
+        i = i add 1
+    ]
+    = img
+]
+
+# Every number becomes the sum of 1, 4, 6, 4 and 1 of itself and two on each
+# side, by 16: first along the rows, then down the columns, a row at a time.
+fn smooth_along [ptr int d, int at, int n, int each, ptr int line] int [
+    int two = each mul 2
+    int i = 0
+    while [i lt two] [
+        line[i] = 0
+        line[two add n add i] = 0
+        i = i add 1
+    ]
+    i = 0
+    while [i lt n] [
+        line[two add i] = d[at add i]
+        i = i add 1
+    ]
+    int three = each mul 3
+    int four = each mul 4
+    i = 0
+    while [i lt n] [
+        d[at add i] = [line[i] add line[i add four] add [4 mul [line[i add each] add line[i add three]]] add [6 mul line[i add two]] add 8] shr 4
+        i = i add 1
+    ]
+    = 0
+]
+fn smooth_down [ptr int d, int n, int h, ptr int line] int [
+    # Two rows as they were, above the one in work.
+    int over = 0
+    int above = n
+    int i = 0
+    while [i lt n mul 2] [
+        line[i] = 0
+        i = i add 1
+    ]
+    int y = 0
+    while [y lt h] [
+        int row = y mul n
+        # Nothing comes after the last two rows, which are empty.
+        int next = low_of [row add n], [[h sub 1] mul n]
+        int last = low_of [row add n add n], [[h sub 1] mul n]
+        i = 0
+        while [i lt n] [
+            int mid = d[row add i]
+            d[row add i] = [line[over add i] add d[last add i] add [4 mul [line[above add i] add d[next add i]]] add [6 mul mid] add 8] shr 4
+            line[over add i] = mid
+            i = i add 1
+        ]
+        # What was just written into `over` is the row above now.
+        int swap = over
+        over = above
+        above = swap
+        y = y add 1
+    ]
+    = 0
+]
+
+# A softer picture with room for what spreads. `from` stays.
+fn blurred [int from, int each] int [
+    int more = 5
+    int fw = pix.imgs[from].w
+    int fh = pix.imgs[from].h
+    int w = fw add more add more
+    int h = fh add more add more
+    int img = room_for [pix.imgs[from].x sub more], [pix.imgs[from].y sub more], w, h, each
+    if [img lt 0] [ = img ]
+    ptr int a = pix.imgs[from].d
+    ptr int d = pix.imgs[img].d
+    int n = w mul each
+    int wide = fw mul each
+    int side = more mul each
+    int y = 0
+    while [y lt h] [
+        int to = y mul n
+        int i = 0
+        while [i lt n] [
+            d[to add i] = 0
+            i = i add 1
+        ]
+        if [y ge more and y lt fh add more] [
+            int row = [y sub more] mul wide
+            to = to add side
+            i = 0
+            while [i lt wide] [
+                d[to add i] = a[row add i]
+                i = i add 1
+            ]
+        ]
+        y = y add 1
+    ]
+    ptr int line = sys.alloc [n mul 2 add 32]
+    int round = 0
+    while [round lt 2] [
+        y = 0
+        while [y lt h] [
+            smooth_along d, [y mul n], n, each, line
+            y = y add 1
+        ]
+        smooth_down d, n, h, line
+        round = round add 1
+    ]
+    sys.free line
+    = img
+]
+
+# Half the size, smoothly. Pixel x comes from the pixels 2x - 1 to 2x + 2.
+fn halved [int from, int each] int [
+    int fw = pix.imgs[from].w
+    int fh = pix.imgs[from].h
+    int x0 = warp.down [[pix.imgs[from].x sub 2] div 2.0]
+    int y0 = warp.down [[pix.imgs[from].y sub 2] div 2.0]
+    int x1 = [warp.up [[pix.imgs[from].x add fw add 1] div 2.0]] add 1
+    int y1 = [warp.up [[pix.imgs[from].y add fh add 1] div 2.0]] add 1
+    int w = x1 sub x0
+    int h = y1 sub y0
+    int img = room_for x0, y0, w, h, each
+    if [img lt 0] [ = img ]
+    ptr int a = pix.imgs[from].d
+    ptr int b = pix.imgs[img].d
+    int dx = x0 mul 2 sub pix.imgs[from].x sub 1
+    int dy = y0 mul 2 sub pix.imgs[from].y sub 1
+    # Four rows as one, with room on both sides for what lies outside.
+    int n = [w mul 2 add 4] mul each
+    ptr int line = sys.alloc n
+    int from_x = high_of 0, dx
+    int until_x = low_of fw, [dx add w add w add 2]
+    int y = 0
+    while [y lt h] [
+        int i = 0
+        while [i lt n] [
+            line[i] = 0
+            i = i add 1
+        ]
+        int j = 0
+        while [j lt 4] [
+            int row = y mul 2 add dy add j
+            int down = 1
+            if [j eq 1 or j eq 2] [ down = 3 ]
+            j = j add 1
+            if [row lt 0 or row ge fh or until_x le from_x] [ continue ]
+            int s = [row mul fw add from_x] mul each
+            int l = [from_x sub dx] mul each
+            int k = [until_x sub from_x] mul each
+            i = 0
+            while [i lt k] [
+                line[l add i] = line[l add i] add [a[s add i] mul down]
+                i = i add 1
+            ]
+        ]
+        int to = y mul w mul each
+        int c = 0
+        while [c lt each] [
+            int x = 0
+            while [x lt w] [
+                int at = x mul 2 mul each add c
+                b[to add [x mul each] add c] = [line[at] add line[at add [3 mul each]] add [3 mul [line[at add each] add line[at add [2 mul each]]]] add 32] shr 6
+                x = x add 1
+            ]
+            c = c add 1
+        ]
+        y = y add 1
+    ]
+    sys.free line
+    = img
+]
+fn high_of [int a, int b] int [
+    if [a gt b] [ = a ]
+    = b
+]
+fn low_of [int a, int b] int [
+    if [a lt b] [ = a ]
+    = b
+]
+
+# One channel of a picture between its pixels.
+fn tap [ptr int d, int w, int h, int each, int c, float x, float y] float [
+    float fx = floor x
+    float fy = floor y
+    int ix = fx as int
+    int iy = fy as int
+    if [ix lt 0 or iy lt 0 or ix ge w sub 1 or iy ge h sub 1] [ = 0.0 ]
+    fx = x sub fx
+    fy = y sub fy
+    int at = [[iy mul w] add ix] mul each add c
+    int under = at add [w mul each]
+    float a = d[at] add [[d[at add each] sub d[at]] mul fx]
+    float b = d[under] add [[d[under add each] sub d[under]] mul fx]
+    = a add [[b sub a] mul fy]
+]
+
+# How one layer throws the shadow of one light on the layer that is worked on.
+# x, y, z and d are three numbers each, for (X, Y, 1) in output pixels: the
+# place on the layer that throws is (x / d, y / d) in pixels of its picture,
+# and z / d says how much of the way to the light lies before it.
+struct Pair [
+    int cast
+    int lamp
+    float x0
+    float x1
+    float x2
+    float y0
+    float y1
+    float y2
+    float z0
+    float z1
+    float z2
+    float d0
+    float d1
+    float d2
+    # The blur in pixels of the picture for a whole way.
+    float soft
+    float dark
+    float through
+    bool endless
+    # One of so many places while the shutter is open.
+    int share
+]
+ptr Pair pairs = null
+int pair_room = 0
+int pair_count = 0
+
+arr float 12 ways = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+# The world place, times w, and w, of (X, Y, 1).
+arr float 12 back = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+
+# Every light through layer `l`, whose picture is `cast`.
+fn add_pairs [int cast, int l, float t, int share] int [
+    if [lib[cast].levels eq 0] [ = 0 ]
+    run.place l, t
+    float ax = run.world_m[0]
+    float ay = run.world_m[4]
+    float az = run.world_m[8]
+    float bx = run.world_m[1]
+    float by = run.world_m[5]
+    float bz = run.world_m[9]
+    float nx = [ay mul bz] sub [az mul by]
+    float ny = [az mul bx] sub [ax mul bz]
+    float nz = [ax mul by] sub [ay mul bx]
+    float area = sqrt [[nx mul nx] add [ny mul ny] add [nz mul nz]]
+    if [not [area gt 0.000000001]] [ = 0 ]
+    run.world_m[2] = nx div area
+    run.world_m[6] = ny div area
+    run.world_m[10] = nz div area
+    if [not run.turn_back []] [ = 0 ]
+    # Output pixels to the space of that layer.
+    int row = 0
+    while [row lt 3] [
+        int k = 0
+        while [k lt 3] [
+            int at = row mul 4
+            ways[row mul 3 add k] = [run.world_m[at] mul back[k]] add [run.world_m[at add 1] mul back[3 add k]] add [run.world_m[at add 2] mul back[6 add k]] add [run.world_m[at add 3] mul back[9 add k]]
+            k = k add 1
+        ]
+        row = row add 1
+    ]
+    float k = lib[cast].k
+    float unit = sqrt area
+    float past = lets l, t
+    int i = 0
+    while [i lt lamp_count] [
+        if [lamp_list[i].shadows] [
+            bool endless = lamp_list[i].kind eq parallel
+            float wx = lamp_list[i].x
+            float wy = lamp_list[i].y
+            float wz = lamp_list[i].z
+            float w = 1.0
+            if [endless] [
+                wx = 0.0 sub lamp_list[i].fx
+                wy = 0.0 sub lamp_list[i].fy
+                wz = 0.0 sub lamp_list[i].fz
+                w = 0.0
+            ]
+            float lx = [run.world_m[0] mul wx] add [run.world_m[1] mul wy] add [run.world_m[2] mul wz] add [run.world_m[3] mul w]
+            float ly = [run.world_m[4] mul wx] add [run.world_m[5] mul wy] add [run.world_m[6] mul wz] add [run.world_m[7] mul w]
+            float lz = [run.world_m[8] mul wx] add [run.world_m[9] mul wy] add [run.world_m[10] mul wz] add [run.world_m[11] mul w]
+            if [pair_count eq pair_room] [
+                pair_room = pair_room mul 2 add 16
+                if [pairs] [ pairs = sys.realloc pairs, pair_room ]
+                else [ pairs = sys.alloc pair_room ]
+            ]
+            int p = pair_count
+            pair_count = pair_count add 1
+            pairs[p].cast = cast
+            pairs[p].lamp = i
+            pairs[p].x0 = [[lx mul ways[6]] sub [lz mul ways[0]]] mul k
+            pairs[p].x1 = [[lx mul ways[7]] sub [lz mul ways[1]]] mul k
+            pairs[p].x2 = [[lx mul ways[8]] sub [lz mul ways[2]]] mul k
+            pairs[p].y0 = [[ly mul ways[6]] sub [lz mul ways[3]]] mul k
+            pairs[p].y1 = [[ly mul ways[7]] sub [lz mul ways[4]]] mul k
+            pairs[p].y2 = [[ly mul ways[8]] sub [lz mul ways[5]]] mul k
+            pairs[p].z0 = ways[6]
+            pairs[p].z1 = ways[7]
+            pairs[p].z2 = ways[8]
+            pairs[p].d0 = [w mul ways[6]] sub [lz mul back[9]]
+            pairs[p].d1 = [w mul ways[7]] sub [lz mul back[10]]
+            pairs[p].d2 = [w mul ways[8]] sub [lz mul back[11]]
+            # A disc of that radius is as soft as half of it. Light from far
+            # away spreads as if it came from 1000 pixels.
+            float soft = lamp_list[i].soft mul 0.5 mul k div unit
+            if [endless] [ soft = soft div 1000.0 ]
+            pairs[p].soft = soft
+            pairs[p].dark = lamp_list[i].dark
+            pairs[p].through = past
+            pairs[p].endless = endless
+            pairs[p].share = share
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# The part of a row where a + b x is not below zero.
+float span_a = 0.0
+float span_b = 0.0
+fn keep_span [float a, float b] int [
+    if [b gt 0.0] [ span_a = high span_a, [[0.0 sub a] div b] ]
+    else [
+        if [b lt 0.0] [ span_b = low span_b, [[0.0 sub a] div b] ]
+        else [ if [a lt 0.0] [ span_b = span_a sub 1.0 ] ]
+    ]
+    = 0
+]
+
+# Where the pixels of a row lie in the picture that throws, and how blurred it is
+# there, in the blur of level 1. Several pixels at once.
+fn find_row [Pair p, float xa, float ya, float za, float da, int x, int end, ptr float at_u, ptr float at_v, ptr float at_s] int [
+    float x0 = p.x0
+    float y0 = p.y0
+    float z0 = p.z0
+    float d0 = p.d0
+    float x1 = p.x1
+    float y1 = p.y1
+    float d1 = p.d1
+    float more = p.soft
+    float by = 1.0 div first_blur
+    while [x le end] [
+        float d = da add [d0 mul x]
+        if [d eq 0.0] [ d = 1.0 ]
+        d = 1.0 div d
+        float u = [xa add [x0 mul x]] mul d
+        float v = [ya add [y0 mul x]] mul d
+        float way = [za add [z0 mul x]] mul d
+        # From one pixel to the next the picture may take larger steps.
+        float ux = x0 sub [u mul d0]
+        float uy = x1 sub [u mul d1]
+        float vx = y0 sub [v mul d0]
+        float vy = y1 sub [v mul d1]
+        float step = [[ux mul ux] add [uy mul uy] add [vx mul vx] add [vy mul vy]] mul d mul d
+        float soft = way mul more
+        at_u[x] = u
+        at_v[x] = v
+        at_s[x] = [sqrt [[soft mul soft] add [[high 0.0, [step sub 5.0]] mul 0.05]]] mul by
+        x = x add 1
+    ]
+    = 0
+]
+
+# What gets through one layer, times `thr` of a row, from x0 up to x1. `spot`
+# has room for three rows.
+fn shade_row [Pair p, float sx, float sy, int x0, int x1, ptr float thr, ptr float dif, ptr float spot_u, ptr float spot_v, ptr float spot_s] int [
+    int first = p.cast mul deepest
+    int each = lib[p.cast].each
+    int cover = each sub 1
+    bool plain = p.through le 0.0
+    int levels = lib[p.cast].levels
+    int img = lib_pics[first]
+    # As functions of the pixel in this row.
+    float xa = p.x2 add [p.x1 mul sy] add [p.x0 mul sx]
+    float ya = p.y2 add [p.y1 mul sy] add [p.y0 mul sx]
+    float za = p.z2 add [p.z1 mul sy] add [p.z0 mul sx]
+    float da = p.d2 add [p.d1 mul sy] add [p.d0 mul sx]
+    float spread = p.soft mul 3.5
+    float left = pix.imgs[img].x sub 1.0
+    float top = pix.imgs[img].y sub 1.0
+    float right = pix.imgs[img].x add pix.imgs[img].w add 1.0
+    float bottom = pix.imgs[img].y add pix.imgs[img].h add 1.0
+    # Nothing shades itself, or what lies on the same plane.
+    float least = 0.00001
+    if [p.endless] [ least = 0.01 ]
+    int side = 0
+    while [side lt 2] [
+        float g = 1.0
+        if [side eq 1] [ g = 0.0 sub 1.0 ]
+        side = side add 1
+        span_a = x0
+        span_b = x1 sub 1.0
+        keep_span [g mul da], [g mul p.d0]
+        keep_span [g mul [za sub [least mul da]]], [g mul [p.z0 sub [least mul p.d0]]]
+        if [not p.endless] [ keep_span [g mul [da sub za]], [g mul [p.d0 sub p.z0]] ]
+        keep_span [g mul [xa sub [left mul da] add [spread mul za]]], [g mul [p.x0 sub [left mul p.d0] add [spread mul p.z0]]]
+        keep_span [g mul [[right mul da] sub xa add [spread mul za]]], [g mul [[right mul p.d0] sub p.x0 add [spread mul p.z0]]]
+        keep_span [g mul [ya sub [top mul da] add [spread mul za]]], [g mul [p.y0 sub [top mul p.d0] add [spread mul p.z0]]]
+        keep_span [g mul [[bottom mul da] sub ya add [spread mul za]]], [g mul [[bottom mul p.d0] sub p.y0 add [spread mul p.z0]]]
+        if [not [span_a le span_b]] [ continue ]
+        int x = warp.up span_a
+        int end = warp.down span_b
+        find_row p, xa, ya, za, da, x, end, spot_u, spot_v, spot_s
+        while [x le end] [
+            if [dif[x] eq 0.0 or thr[x mul 3] add thr[x mul 3 add 1] add thr[x mul 3 add 2] eq 0.0] [
+                x = x add 1
+                continue
+            ]
+            float u = spot_u[x]
+            float v = spot_v[x]
+            float soft = spot_s[x]
+            int level = 0
+            float unit = 1.0
+            float part = soft
+            if [soft ge 1.0] [
+                level = 1
+                while [part ge 2.0 and level lt levels sub 1] [
+                    part = part div 2.0
+                    unit = unit mul 2.0
+                    level = level add 1
+                ]
+                part = low 1.0, [part sub 1.0]
+            ]
+            int next = level add 1
+            if [next ge levels] [
+                next = level
+                part = 0.0
+            ]
+            int one = lib_pics[first add level]
+            int two = lib_pics[first add next]
+            float scale = 1.0 div unit
+            float half = scale
+            if [level gt 0] [ half = scale mul 0.5 ]
+            float ax = u mul scale sub pix.imgs[one].x sub 0.5
+            float ay = v mul scale sub pix.imgs[one].y sub 0.5
+            float bx = u mul half sub pix.imgs[two].x sub 0.5
+            float by = v mul half sub pix.imgs[two].y sub 0.5
+            float a = tap pix.imgs[one].d, pix.imgs[one].w, pix.imgs[one].h, each, cover, ax, ay
+            if [part gt 0.0] [ a = a add [[[tap pix.imgs[two].d, pix.imgs[two].w, pix.imgs[two].h, each, cover, bx, by] sub a] mul part] ]
+            if [a gt 0.0] [
+                float past = 1.0 sub [[low 1.0, [a div 8192.0]] mul p.dark]
+                int c = 0
+                while [c lt 3] [
+                    a = 0.0
+                    if [not plain] [
+                        # Its colours come through on top of what passes beside it.
+                        a = tap pix.imgs[one].d, pix.imgs[one].w, pix.imgs[one].h, 4, c, ax, ay
+                        if [part gt 0.0] [ a = a add [[[tap pix.imgs[two].d, pix.imgs[two].w, pix.imgs[two].h, 4, c, bx, by] sub a] mul part] ]
+                        a = a div 8192.0 mul p.dark mul p.through
+                    ]
+                    thr[x mul 3 add c] = thr[x mul 3 add c] mul [past add a]
+                    c = c add 1
+                ]
+            ]
+            x = x add 1
+        ]
+    ]
+    = 0
+]
+
+fn capped [float x] int [
+    if [x gt 1048576.0] [ = 1048576 ]
+    if [not [x gt 0.0]] [ = 0 ]
+    = [x add 0.5] as int
+]
+
+# Starts on a layer: what it is made of, and no shadows yet. False when lights
+# do nothing to it.
+pub fn begin [int l, float t] bool [
+    pair_count = 0
+    if [not touches l, t] [ = false ]
+    material l, t
+    = true
+]
+
+# Finds where the pixels of its picture lie. False when it can not be seen.
+pub fn plane [int l, float t, float s] bool [
+    if [not [space.surface l, t, s]] [ = false ]
+    back = space.back
+    = true
+]
+
+# A layer in motion is added as often as it says in `share`, at one time after
+# the other.
+pub fn shadow_of [int cast, int l, float t, int share] int [ = add_pairs cast, l, t, share ]
+
+# Puts the light on a finished picture of the layer, in place.
+pub fn shine [int img, int l, float t] int [
+    run.place l, t
+    float px = run.world_m[3]
+    float py = run.world_m[7]
+    float pz = run.world_m[11]
+    float nx = [run.world_m[4] mul run.world_m[9]] sub [run.world_m[8] mul run.world_m[5]]
+    float ny = [run.world_m[8] mul run.world_m[1]] sub [run.world_m[0] mul run.world_m[9]]
+    float nz = [run.world_m[0] mul run.world_m[5]] sub [run.world_m[4] mul run.world_m[1]]
+    float long = sqrt [[nx mul nx] add [ny mul ny] add [nz mul nz]]
+    if [not [long gt 0.000000001]] [ = img ]
+    run.view m.layers[l].comp, t
+    if [not run.turn_back []] [ = img ]
+    float ex = run.world_m[3]
+    float ey = run.world_m[7]
+    float ez = run.world_m[11]
+    # The side that is seen.
+    if [[[ex sub px] mul nx] add [[ey sub py] mul ny] add [[ez sub pz] mul nz] lt 0.0] [ long = 0.0 sub long ]
+    nx = nx div long
+    ny = ny div long
+    nz = nz div long
+
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    # A row of each: how much light falls on it, how strong it is, how much
+    # shines back, what the shadows leave, and the sums over all lights with and without shadows.
+    ptr float dif = sys.alloc w
+    ptr float lig = sys.alloc w
+    ptr float spc = sys.alloc w
+    ptr float thr = sys.alloc [w mul 3]
+    ptr float sum = sys.alloc [w mul 3]
+    ptr float shiny = sys.alloc [w mul 3]
+    ptr float bare = sys.alloc [w mul 3]
+    ptr float all = sys.alloc [w mul 3]
+    ptr float now = sys.alloc [w mul 3]
+    ptr float spot_u = sys.alloc w
+    ptr float spot_v = sys.alloc w
+    ptr float spot_s = sys.alloc w
+    float ar = 0.0
+    float ag = 0.0
+    float ab = 0.0
+    int i = 0
+    while [i lt lamp_count] [
+        if [lamp_list[i].kind eq ambient] [
+            ar = ar add lamp_list[i].r
+            ag = ag add lamp_list[i].g
+            ab = ab add lamp_list[i].b
+        ]
+        i = i add 1
+    ]
+    bool compare = not lit or takes eq only
+    if [compare] [
+        m_ambient = 1.0
+        m_diffuse = 1.0
+        m_specular = 0.0
+    ]
+    ar = ar mul m_ambient
+    ag = ag mul m_ambient
+    ab = ab mul m_ambient
+    bool shine_on = m_specular gt 0.0
+    if [shine_on] [ make_gloss [] ]
+
+    int y = 0
+    while [y lt h] [
+        ptr int d = pix.imgs[img].d
+        int row = y mul w mul 4
+        int x0 = 0
+        int x1 = w
+        while [x0 lt x1 and d[row add [x0 mul 4] add 3] eq 0] [ x0 = x0 add 1 ]
+        while [x1 gt x0] [
+            if [d[row add [x1 mul 4] sub 1] ne 0] [ break ]
+            x1 = x1 sub 1
+        ]
+        float sx = pix.imgs[img].x add 0.5
+        float sy = pix.imgs[img].y add y add 0.5
+        y = y add 1
+        if [x0 ge x1] [ continue ]
+        int x = x0
+        while [x lt x1] [
+            sum[x mul 3] = ar
+            sum[x mul 3 add 1] = ag
+            sum[x mul 3 add 2] = ab
+            bare[x mul 3] = ar
+            bare[x mul 3 add 1] = ag
+            bare[x mul 3 add 2] = ab
+            shiny[x mul 3] = 0.0
+            shiny[x mul 3 add 1] = 0.0
+            shiny[x mul 3 add 2] = 0.0
+            x = x add 1
+        ]
+        i = 0
+        while [i lt lamp_count] [
+            int lamp = i
+            i = i add 1
+            if [lamp_list[lamp].kind eq ambient] [ continue ]
+            if [not [light_row lamp_list[lamp], sx, sy, x0, x1, nx, ny, nz, lig, dif]] [ continue ]
+            if [shine_on] [ shine_row lamp_list[lamp], sx, sy, x0, x1, nx, ny, nz, ex, ey, ez, lig, spc ]
+            x = x0
+            bool shaded = lamp_list[lamp].shadows and takes ne not_at_all and pair_count gt 0
+            if [shaded] [
+                fill_row thr, x0, x1, 1.0
+                int p = 0
+                int done = 0
+                while [p lt pair_count] [
+                    if [pairs[p].lamp eq lamp] [
+                        if [pairs[p].share eq 1] [ shade_row pairs[p], sx, sy, x0, x1, thr, dif, spot_u, spot_v, spot_s ]
+                        else [
+                            if [done eq 0] [ fill_row all, x0, x1, 0.0 ]
+                            fill_row now, x0, x1, 1.0
+                            shade_row pairs[p], sx, sy, x0, x1, now, dif, spot_u, spot_v, spot_s
+                            done = done add 1
+                            add_row all, now, x0, x1
+                            if [last_place p] [
+                                # Seen from its edge it throws nothing.
+                                fill_row now, x0, x1, [1.0 mul [pairs[p].share sub done]]
+                                add_row all, now, x0, x1
+                                times_row thr, all, x0, x1, [1.0 div pairs[p].share]
+                                done = 0
+                            ]
+                        ]
+                    ]
+                    p = p add 1
+                ]
+            ]
+            float r = lamp_list[lamp].r
+            float g = lamp_list[lamp].g
+            float b = lamp_list[lamp].b
+            if [compare] [ pour [bare as ptr Three], dif, x0, x1, [r mul m_diffuse], [g mul m_diffuse], [b mul m_diffuse] ]
+            if [shaded] [ pour_past [sum as ptr Three], dif, [thr as ptr Three], x0, x1, [r mul m_diffuse], [g mul m_diffuse], [b mul m_diffuse] ]
+            else [ pour [sum as ptr Three], dif, x0, x1, [r mul m_diffuse], [g mul m_diffuse], [b mul m_diffuse] ]
+            if [shine_on] [
+                if [shaded] [ pour_past [shiny as ptr Three], spc, [thr as ptr Three], x0, x1, [r mul m_specular], [g mul m_specular], [b mul m_specular] ]
+                else [ pour [shiny as ptr Three], spc, x0, x1, [r mul m_specular], [g mul m_specular], [b mul m_specular] ]
+            ]
+        ]
+        x = x0
+        if [compare] [
+            while [x lt x1] [
+                int at = x mul 3
+                int to = row add [x mul 4]
+                x = x add 1
+                if [takes eq only] [
+                    # Nothing but the shadow, as a black picture.
+                    float full = bare[at] add bare[at add 1] add bare[at add 2]
+                    float left = 1.0
+                    if [full gt 0.000001] [ left = [sum[at] add sum[at add 1] add sum[at add 2]] div full ]
+                    d[to] = 0
+                    d[to add 1] = 0
+                    d[to add 2] = 0
+                    d[to add 3] = [d[to add 3] mul [1.0 sub [low 1.0, left]] add 0.5] as int
+                    continue
+                ]
+                int c = 0
+                while [c lt 3] [
+                    if [bare[at add c] gt 0.000001] [ d[to add c] = capped [d[to add c] mul sum[at add c] div bare[at add c]] ]
+                    c = c add 1
+                ]
+            ]
+            continue
+        ]
+        light_up [d as ptr Dot], [row div 4], [sum as ptr Three], [shiny as ptr Three], x0, x1, m_metal
+    ]
+    sys.free dif
+    sys.free lig
+    sys.free spc
+    sys.free thr
+    sys.free sum
+    sys.free shiny
+    sys.free bare
+    sys.free all
+    sys.free now
+    sys.free spot_u
+    sys.free spot_v
+    sys.free spot_s
+    = img
+]
+
+# Does no other place of the same layer and light come after this one?
+fn last_place [int p] bool [
+    int i = p add 1
+    while [i lt pair_count] [
+        if [pairs[i].cast ne pairs[p].cast] [ = true ]
+        if [pairs[i].lamp eq pairs[p].lamp] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# The numbers of a pixel side by side, so that several pixels go at once.
+struct Three [
+    float r
+    float g
+    float b
+]
+struct Dot [
+    int r
+    int g
+    int b
+    int a
+]
+fn pour [ptr Three to, ptr float by, int x0, int x1, float r, float g, float b] int [
+    int x = x0
+    while [x lt x1] [
+        float k = by[x]
+        to[x].r = to[x].r add [k mul r]
+        to[x].g = to[x].g add [k mul g]
+        to[x].b = to[x].b add [k mul b]
+        x = x add 1
+    ]
+    = 0
+]
+fn pour_past [ptr Three to, ptr float by, ptr Three past, int x0, int x1, float r, float g, float b] int [
+    int x = x0
+    while [x lt x1] [
+        float k = by[x]
+        to[x].r = to[x].r add [k mul r mul past[x].r]
+        to[x].g = to[x].g add [k mul g mul past[x].g]
+        to[x].b = to[x].b add [k mul b mul past[x].b]
+        x = x add 1
+    ]
+    = 0
+]
+fn light_up [ptr Dot d, int row, ptr Three sum, ptr Three shiny, int x0, int x1, float metal] int [
+    int x = x0
+    while [x lt x1] [
+        float a = d[row add x].a mul [1.0 sub metal]
+        float r = shiny[x].r
+        float g = shiny[x].g
+        float b = shiny[x].b
+        r = [d[row add x].r mul [sum[x].r add [r mul metal]]] add [a mul r]
+        g = [d[row add x].g mul [sum[x].g add [g mul metal]]] add [a mul g]
+        b = [d[row add x].b mul [sum[x].b add [b mul metal]]] add [a mul b]
+        d[row add x].r = [[low 1048576.0, [high 0.0, r]] add 0.5] as int
+        d[row add x].g = [[low 1048576.0, [high 0.0, g]] add 0.5] as int
+        d[row add x].b = [[low 1048576.0, [high 0.0, b]] add 0.5] as int
+        x = x add 1
+    ]
+    = 0
+]
+
+# Rows of three numbers a pixel.
+fn fill_row [ptr float to, int x0, int x1, float k] int [
+    int i = x0 mul 3
+    while [i lt x1 mul 3] [
+        to[i] = k
+        i = i add 1
+    ]
+    = 0
+]
+fn add_row [ptr float to, ptr float from, int x0, int x1] int [
+    int i = x0 mul 3
+    while [i lt x1 mul 3] [
+        to[i] = to[i] add from[i]
+        i = i add 1
+    ]
+    = 0
+]
+fn times_row [ptr float to, ptr float from, int x0, int x1, float k] int [
+    int i = x0 mul 3
+    while [i lt x1 mul 3] [
+        to[i] = to[i] mul from[i] mul k
+        i = i add 1
+    ]
+    = 0
+]
+
+# A highlight, by the square of its cosine. Made anew when a layer shines
+# differently.
+ptr float gloss = null
+float gloss_of = 0.0
+fn make_gloss [] int [
+    if [not gloss] [ gloss = sys.alloc 16386 ]
+    if [gloss_of eq m_shine] [ = 0 ]
+    gloss_of = m_shine
+    int i = 0
+    while [i lt 16386] [
+        gloss[i] = pow [i div 16384.0], [m_shine mul 0.5]
+        i = i add 1
+    ]
+    = 0
+]
+
+# How strong one light is on a row, in `lig`, and how much of that falls on the
+# layer, in `dif`. False when nothing does. The loops here have no way out in
+# the middle, so that several pixels go through at once.
+fn light_row [Lamp o, float sx, float sy, int x0, int x1, float nx, float ny, float nz, ptr float lig, ptr float dif] bool [
+    float xa = back[2] add [back[1] mul sy] add [back[0] mul sx]
+    float ya = back[5] add [back[4] mul sy] add [back[3] mul sx]
+    float za = back[8] add [back[7] mul sy] add [back[6] mul sx]
+    float wa = back[11] add [back[10] mul sy] add [back[9] mul sx]
+    float xb = back[0]
+    float yb = back[3]
+    float zb = back[6]
+    float wb = back[9]
+    bool cone = o.kind eq spot
+    int fall = o.fall
+    float ox = o.x
+    float oy = o.y
+    float oz = o.z
+    float fx = o.fx
+    float fy = o.fy
+    float fz = o.fz
+    float outer = o.outer
+    float inner = o.inner
+    float radius = o.radius
+    float distance = o.distance
+    float past = 0.0 sub through
+    float most = 0.0
+    int x = x0
+    if [o.kind eq parallel] [
+        most = 0.0 sub [[fx mul nx] add [fy mul ny] add [fz mul nz]]
+        if [most lt 0.0] [ most = most mul past ]
+        while [x lt x1] [
+            lig[x] = 1.0
+            dif[x] = most
+            x = x add 1
+        ]
+        = most gt 0.0
+    ]
+    while [x lt x1] [
+        float w = 1.0 div [wa add [wb mul x]]
+        float lx = ox sub [[xa add [xb mul x]] mul w]
+        float ly = oy sub [[ya add [yb mul x]] mul w]
+        float lz = oz sub [[za add [zb mul x]] mul w]
+        float far = high 0.000001, [sqrt [[lx mul lx] add [ly mul ly] add [lz mul lz]]]
+        float by = 1.0 div far
+        float k = 1.0
+        if [cone] [
+            float c = 0.0 sub [[[lx mul fx] add [ly mul fy] add [lz mul fz]] mul by]
+            c = low 1.0, [high 0.0, [[c sub outer] div [inner sub outer]]]
+            k = c mul c mul [3.0 sub [2.0 mul c]]
+        ]
+        if [fall eq 1] [
+            float c = low 1.0, [high 0.0, [1.0 sub [[far sub radius] div distance]]]
+            k = k mul [c mul c mul [3.0 sub [2.0 mul c]]]
+        ]
+        if [fall eq 2] [ k = k mul [low 1.0, [radius mul radius mul by mul by]] ]
+        float face = [[lx mul nx] add [ly mul ny] add [lz mul nz]] mul by
+        # Light from behind that comes through.
+        if [face lt 0.0] [ face = face mul past ]
+        face = face mul k
+        most = high most, face
+        lig[x] = k
+        dif[x] = face
+        x = x add 1
+    ]
+    = most gt 0.0
+]
+
+# How much of it shines back to who looks from (ex, ey, ez).
+fn shine_row [Lamp o, float sx, float sy, int x0, int x1, float nx, float ny, float nz, float ex, float ey, float ez, ptr float lig, ptr float spc] int [
+    float xa = back[2] add [back[1] mul sy] add [back[0] mul sx]
+    float ya = back[5] add [back[4] mul sy] add [back[3] mul sx]
+    float za = back[8] add [back[7] mul sy] add [back[6] mul sx]
+    float wa = back[11] add [back[10] mul sy] add [back[9] mul sx]
+    float xb = back[0]
+    float yb = back[3]
+    float zb = back[6]
+    float wb = back[9]
+    # A parallel light comes from the same side everywhere.
+    float near = 1.0
+    float ox = o.x
+    float oy = o.y
+    float oz = o.z
+    if [o.kind eq parallel] [
+        near = 0.0
+        ox = 0.0 sub o.fx
+        oy = 0.0 sub o.fy
+        oz = 0.0 sub o.fz
+    ]
+    int x = x0
+    while [x lt x1] [
+        float w = 1.0 div [wa add [wb mul x]]
+        float px = [xa add [xb mul x]] mul w
+        float py = [ya add [yb mul x]] mul w
+        float pz = [za add [zb mul x]] mul w
+        float lx = ox sub [px mul near]
+        float ly = oy sub [py mul near]
+        float lz = oz sub [pz mul near]
+        float by = 1.0 div [sqrt [[lx mul lx] add [ly mul ly] add [lz mul lz] add 0.000000000001]]
+        lx = lx mul by
+        ly = ly mul by
+        lz = lz mul by
+        float face = [lx mul nx] add [ly mul ny] add [lz mul nz]
+        float vx = ex sub px
+        float vy = ey sub py
+        float vz = ez sub pz
+        by = 1.0 div [sqrt [[vx mul vx] add [vy mul vy] add [vz mul vz] add 0.000001]]
+        vx = vx mul by add lx
+        vy = vy mul by add ly
+        vz = vz mul by add lz
+        float half = [vx mul nx] add [vy mul ny] add [vz mul nz]
+        float all = [vx mul vx] add [vy mul vy] add [vz mul vz] add 0.000000000001
+        float square = low 1.0, [half mul half div all]
+        if [face le 0.0] [ square = 0.0 ]
+        if [half le 0.0] [ square = 0.0 ]
+        spc[x] = square mul 16384.0
+        x = x add 1
+    ]
+    ptr float table = gloss
+    x = x0
+    while [x lt x1] [
+        float at = spc[x]
+        int i = at as int
+        float a = table[i]
+        spc[x] = [a add [[table[i add 1] sub a] mul [at sub i]]] mul lig[x]
+        x = x add 1
+    ]
+    = 0
+]

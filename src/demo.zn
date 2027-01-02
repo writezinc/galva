@@ -1,0 +1,16 @@
+# The example projects, each in a file of its own.
+use './model.zn' as m
+use './demo_type.zn' as demo_type
+use './demo_mark.zn' as demo_mark
+use './demo_orbit.zn' as demo_orbit
+
+# Adds an example project to what is open and returns its composition.
+pub fn build [int which] int [
+    int made = match which [
+        is 1 [ demo_mark.build [] ]
+        is 2 [ demo_orbit.build [] ]
+        else [ demo_type.build [] ]
+    ]
+    m.touch []
+    = made
+]

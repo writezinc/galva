@@ -1,0 +1,458 @@
+# The catalogue describes everything a layer can hold: which properties a
+# transform, a shape, a mask, a text animator or an effect has, what they are
+# called, and what they start with. The model creates properties from it, the
+# timeline and the controls list them from it, and project files name them by
+# their keys, so a key must never change once it has shipped.
+
+# Where an entry can be used.
+pub int in_layer = 1
+pub int in_shape = 2
+pub int in_mask = 3
+pub int in_animator = 4
+pub int in_effect = 5
+pub int in_style = 6
+
+# Value types.
+pub int t_number = 1
+pub int t_angle = 2
+pub int t_percent = 3
+pub int t_point = 4
+pub int t_scale = 5
+pub int t_color = 6
+pub int t_toggle = 7
+pub int t_choice = 8
+pub int t_text = 9
+pub int t_font = 10
+pub int t_path = 11
+pub int t_layer = 12
+
+# Blend modes by number, as `Layer.blend` and project files have them. Only
+# ever add to the end.
+pub str blend_list = 'Normal,Dissolve,Dancing dissolve,Darken,Multiply,Color burn,Linear burn,Darker color,Add,Lighten,Screen,Color dodge,Linear dodge,Lighter color,Overlay,Soft light,Hard light,Linear light,Vivid light,Pin light,Hard mix,Difference,Exclusion,Subtract,Divide,Hue,Saturation,Color,Luminosity,Stencil alpha,Stencil luma,Silhouette alpha,Silhouette luma,Alpha add'
+pub int blend_count = 34
+
+pub struct Entry [
+    pub int space
+    pub str key
+    pub str label
+    pub str group
+    pub int first
+    pub int count
+]
+
+# `section` groups the parameters of one entry in the controls. `lo` and `hi`
+# are hard limits; `step` is the change for one pixel of dragging a number.
+# `list` holds the unit of a number or the comma-separated choices.
+pub struct Param [
+    pub int entry
+    pub str key
+    pub str label
+    pub str section
+    pub int kind
+    pub int dims
+    pub float d0
+    pub float d1
+    pub float d2
+    pub float d3
+    pub float lo
+    pub float hi
+    pub float step
+    pub str list
+    pub str words
+]
+
+pub ptr Entry entries = null
+pub int entry_count = 0
+pub ptr Param params = null
+pub int param_count = 0
+int entry_room = 0
+int param_room = 0
+str now_section = ''
+float far = 1000000.0
+
+pub fn entry [int space, str key, str label, str group] int [
+    if [entry_count eq entry_room] [
+        entry_room = entry_room mul 2 add 64
+        if [entries] [ entries = sys.realloc entries, entry_room ]
+        else [ entries = sys.alloc entry_room ]
+    ]
+    entries[entry_count] = Entry [space, key, label, group, param_count, 0]
+    now_section = ''
+    entry_count = entry_count add 1
+    = entry_count sub 1
+]
+
+pub fn section [str label] int [
+    now_section = label
+    = 0
+]
+
+fn add [str key, str label, int kind, int dims, float d0, float d1, float d2, float d3, float lo, float hi, float step, str list, str words] int [
+    if [param_count eq param_room] [
+        param_room = param_room mul 2 add 512
+        if [params] [ params = sys.realloc params, param_room ]
+        else [ params = sys.alloc param_room ]
+    ]
+    int e = entry_count sub 1
+    params[param_count] = Param [e, key, label, now_section, kind, dims, d0, d1, d2, d3, lo, hi, step, list, words]
+    param_count = param_count add 1
+    entries[e].count = entries[e].count add 1
+    = param_count sub 1
+]
+
+pub fn number [str key, str label, float start, float lo, float hi, float step, str unit] int [
+    = add key, label, t_number, 1, start, 0.0, 0.0, 0.0, lo, hi, step, unit, ''
+]
+pub fn angle [str key, str label, float start] int [
+    = add key, label, t_angle, 1, start, 0.0, 0.0, 0.0, [0.0 sub far], far, 0.5, '°', ''
+]
+pub fn percent [str key, str label, float start, float lo, float hi] int [
+    = add key, label, t_percent, 1, start, 0.0, 0.0, 0.0, lo, hi, 0.5, '%', ''
+]
+# An effect point starts at this percentage of the layer's size, see
+# `model.default_point`. Everywhere else the numbers are used as they are.
+pub fn point [str key, str label, float x, float y] int [
+    = add key, label, t_point, 2, x, y, 0.0, 0.0, [0.0 sub far], far, 1.0, 'px', ''
+]
+pub fn point3 [str key, str label, float x, float y, float z] int [
+    = add key, label, t_point, 3, x, y, z, 0.0, [0.0 sub far], far, 1.0, 'px', ''
+]
+pub fn turns3 [str key, str label] int [
+    = add key, label, t_point, 3, 0.0, 0.0, 0.0, 0.0, [0.0 sub far], far, 0.5, '°', ''
+]
+pub fn scale [str key, str label, int dims] int [
+    = add key, label, t_scale, dims, 100.0, 100.0, 100.0, 0.0, [0.0 sub far], far, 0.5, '%', ''
+]
+# Colours are red, green, blue and alpha from 0 to 1.
+pub fn color [str key, str label, float r, float g, float b] int [
+    = add key, label, t_color, 4, r, g, b, 1.0, 0.0, 1.0, 0.01, '', ''
+]
+pub fn toggle [str key, str label, int on] int [
+    = add key, label, t_toggle, 1, on, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, '', ''
+]
+pub fn choice [str key, str label, int start, str list] int [
+    = add key, label, t_choice, 1, start, 0.0, 0.0, 0.0, 0.0, 999.0, 1.0, list, ''
+]
+pub fn text [str key, str label, str start] int [
+    = add key, label, t_text, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, '', start
+]
+pub fn font [str key, str label, str start] int [
+    = add key, label, t_font, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, '', start
+]
+pub fn path [str key, str label] int [
+    = add key, label, t_path, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, '', ''
+]
+# Another layer in the same composition, or -1.
+pub fn layer [str key, str label] int [
+    = add key, label, t_layer, 1, [0.0 sub 1.0], 0.0, 0.0, 0.0, [0.0 sub 1.0], far, 1.0, '', ''
+]
+
+pub fn find_entry [int space, str key] int [
+    int i = 0
+    while [i lt entry_count] [
+        if [entries[i].space eq space] [
+            if [str.eq entries[i].key, key] [ = i ]
+        ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+pub fn find_param [int e, str key] int [
+    if [e lt 0] [ = 0 sub 1 ]
+    int i = entries[e].first
+    int end = i add entries[e].count
+    while [i lt end] [
+        if [str.eq params[i].key, key] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+# The number of comma-separated choices.
+pub fn choice_count [int p] int [
+    str list = params[p].list
+    int n = 1
+    int i = 0
+    int end = str.len list
+    while [i lt end] [
+        if [[str.at list, i] eq 44] [ n = n add 1 ]
+        i = i add 1
+    ]
+    = n
+]
+
+# The caller frees the returned name.
+pub fn choice_name [int p, int index] str [ = item params[p].list, index ]
+
+# One name of a comma-separated list. The caller frees it.
+pub fn item [str list, int index] str [
+    int end = str.len list
+    int i = 0
+    while [index gt 0 and i lt end] [
+        if [[str.at list, i] eq 44] [ index = index sub 1 ]
+        i = i add 1
+    ]
+    int start = i
+    while [i lt end] [
+        if [[str.at list, i] eq 44] [ break ]
+        i = i add 1
+    ]
+    = str.slice list, start, i
+]
+
+# Can this kind of value change over time by itself, or does it only jump?
+pub fn blends [int kind] bool [
+    = [kind ge t_number and kind le t_color] or kind eq t_path
+]
+
+# Everything except effects, which live in fx_specs.zn.
+pub fn base [] int [
+    if [entry_count gt 0] [ = 0 ]
+    int free = 0
+
+    entry in_layer, 'transform', 'Transform', ''
+    point3 'anchor', 'Anchor point', 0.0, 0.0, 0.0
+    point3 'position', 'Position', 0.0, 0.0, 0.0
+    number 'position_x', 'X position', 0.0, [0.0 sub far], far, 1.0, 'px'
+    number 'position_y', 'Y position', 0.0, [0.0 sub far], far, 1.0, 'px'
+    number 'position_z', 'Z position', 0.0, [0.0 sub far], far, 1.0, 'px'
+    scale 'scale', 'Scale', 3
+    angle 'rotation_x', 'X rotation', 0.0
+    angle 'rotation_y', 'Y rotation', 0.0
+    angle 'rotation', 'Rotation', 0.0
+    percent 'opacity', 'Opacity', 100.0, 0.0, 100.0
+    # Which way it faces before the three rotations turn it.
+    turns3 'orientation', 'Orientation'
+
+    entry in_layer, 'solid', 'Solid', ''
+    color 'color', 'Color', 0.5, 0.5, 0.5
+    number 'width', 'Width', 100.0, 1.0, 16384.0, 1.0, 'px'
+    number 'height', 'Height', 100.0, 1.0, 16384.0, 1.0, 'px'
+
+    entry in_layer, 'text', 'Text', ''
+    text 'source', 'Source text', 'Text'
+    font 'font', 'Font', 'Inter'
+    choice 'weight', 'Weight', 5, 'Thin,Extra light,Light,Regular,Medium,Semibold,Bold,Extra bold,Black'
+    toggle 'italic', 'Italic', 0
+    number 'size', 'Size', 120.0, 1.0, 4000.0, 1.0, 'px'
+    toggle 'fill_on', 'Fill', 1
+    color 'fill', 'Fill color', 1.0, 1.0, 1.0
+    toggle 'stroke_on', 'Stroke', 0
+    color 'stroke', 'Stroke color', 0.0, 0.0, 0.0
+    number 'stroke_width', 'Stroke width', 4.0, 0.0, 1000.0, 0.2, 'px'
+    number 'tracking', 'Tracking', 0.0, [0.0 sub 1000.0], 10000.0, 1.0, ''
+    percent 'leading', 'Line height', 120.0, 0.0, 1000.0
+    choice 'align', 'Align', 1, 'Left,Center,Right'
+    number 'box', 'Box width', 0.0, 0.0, 16384.0, 1.0, 'px'
+    # The line runs around a circle of this radius; 0 is straight, below 0 the
+    # letters stand inside.
+    number 'circle', 'Circle', 0.0, [0.0 sub far], far, 1.0, 'px'
+    angle 'around', 'Around', 0.0
+    # Or along the path of one of the layer's masks.
+    choice 'along', 'Follow path', 0, 'None,Mask 1,Mask 2,Mask 3,Mask 4,Mask 5,Mask 6,Mask 7,Mask 8'
+    number 'along_start', 'First margin', 0.0, [0.0 sub far], far, 1.0, 'px'
+    number 'along_end', 'Last margin', 0.0, [0.0 sub far], far, 1.0, 'px'
+    toggle 'along_back', 'Reverse path', 0
+    toggle 'along_turn', 'Turn letters', 1
+    toggle 'along_fit', 'Spread out', 0
+
+    entry in_layer, 'time', 'Time', ''
+    number 'remap', 'Time remap', 0.0, 0.0, far, 0.02, 's'
+
+    entry in_layer, 'audio', 'Audio', ''
+    number 'level', 'Level', 0.0, [0.0 sub 96.0], 24.0, 0.1, 'dB'
+    percent 'pan', 'Pan', 0.0, [0.0 sub 100.0], 100.0
+
+    entry in_layer, 'camera', 'Camera', ''
+    number 'zoom', 'Zoom', 1777.8, 1.0, far, 2.0, 'px'
+    toggle 'dof', 'Depth of field', 0
+    number 'focus', 'Focus distance', 1777.8, 1.0, far, 2.0, 'px'
+    number 'aperture', 'Aperture', 25.0, 0.0, 10000.0, 0.5, 'px'
+
+    entry in_layer, 'light', 'Light', ''
+    choice 'kind', 'Type', 0, 'Point,Spot,Parallel,Ambient'
+    color 'color', 'Color', 1.0, 1.0, 1.0
+    percent 'intensity', 'Intensity', 100.0, 0.0, 2000.0
+    number 'cone', 'Cone angle', 90.0, 0.0, 180.0, 0.5, '°'
+    percent 'feather', 'Cone feather', 50.0, 0.0, 100.0
+    choice 'falloff', 'Falloff', 0, 'None,Smooth,Inverse square'
+    number 'radius', 'Falloff starts', 500.0, 0.0, far, 2.0, 'px'
+    number 'distance', 'Falloff distance', 500.0, 0.0, far, 2.0, 'px'
+    toggle 'shadows', 'Shadows', 1
+    percent 'darkness', 'Darkness', 100.0, 0.0, 100.0
+    number 'softness', 'Softness', 40.0, 0.0, 10000.0, 0.5, 'px'
+
+    entry in_layer, 'material', 'Material', ''
+    toggle 'lit', 'Gets light', 1
+    choice 'casts', 'Casts shadow', 1, 'Off,On,Only'
+    choice 'takes', 'Gets shadow', 1, 'Off,On,Only'
+    percent 'transmission', 'Light through', 0.0, 0.0, 100.0
+    percent 'ambient', 'Ambient', 100.0, 0.0, 100.0
+    percent 'diffuse', 'Diffuse', 100.0, 0.0, 100.0
+    percent 'specular', 'Highlight', 10.0, 0.0, 100.0
+    percent 'shininess', 'Shininess', 50.0, 0.0, 100.0
+    percent 'metal', 'Metal', 0.0, 0.0, 100.0
+
+    entry in_mask, 'mask', 'Mask', ''
+    path 'path', 'Mask path'
+    choice 'mode', 'Mode', 1, 'None,Add,Subtract,Intersect,Lighten,Darken,Difference'
+    toggle 'inverted', 'Inverted', 0
+    number 'feather', 'Feather', 0.0, 0.0, 2000.0, 0.5, 'px'
+    percent 'opacity', 'Opacity', 100.0, 0.0, 100.0
+    number 'expansion', 'Expansion', 0.0, [0.0 sub 2000.0], 2000.0, 0.5, 'px'
+
+    entry in_animator, 'animator', 'Animator', ''
+    section 'Range'
+    percent 'start', 'Start', 0.0, 0.0, 100.0
+    percent 'end', 'End', 100.0, 0.0, 100.0
+    percent 'offset', 'Offset', 0.0, [0.0 sub 1000.0], 1000.0
+    choice 'by', 'Based on', 0, 'Characters,Words,Lines'
+    choice 'shape', 'Shape', 0, 'Square,Ramp up,Ramp down,Triangle,Round,Smooth'
+    percent 'smooth', 'Smoothness', 100.0, 0.0, 100.0
+    percent 'ease_high', 'Ease high', 0.0, [0.0 sub 100.0], 100.0
+    percent 'ease_low', 'Ease low', 0.0, [0.0 sub 100.0], 100.0
+    percent 'amount', 'Amount', 100.0, [0.0 sub 100.0], 100.0
+    toggle 'random', 'Random order', 0
+    number 'wiggles', 'Wiggles per second', 0.0, 0.0, 60.0, 0.05, 'Hz'
+    section 'Change'
+    point 'position', 'Position', 0.0, 0.0
+    scale 'scale', 'Scale', 2
+    angle 'rotation', 'Rotation', 0.0
+    angle 'skew', 'Skew', 0.0
+    percent 'opacity', 'Opacity', 100.0, 0.0, 100.0
+    number 'tracking', 'Tracking', 0.0, [0.0 sub 1000.0], 10000.0, 1.0, ''
+    number 'blur', 'Blur', 0.0, 0.0, 500.0, 0.2, 'px'
+    toggle 'fill_on', 'Change fill', 0
+    color 'fill', 'Fill', 0.18, 0.42, 1.0
+
+    # Letters of a text that look different. Everything starts as the text is.
+    entry in_style, 'style', 'Style', ''
+    section 'Letters'
+    number 'from', 'First letter', 1.0, 1.0, far, 1.0, ''
+    number 'to', 'Last letter', 1.0, 0.0, far, 1.0, ''
+    section 'Look'
+    font 'font', 'Font', ''
+    choice 'weight', 'Weight', 0, 'As the text,Thin,Extra light,Light,Regular,Medium,Semibold,Bold,Extra bold,Black'
+    choice 'italic', 'Italic', 0, 'As the text,Off,On'
+    percent 'size', 'Size', 100.0, 1.0, 10000.0
+    choice 'fill_on', 'Fill', 0, 'As the text,None,Own color'
+    color 'fill', 'Fill color', 0.18, 0.42, 1.0
+    choice 'stroke_on', 'Stroke', 0, 'As the text,None,Own color'
+    color 'stroke', 'Stroke color', 0.0, 0.0, 0.0
+    number 'stroke_width', 'Stroke width', 4.0, 0.0, 1000.0, 0.2, 'px'
+    number 'tracking', 'Tracking', 0.0, [0.0 sub 10000.0], 10000.0, 1.0, ''
+    percent 'leading', 'Line height', 100.0, 0.0, 10000.0
+    percent 'shift', 'Baseline shift', 0.0, [0.0 sub 1000.0], 1000.0
+
+    shape_entry 'rect', 'Rectangle'
+    section 'Path'
+    point 'size', 'Size', 400.0, 240.0
+    number 'round', 'Roundness', 0.0, 0.0, 8192.0, 0.5, 'px'
+    shape_rest []
+
+    shape_entry 'ellipse', 'Ellipse'
+    section 'Path'
+    point 'size', 'Size', 300.0, 300.0
+    shape_rest []
+
+    shape_entry 'star', 'Star'
+    section 'Path'
+    number 'points', 'Points', 5.0, 2.0, 200.0, 0.05, ''
+    number 'outer', 'Outer radius', 200.0, 0.0, 8192.0, 1.0, 'px'
+    number 'inner', 'Inner radius', 90.0, 0.0, 8192.0, 1.0, 'px'
+    percent 'outer_round', 'Outer roundness', 0.0, [0.0 sub 500.0], 500.0
+    percent 'inner_round', 'Inner roundness', 0.0, [0.0 sub 500.0], 500.0
+    angle 'spin', 'Rotation', 0.0
+    shape_rest []
+
+    shape_entry 'polygon', 'Polygon'
+    section 'Path'
+    number 'points', 'Sides', 6.0, 3.0, 200.0, 0.05, ''
+    number 'outer', 'Radius', 200.0, 0.0, 8192.0, 1.0, 'px'
+    percent 'outer_round', 'Roundness', 0.0, [0.0 sub 500.0], 500.0
+    angle 'spin', 'Rotation', 0.0
+    shape_rest []
+
+    shape_entry 'path', 'Path'
+    section 'Path'
+    path 'path', 'Path'
+    shape_rest []
+    = 1
+]
+
+fn shape_entry [str key, str label] int [ = entry in_shape, key, label, '' ]
+
+# The rest is the same for every shape, in the order it is applied.
+fn shape_rest [] int [
+    choice 'combine', 'Combine', 0, 'Separate,Add,Subtract,Intersect,Exclude,Together'
+    section 'Distort'
+    number 'round_corners', 'Round corners', 0.0, 0.0, 4096.0, 0.5, 'px'
+    number 'offset_path', 'Offset path', 0.0, [0.0 sub 4096.0], 4096.0, 0.5, 'px'
+    percent 'pucker', 'Pucker and bloat', 0.0, [0.0 sub 1000.0], 1000.0
+    angle 'twist', 'Twist', 0.0
+    number 'zigzag', 'Zigzag size', 0.0, [0.0 sub 4096.0], 4096.0, 0.2, 'px'
+    number 'ridges', 'Zigzag ridges', 5.0, 0.0, 1000.0, 0.05, ''
+    number 'wiggle', 'Wiggle size', 0.0, 0.0, 4096.0, 0.2, 'px'
+    number 'wiggle_detail', 'Wiggle detail', 3.0, 0.0, 100.0, 0.05, ''
+    number 'wiggle_speed', 'Wiggles per second', 2.0, 0.0, 60.0, 0.05, 'Hz'
+    section 'Trim'
+    percent 'trim_start', 'Start', 0.0, 0.0, 100.0
+    percent 'trim_end', 'End', 100.0, 0.0, 100.0
+    angle 'trim_offset', 'Offset', 0.0
+    section 'Fill'
+    choice 'fill_kind', 'Fill', 1, 'None,Solid,Linear gradient,Radial gradient'
+    color 'fill', 'Color', 0.18, 0.42, 1.0
+    color 'fill_end', 'End color', 0.45, 0.85, 1.0
+    point 'fill_from', 'Gradient start', [0.0 sub 100.0], 0.0
+    point 'fill_to', 'Gradient end', 100.0, 0.0
+    choice 'fill_middles', 'Colors between', 0, 'None,One,Two,Three'
+    color 'fill_1', 'First between', 0.98, 0.98, 1.0
+    percent 'fill_1_at', 'Place', 25.0, 0.0, 100.0
+    color 'fill_2', 'Second between', 0.98, 0.98, 1.0
+    percent 'fill_2_at', 'Place', 50.0, 0.0, 100.0
+    color 'fill_3', 'Third between', 0.98, 0.98, 1.0
+    percent 'fill_3_at', 'Place', 75.0, 0.0, 100.0
+    percent 'fill_opacity', 'Opacity', 100.0, 0.0, 100.0
+    # What is inside twice, as in a ring drawn as one line.
+    choice 'fill_rule', 'Overlaps', 0, 'Filled,Open'
+    section 'Stroke'
+    toggle 'stroke_on', 'Stroke', 0
+    color 'stroke', 'Color', 1.0, 1.0, 1.0
+    toggle 'stroke_shaded', 'Gradient of the fill', 0
+    number 'stroke_width', 'Width', 8.0, 0.0, 4096.0, 0.2, 'px'
+    percent 'stroke_opacity', 'Opacity', 100.0, 0.0, 100.0
+    choice 'cap', 'Ends', 1, 'Flat,Round,Square'
+    choice 'join', 'Corners', 1, 'Sharp,Round,Bevel'
+    number 'dash', 'Dash', 0.0, 0.0, 4096.0, 0.5, 'px'
+    number 'gap', 'Gap', 0.0, 0.0, 4096.0, 0.5, 'px'
+    number 'dash_offset', 'Dash offset', 0.0, [0.0 sub far], far, 0.5, 'px'
+    # How much of its length a stroke takes to reach its width, and to lose it.
+    choice 'taper_unit', 'Tapers in', 0, 'Percent,Pixels'
+    number 'taper_start', 'Taper in', 0.0, 0.0, 16384.0, 0.5, ''
+    percent 'taper_start_width', 'Width at start', 0.0, 0.0, 100.0
+    percent 'taper_start_ease', 'Ease in', 0.0, 0.0, 100.0
+    number 'taper_end', 'Taper out', 0.0, 0.0, 16384.0, 0.5, ''
+    percent 'taper_end_width', 'Width at end', 0.0, 0.0, 100.0
+    percent 'taper_end_ease', 'Ease out', 0.0, 0.0, 100.0
+    percent 'wave', 'Wave', 0.0, 0.0, 100.0
+    choice 'wave_unit', 'Waves in', 0, 'Pixels,Number'
+    number 'wave_length', 'Wavelength', 100.0, 0.0, 16384.0, 0.5, ''
+    angle 'wave_phase', 'Wave phase', 0.0
+    section 'Repeat'
+    number 'copies', 'Copies', 1.0, 0.0, 500.0, 0.05, ''
+    number 'copy_offset', 'Offset', 0.0, [0.0 sub 1000.0], 1000.0, 0.02, ''
+    point 'copy_position', 'Position', 100.0, 0.0
+    scale 'copy_scale', 'Scale', 2
+    angle 'copy_rotation', 'Rotation', 0.0
+    percent 'copy_start', 'Start opacity', 100.0, 0.0, 100.0
+    percent 'copy_end', 'End opacity', 100.0, 0.0, 100.0
+    section 'Transform'
+    point 'anchor', 'Anchor point', 0.0, 0.0
+    point 'position', 'Position', 0.0, 0.0
+    scale 'scale', 'Scale', 2
+    angle 'rotation', 'Rotation', 0.0
+    angle 'skew', 'Skew', 0.0
+    percent 'opacity', 'Opacity', 100.0, 0.0, 100.0
+    = 0
+]

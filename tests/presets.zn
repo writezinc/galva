@@ -1,0 +1,75 @@
+use '../src/model.zn' as m
+use '../src/catalog.zn' as cat
+use '../src/presets.zn' as pre
+int bad = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn near [float a, float b] bool [
+    float d = a sub b
+    = d lt 0.001 and d gt [0.0 sub 0.001]
+]
+fn main [] int [
+    m.init []
+    int none = 0 sub 1
+    int c = m.new_comp 'Main', 1920, 1080, 30.0, 300
+    int i = 0
+    while [i lt pre.count] [
+        str label = pre.name i
+        check [[str.len label] gt 0 and [str.len [pre.group i]] gt 0], 'has a name'
+        int kind = m.l_solid
+        if [i ge 28] [ kind = m.l_text ]
+        if [i ge 45] [ kind = m.l_shape ]
+        int l = m.new_layer c, kind, 'A', none
+        if [i ge 45] [ m.new_part l, [cat.find_entry cat.in_shape, 'ellipse'] ]
+        m.layers[l].start = 7.0
+        str before = m.save_text []
+        check [pre.apply i, l, 30.0], label
+        str after = m.save_text []
+        check [not str.eq before, after], label
+        check [m.load_text after], label
+        i = i add 1
+    ]
+    check [str.eq [pre.name 48], 'Spinner'], 'names line up'
+    check [str.eq [pre.ease_name 14], 'Hold'], 'easings line up'
+    int l = m.new_layer c, m.l_solid, 'B', none
+    m.layers[l].start = 10.0
+    check [not pre.apply 28, l, 0.0], 'no typewriter on a solid'
+    pre.apply 3, l, 30.0
+    int p = m.prop l, none, 'position'
+    m.sample p, 20.0
+    check [near m.r0, [0.0 sub 960.0]], 'slides in from outside'
+    m.sample p, 44.0
+    check [near m.r0, 960.0], 'to where it was'
+    int r = m.prop l, none, 'rotation'
+    m.add_key r, 0.0
+    m.set_one r, 100.0, 1.0
+    pre.ease_apply r, 0, 1, 1
+    m.sample r, 25.0
+    check [near m.r0, 0.15625], 'easy ease at a quarter'
+    pre.ease_apply r, 0, 1, 0
+    m.sample r, 25.0
+    check [near m.r0, 0.25], 'linear'
+    # From solving the curve apart: x(u) = 0.5 for each easing.
+    pre.ease_apply r, 0, 1, 2
+    m.sample r, 50.0
+    check [near m.r0, 0.315357], 'ease in'
+    pre.ease_apply r, 0, 1, 3
+    m.sample r, 50.0
+    check [near m.r0, 0.684643], 'ease out'
+    pre.ease_apply r, 0, 1, 7
+    m.sample r, 50.0
+    check [near m.r0, 0.971779], 'expo out'
+    pre.ease_apply r, 0, 1, 9
+    m.sample r, 60.0
+    check [near m.r0, 1.096575], 'back out goes past the end'
+    pre.ease_apply r, 0, 1, 14
+    m.sample r, 99.0
+    check [near m.r0, 0.0], 'hold'
+    if [bad eq 0] [ io.print 'presets ok' ]
+    = bad
+]

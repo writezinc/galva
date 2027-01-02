@@ -1,0 +1,456 @@
+use '../src/vector.zn' as v
+use '../src/outline.zn' as o
+use '../src/model.zn' as m
+use '../src/catalog.zn' as cat
+use '../src/pix.zn' as pix
+int bad = 0
+int layer = 0
+int part = 0
+int none = 0
+fn t_check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn t_near [float a, float b, float room] bool [
+    float d = a sub b
+    if [d lt 0.0] [ d = 0.0 sub d ]
+    = d le room
+]
+fn t_num [str key, float x] int [ = m.set_one [m.prop layer, part, key], 0.0, x ]
+fn t_two [str key, float x, float y] int [ = m.set [m.prop layer, part, key], 0.0, x, y, 0.0, 0.0 ]
+fn t_color [str key, float r, float g, float b] int [ = m.set [m.prop layer, part, key], 0.0, r, g, b, 1.0 ]
+# A pixel of the middle row, x from the left edge of the shape 200 wide.
+fn t_pixel [int img, int x, float r, float g, float b, str what] int [
+    int row = 0 sub pix.imgs[img].y
+    int at = [row mul pix.imgs[img].w add [x sub 100 sub pix.imgs[img].x]] mul 4
+    ptr int d = pix.imgs[img].d
+    float r1 = d[at] div 8192.0
+    float g1 = d[at add 1] div 8192.0
+    float b1 = d[at add 2] div 8192.0
+    bool ok = t_near r1, r, 0.02 and [t_near g1, g, 0.02] and [t_near b1, b, 0.02]
+    if [not ok] [ io.print '[what]: [r1] [g1] [b1]' ]
+    = t_check ok, what
+]
+fn t_new [str kind] int [
+    layer = m.new_layer 0, m.l_shape, kind, none
+    part = m.new_part layer, [cat.find_entry cat.in_shape, kind]
+    = part
+]
+# The area that is covered, in pixels of the picture.
+fn t_area [float s] float [
+    int img = v.image layer, 0.0, s, [0 sub 2000], [0 sub 2000], 2000, 2000
+    if [img lt 0] [ = 0.0 ]
+    float sum = 0.0
+    int i = 0
+    while [i lt pix.imgs[img].w mul pix.imgs[img].h] [
+        sum = sum add pix.imgs[img].d[i mul 4 add 3]
+        i = i add 1
+    ]
+    pix.drop img
+    = sum div 8192.0
+]
+fn t_size [float want, float s, str what] int [
+    float got = t_area s
+    bool ok = t_near got, [want mul s mul s], [want mul s mul s mul 0.005]
+    if [not ok] [ io.print '[what]: [got] instead of [want]' ]
+    = t_check ok, what
+]
+fn t_path [int n, bool closed] int [
+    int p = m.edit_path [m.prop layer, part, 'path'], 0.0
+    m.size_path p, 0
+    m.paths[p].closed = closed
+    int i = 0
+    while [i lt n] [
+        m.insert_point p, i, [[i band 1] mul 100], [[i div 2] mul 100]
+        i = i add 1
+    ]
+    = p
+]
+# A square from the origin that grows in ten frames.
+fn t_grow [str key, float a, float b] int [
+    int p = m.prop layer, part, key
+    m.add_key p, 0.0
+    t_square m.props[p].keys[0].path, a
+    m.add_key p, 10.0
+    = t_square m.props[p].keys[1].path, b
+]
+fn t_square [int slot, float a] int [
+    m.size_path slot, 4
+    m.paths[slot].closed = true
+    m.set_point slot, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    m.set_point slot, 1, a, 0.0, 0.0, 0.0, 0.0, 0.0
+    m.set_point slot, 2, a, a, 0.0, 0.0, 0.0, 0.0
+    = m.set_point slot, 3, 0.0, a, 0.0, 0.0, 0.0, 0.0
+]
+fn t_grown [int img] int [
+    t_check [img ge 0], 'a path between keyframes'
+    if [img lt 0] [ = 0 ]
+    t_check [pix.imgs[img].w ge 149 and pix.imgs[img].w le 154], 'the path is halfway'
+    = pix.drop img
+]
+fn t_mask [] int [
+    layer = m.new_layer 0, m.l_solid, 'Masked', none
+    part = m.new_part layer, [cat.find_entry cat.in_mask, 'mask']
+    int p = m.edit_path [m.prop layer, part, 'path'], 0.0
+    m.insert_point p, 0, 100.0, 100.0
+    m.insert_point p, 1, 300.0, 100.0
+    m.insert_point p, 2, 300.0, 300.0
+    m.insert_point p, 3, 100.0, 300.0
+    m.paths[p].closed = true
+    int kind = 0
+    while [kind lt 6] [
+        # Plain, small and large feather, grown, shrunk, all of it.
+        t_num 'feather', 0.0
+        t_num 'expansion', 0.0
+        if [kind eq 1] [ t_num 'feather', 10.0 ]
+        if [kind eq 2] [ t_num 'feather', 80.0 ]
+        if [kind eq 3] [ t_num 'expansion', 10.0 ]
+        if [kind eq 4] [ t_num 'expansion', [0.0 sub 10.0] ]
+        if [kind eq 5] [ t_num 'expansion', [0.0 sub 150.0] ]
+        ptr int c = v.mask part, 0.0, 1.0, 0, 0, 400, 400
+        float sum = 0.0
+        int i = 0
+        while [i lt 160000] [
+            sum = sum add c[i]
+            i = i add 1
+        ]
+        sum = sum div 8192.0
+        float want = 40000.0
+        if [kind eq 3] [ want = 48314.0 ]
+        if [kind eq 4] [ want = 32400.0 ]
+        if [kind eq 5] [ want = 0.0 ]
+        if [not t_near sum, want, 100.0] [
+            io.print 'mask [kind]: [sum]'
+            t_check false, 'mask area'
+        ]
+        int a = c[200 mul 400 add 100]
+        int b = c[200 mul 400 add 99]
+        if [kind lt 3] [ t_check [t_near [a add b], 8192.0, 60.0], 'feather is even around the edge' ]
+        # Cut out of the middle it must be the same.
+        int probe = c[210 mul 400 add 120]
+        c = v.mask part, 0.0, 1.0, 110, 200, 140, 220
+        t_check [t_near probe, c[10 mul 30 add 10], 3.0], 'a part of a mask'
+        kind = kind add 1
+    ]
+    m.paths[p].closed = false
+    c_open part
+    = 0
+]
+fn c_open [int p] int [
+    ptr int c = v.mask p, 0.0, 1.0, 0, 0, 10, 10
+    = t_check [not c], 'open paths do not mask'
+]
+# How much two pictures of the layer differ, as a share of what is drawn: once
+# with a stroke as it is, and once through the outline that can change its width.
+fn t_same [float room, str what] int [
+    t_num 'taper_start', 0.0
+    int a = v.image layer, 0.0, 1.0, [0 sub 400], [0 sub 400], 400, 400
+    t_num 'taper_start', 50.0
+    t_num 'taper_start_width', 100.0
+    int b = v.image layer, 0.0, 1.0, [0 sub 400], [0 sub 400], 400, 400
+    t_num 'taper_start', 0.0
+    if [a lt 0 or b lt 0] [ = t_check false, what ]
+    float sum = 0.0
+    float all = 0.0
+    int y = 0
+    while [y lt pix.imgs[a].h] [
+        int x = 0
+        while [x lt pix.imgs[a].w] [
+            int at = [y mul pix.imgs[a].w add x] mul 4 add 3
+            int bx = x add pix.imgs[a].x sub pix.imgs[b].x
+            int by = y add pix.imgs[a].y sub pix.imgs[b].y
+            int other = 0
+            if [bx ge 0 and by ge 0 and bx lt pix.imgs[b].w and by lt pix.imgs[b].h] [ other = pix.imgs[b].d[[by mul pix.imgs[b].w add bx] mul 4 add 3] ]
+            sum = sum add [o.size_of [pix.imgs[a].d[at] sub other]]
+            all = all add pix.imgs[a].d[at]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    pix.drop a
+    pix.drop b
+    float share = sum div all
+    if [not [share lt room]] [ io.print '[what]: [share]' ]
+    = t_check [share lt room], what
+]
+fn t_brush [] int [
+    int join = 0
+    while [join lt 3] [
+        t_new 'star'
+        t_num 'fill_kind', 0.0
+        t_num 'stroke_on', 1.0
+        t_num 'stroke_width', 24.0
+        t_num 'join', join
+        t_same 0.02, 'a star with these corners'
+        t_num 'dash', 40.0
+        t_num 'gap', 30.0
+        t_num 'dash_offset', 13.0
+        t_num 'cap', join
+        t_same 0.03, 'a star with dashes and these ends'
+        t_new 'ellipse'
+        t_num 'fill_kind', 0.0
+        t_num 'stroke_on', 1.0
+        t_num 'stroke_width', 30.0
+        t_same 0.01, 'a ring'
+        # An open path with a curve and corners.
+        t_new 'path'
+        t_num 'fill_kind', 0.0
+        t_num 'stroke_on', 1.0
+        t_num 'stroke_width', 20.0
+        t_num 'cap', join
+        t_num 'join', join
+        t_path 4, false
+        t_same 0.02, 'an open path with these ends'
+        join = join add 1
+    ]
+    # A line 200 long and 20 wide that grows from nothing over its first half.
+    t_new 'path'
+    t_num 'fill_kind', 0.0
+    t_num 'stroke_on', 1.0
+    t_num 'stroke_width', 20.0
+    t_num 'cap', 0.0
+    int p = m.edit_path [m.prop layer, part, 'path'], 0.0
+    m.size_path p, 0
+    m.paths[p].closed = false
+    m.insert_point p, 0, 0.0, 0.0
+    m.insert_point p, 1, 200.0, 0.0
+    t_size 4000.0, 1.0, 'the line'
+    t_num 'taper_start', 50.0
+    t_size 3000.0, 1.0, 'grows'
+    t_num 'taper_start_width', 50.0
+    t_size 3500.0, 1.0, 'grows from half'
+    t_num 'taper_start_ease', 100.0
+    t_size 3500.0, 1.0, 'softly'
+    t_num 'taper_end', 50.0
+    t_size 2500.0, 1.0, 'and thins out'
+    t_num 'taper_start', 0.0
+    t_num 'taper_end', 0.0
+    t_num 'wave', 100.0
+    t_num 'wave_length', 50.0
+    t_size 2000.0, 1.0, 'waves take half of it'
+    # Much too fine and much too large must end.
+    t_num 'wave_length', 1.0
+    t_num 'stroke_width', 4000.0
+    t_num 'dash', 0.01
+    t_num 'gap', 0.01
+    t_area 1.0
+    = 0
+]
+fn main [] int [
+    none = 0 sub 1
+    m.init []
+    m.new_comp 'Main', 1920, 1080, 30.0, 300
+    t_new 'rect'
+    t_two 'size', 200.0, 100.0
+    t_size 20000.0, 1.0, 'rectangle'
+    t_num 'round', 20.0
+    t_size 19656.6, 1.0, 'round rectangle'
+    t_size 19656.6, 0.37, 'round rectangle, small'
+    t_size 19656.6, 3.0, 'round rectangle, large'
+    v.box layer, 0.0
+    t_check [t_near v.bx0, [0.0 sub 100.0], 0.0001 and [t_near v.by1, 50.0, 0.0001]], 'box'
+    t_num 'round', 0.0
+    t_num 'offset_path', 10.0
+    t_size 26400.0, 1.0, 'offset'
+    t_num 'offset_path', [0.0 sub 10.0]
+    t_size 14400.0, 1.0, 'offset inwards'
+    t_num 'offset_path', [0.0 sub 60.0]
+    t_check [t_near [t_area 1.0], 0.0, 0.001], 'nothing is left'
+    t_num 'offset_path', 0.0
+    t_num 'copies', 3.0
+    t_two 'copy_position', 250.0, 0.0
+    t_size 60000.0, 1.0, 'copies'
+    t_num 'copies', 2.5
+    t_size 50000.0, 1.0, 'half a copy'
+    t_num 'copies', 1.0
+    # Only the stroke, half of it.
+    t_num 'fill_kind', 0.0
+    t_num 'stroke_on', 1.0
+    t_num 'stroke_width', 10.0
+    t_num 'cap', 0.0
+    t_num 'trim_end', 50.0
+    t_size 2994.6, 1.0, 'half a stroke'
+    t_num 'trim_end', 100.0
+    t_num 'join', 0.0
+    t_size 6000.0, 1.0, 'stroke'
+    v.box layer, 0.0
+    t_check [t_near v.bx1, 105.0, 0.001], 'box with a stroke'
+    t_num 'dash', 10.0
+    t_num 'gap', 10.0
+    float dashed = t_area 1.0
+    t_check [t_near dashed, 3100.0, 20.0], 'dashes'
+    # Circles.
+    t_new 'ellipse'
+    t_two 'size', 201.0, 201.0
+    t_size 31730.9, 1.0, 'circle'
+    int img = v.image layer, 0.0, 1.0, [0 sub 200], [0 sub 200], 200, 200
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int uneven = 0
+    int y = 0
+    while [y lt h] [
+        int x = 0
+        while [x lt w] [
+            int a = pix.imgs[img].d[[y mul w add x] mul 4 add 3]
+            int b = pix.imgs[img].d[[y mul w add [w sub 1 sub x]] mul 4 add 3]
+            int c = pix.imgs[img].d[[[h sub 1 sub y] mul w add x] mul 4 add 3]
+            if [not t_near a, b, 3.0 or not t_near a, c, 3.0] [ uneven = uneven add 1 ]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    pix.drop img
+    t_check [uneven eq 0], 'edges are the same on every side'
+    t_num 'trim_start', 25.0
+    t_num 'trim_end', 75.0
+    t_size 15865.4, 1.0, 'half a circle'
+    t_num 'trim_offset', 123.0
+    t_size 15865.4, 1.0, 'turned half circle'
+    t_num 'trim_start', 0.0
+    t_num 'trim_end', 100.0
+    # Joined with a square of 100 around the middle.
+    t_num 'trim_offset', 0.0
+    int first = part
+    part = m.new_part layer, [cat.find_entry cat.in_shape, 'rect']
+    t_two 'size', 100.0, 100.0
+    t_num 'combine', 2.0
+    t_size 21730.9, 1.0, 'subtract'
+    t_num 'combine', 3.0
+    t_size 10000.0, 1.0, 'intersect'
+    t_num 'combine', 1.0
+    t_size 31730.9, 1.0, 'add'
+    t_two 'position', 300.0, 0.0
+    t_num 'combine', 4.0
+    t_size 41730.9, 1.0, 'exclude'
+    # A ring of two outlines, painted at once.
+    t_two 'position', 0.0, 0.0
+    t_num 'combine', 5.0
+    t_size 31730.9, 1.0, 'together'
+    part = first
+    t_num 'fill_rule', 1.0
+    t_size 21730.9, 1.0, 'together with a hole'
+    t_num 'fill_rule', 0.0
+    t_num 'skew', 30.0
+    t_size 31730.9, 1.0, 'a skew keeps the area'
+    # Colours between: red, green in the middle, blue.
+    t_new 'rect'
+    t_two 'size', 200.0, 20.0
+    t_num 'fill_kind', 2.0
+    t_num 'fill_middles', 1.0
+    t_color 'fill', 1.0, 0.0, 0.0
+    t_color 'fill_1', 0.0, 1.0, 0.0
+    t_color 'fill_end', 0.0, 0.0, 1.0
+    t_num 'fill_1_at', 50.0
+    int shaded = v.image layer, 0.0, 1.0, [0 sub 200], [0 sub 200], 200, 200
+    t_pixel shaded, 1, 0.99, 0.01, 0.0, 'the first colour'
+    t_pixel shaded, 50, 0.5, 0.5, 0.0, 'between the first two'
+    t_pixel shaded, 100, 0.0, 1.0, 0.0, 'the colour between'
+    t_pixel shaded, 150, 0.0, 0.5, 0.5, 'between the last two'
+    pix.drop shaded
+    # The same colours in a stroke, without the fill.
+    t_num 'fill_opacity', 0.0
+    t_num 'stroke_on', 1.0
+    t_num 'stroke_shaded', 1.0
+    t_num 'stroke_width', 10.0
+    t_num 'join', 0.0
+    t_size 4400.0, 1.0, 'only the stroke'
+    # Between two keyframes a path is halfway, in a shape and in a mask.
+    t_new 'path'
+    t_grow 'path', 100.0, 200.0
+    t_grown v.image layer, 5.0, 1.0, [0 sub 50], [0 sub 50], 400, 400
+    layer = m.new_layer 0, m.l_solid, 'Masked', none
+    part = m.new_part layer, [cat.find_entry cat.in_mask, 'mask']
+    t_grow 'path', 100.0, 200.0
+    ptr int half = v.mask part, 5.0, 1.0, 0, 0, 400, 400
+    t_check [half], 'a mask between keyframes'
+    if [half] [
+        t_check [half[149 mul 400 add 149] gt 8000], 'the mask is halfway'
+        t_check [half[151 mul 400 add 151] lt 200], 'the mask is not further'
+    ]
+    # Edges that lie on each other vanish.
+    t_new 'rect'
+    t_two 'size', 100.0, 100.0
+    first = part
+    part = m.new_part layer, [cat.find_entry cat.in_shape, 'rect']
+    t_two 'size', 100.0, 100.0
+    t_two 'position', 100.0, 0.0
+    t_num 'combine', 1.0
+    t_size 20000.0, 1.0, 'touching squares'
+    t_num 'combine', 2.0
+    t_two 'position', 0.0, 0.0
+    t_check [t_near [t_area 1.0], 0.0, 0.001], 'a square without itself'
+    # Gradient: a quarter of the way is a quarter of the colour.
+    t_new 'rect'
+    t_two 'size', 400.0, 10.0
+    t_num 'fill_kind', 2.0
+    t_two 'fill_from', [0.0 sub 200.0], 0.0
+    t_two 'fill_to', 200.0, 0.0
+    m.set [m.prop layer, part, 'fill'], 0.0, 0.0, 0.0, 0.0, 1.0
+    m.set [m.prop layer, part, 'fill_end'], 0.0, 1.0, 0.5, 0.0, 1.0
+    img = v.image layer, 0.0, 1.0, [0 sub 200], [0 sub 5], 200, 5
+    int at = [5 mul 400 add 100] mul 4
+    t_check [t_near pix.imgs[img].d[at], 2058.0, 3.0], 'gradient red'
+    t_check [t_near pix.imgs[img].d[at add 1], 1029.0, 3.0], 'gradient green'
+    pix.drop img
+    # Everything at once on odd shapes must neither crash nor hang.
+    int round = 0
+    while [round lt 12] [
+        if [round lt 4] [
+            t_new 'star'
+            t_num 'points', 2.0
+            t_num 'outer', [round mul 40.0]
+            t_num 'inner', [round mul 20.0]
+        ]
+        if [round eq 4] [
+            t_new 'polygon'
+            t_num 'outer', 0.0
+        ]
+        if [round eq 5] [
+            t_new 'rect'
+            t_two 'size', 0.0, 0.0
+        ]
+        if [round eq 6] [
+            t_new 'ellipse'
+            t_two 'size', 100.0, 0.0
+        ]
+        if [round ge 7] [
+            t_new 'path'
+            t_path [round sub 7], [[round band 1] eq 1]
+        ]
+        t_num 'round_corners', 10.0
+        t_num 'offset_path', [0.0 sub 15.0]
+        t_num 'pucker', 50.0
+        t_num 'twist', 200.0
+        t_num 'zigzag', 8.0
+        t_num 'wiggle', 9.0
+        t_num 'trim_start', 10.0
+        t_num 'trim_end', 60.0
+        t_num 'trim_offset', 200.0
+        t_num 'stroke_on', 1.0
+        t_num 'dash', 0.001
+        t_num 'copies', 7.5
+        t_two 'copy_scale', [0.0 sub 80.0], 0.0
+        t_num 'copy_offset', [0.0 sub 2.5]
+        t_area 1.0
+        v.box layer, 0.0
+        t_check [v.bx0 eq v.bx0 and v.by1 eq v.by1], 'numbers stay numbers'
+        v.outline layer, part, 0.0
+        round = round add 1
+    ]
+    # Far too large, and a scale of nothing.
+    t_new 'rect'
+    t_two 'size', 1000000.0, 1000000.0
+    t_num 'stroke_on', 1.0
+    t_num 'dash', 1.0
+    t_two 'scale', 100000.0, 100000.0
+    t_check [t_near [t_area 1.0], 16000000.0, 1.0], 'covers everything'
+    t_two 'scale', 0.0, 0.0
+    t_check [t_near [t_area 1.0], 0.0, 0.001], 'no scale'
+    t_mask []
+    t_brush []
+    if [bad eq 0] [ io.print 'vector ok' ]
+    = bad
+]

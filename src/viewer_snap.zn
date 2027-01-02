@@ -1,0 +1,268 @@
+# Lines that things catch on while they are moved: the edges and the middle
+# of the composition, those of other layers, and guides. In pixels of the
+# composition.
+use './model.zn' as m
+use './space.zn' as space
+use './session.zn' as s
+use './kit.zn' as kit
+use './theme.zn' as look
+use './viewer_eye.zn' as eye
+use './viewer_geo.zn' as geo
+use 'rve' as rve
+
+struct Line [
+    bool upright
+    float at
+    # What it belongs to: the box it is an edge of.
+    float x0
+    float y0
+    float x1
+    float y1
+    bool layer
+]
+ptr Line lines = null
+int line_total = 0
+int line_space = 0
+
+pub bool guides_on = true
+pub bool grid_on = false
+pub float grid_step = 100.0
+
+pub fn guide_add [bool upright, float at] int [ = m.new_guide s.comp, upright, at ]
+pub fn guide_here [int i] bool [ = m.guide_list[i mul 3] eq s.comp ]
+pub fn guide_upright [int i] bool [ = m.guide_list[i mul 3 add 1] ne 0.0 ]
+pub fn guide_at [int i] float [ = m.guide_list[i mul 3 add 2] ]
+pub fn guide_put [int i, float at] int [
+    m.guide_list[i mul 3 add 2] = at
+    = 0
+]
+# How many the open composition has.
+pub fn guide_number [] int [
+    int n = 0
+    int i = 0
+    while [i lt m.guide_count] [
+        if [guide_here i] [ n = n add 1 ]
+        i = i add 1
+    ]
+    = n
+]
+
+fn line_add [bool upright, float at, float x0, float y0, float x1, float y1, bool layer] int [
+    if [line_total eq line_space] [
+        line_space = line_space mul 2 add 64
+        if [lines] [ lines = sys.realloc lines, line_space ]
+        else [ lines = sys.alloc line_space ]
+    ]
+    lines[line_total] = Line [upright, at, x0, y0, x1, y1, layer]
+    line_total = line_total add 1
+    = 0
+]
+
+fn box_lines [float x0, float y0, float x1, float y1, bool layer] int [
+    line_add true, x0, x0, y0, x1, y1, layer
+    line_add true, [[x0 add x1] div 2.0], x0, y0, x1, y1, layer
+    line_add true, x1, x0, y0, x1, y1, layer
+    line_add false, y0, x0, y0, x1, y1, layer
+    line_add false, [[y0 add y1] div 2.0], x0, y0, x1, y1, layer
+    = line_add false, y1, x0, y0, x1, y1, layer
+]
+
+fn follows_picked [int l] bool [
+    int steps = 0
+    while [l ge 0 and steps lt 1000] [
+        if [m.layers[l].picked] [ = true ]
+        l = m.layers[l].parent
+        steps = steps add 1
+    ]
+    = false
+]
+
+# Finds the lines for a drag. With `moving` the selected layers move and are
+# no help.
+pub fn snap_start [bool moving] int [
+    line_total = 0
+    shown_x = false
+    shown_y = false
+    shown_total = 0
+    int c = s.comp
+    float w = m.comps[c].w
+    float h = m.comps[c].h
+    box_lines 0.0, 0.0, w, h, false
+    int i = 0
+    if [guides_on] [
+        while [i lt m.guide_count] [
+            if [guide_here i] [ line_add [guide_upright i], [guide_at i], 0.0, 0.0, w, h, false ]
+            i = i add 1
+        ]
+    ]
+    if [grid_on] [
+        float at = grid_step
+        while [at lt w] [
+            line_add true, at, 0.0, 0.0, w, h, false
+            at = at add grid_step
+        ]
+        at = grid_step
+        while [at lt h] [
+            line_add false, at, 0.0, 0.0, w, h, false
+            at = at add grid_step
+        ]
+    ]
+    i = 0
+    int used = 0
+    while [i lt m.comps[c].count and used lt 150] [
+        int l = m.comps[c].order[i]
+        i = i add 1
+        int kind = m.layers[l].kind
+        if [kind eq m.l_audio or [m.looks_on kind] or kind eq m.l_adjust] [ continue ]
+        if [moving] [ if [follows_picked l] [ continue ] ]
+        float t = s.playhead
+        if [not space.visible l, t] [ continue ]
+        if [not geo.around l] [ continue ]
+        # Something as large as the composition has nothing new.
+        if [space.left_edge le 0.0 and space.top_edge le 0.0 and space.right_edge ge w and space.bottom_edge ge h] [ continue ]
+        box_lines space.left_edge, space.top_edge, space.right_edge, space.bottom_edge, true
+        used = used add 1
+    ]
+    = 0
+]
+
+pub fn snaps [] bool [
+    if [kit.ctrl] [ = not s.snapping ]
+    = s.snapping
+]
+
+fn reach [] float [ = 6.0 div eye.eye_zoom ]
+
+# The nearest line to one of three places, as the way that has to be added.
+# caught says whether there is one.
+pub bool caught = false
+pub fn snap_way [bool upright, float a, float b, float c] float [
+    float best = reach []
+    float way = 0.0
+    caught = false
+    int i = 0
+    while [i lt line_total] [
+        if [lines[i].upright eq upright] [
+            int k = 0
+            while [k lt 3] [
+                float from = a
+                if [k eq 1] [ from = b ]
+                if [k eq 2] [ from = c ]
+                float off = lines[i].at sub from
+                float far = eye.magnitude off
+                # The composition and the guides win from a layer close by.
+                if [lines[i].layer] [ far = far add 1.5 div eye.eye_zoom ]
+                if [far lt best] [
+                    best = far
+                    way = off
+                    caught = true
+                ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = way
+]
+
+# The lines to show: those that the edges or the middle of a box lie on.
+bool shown_x = false
+bool shown_y = false
+int shown_total = 0
+arr int 8 shown = [0, 0, 0, 0, 0, 0, 0, 0]
+float mine_x0 = 0.0
+float mine_y0 = 0.0
+float mine_x1 = 0.0
+float mine_y1 = 0.0
+
+pub fn snap_clear [] int [
+    shown_total = 0
+    = 0
+]
+
+# Shows what a box (or a point, when it has no size) lies on.
+pub fn snap_show [bool x, bool y, float x0, float y0, float x1, float y1] int [
+    shown_total = 0
+    mine_x0 = x0
+    mine_y0 = y0
+    mine_x1 = x1
+    mine_y1 = y1
+    int i = 0
+    while [i lt line_total and shown_total lt 8] [
+        float lo = x0
+        float hi = x1
+        bool on = x
+        if [not lines[i].upright] [
+            lo = y0
+            hi = y1
+            on = y
+        ]
+        if [on] [
+            float at = lines[i].at
+            if [eye.magnitude [at sub lo] lt 0.02 or eye.magnitude [at sub hi] lt 0.02 or eye.magnitude [at sub [[lo add hi] div 2.0]] lt 0.02] [
+                shown[shown_total] = i
+                shown_total = shown_total add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = shown_total
+]
+
+# Paints the lines, and how far it is to the other layer along them.
+pub fn snap_paint [] int [
+    int color = look.label 4
+    int i = 0
+    while [i lt shown_total] [
+        Line n = lines[shown[i]]
+        i = i add 1
+        if [n.upright] [
+            float a = eye.least n.y0, mine_y0
+            float b = eye.most n.y1, mine_y1
+            float x = eye.across n.at
+            rve.paint_line x, [eye.down_at a], x, [eye.down_at b], 1.0, color, 255
+            if [n.layer] [
+                if [n.y0 gt mine_y1] [ gap_tag x, [eye.down_at mine_y1], x, [eye.down_at n.y0], [n.y0 sub mine_y1] ]
+                if [n.y1 lt mine_y0] [ gap_tag x, [eye.down_at n.y1], x, [eye.down_at mine_y0], [mine_y0 sub n.y1] ]
+            ]
+        ] else [
+            float a = eye.least n.x0, mine_x0
+            float b = eye.most n.x1, mine_x1
+            float y = eye.down_at n.at
+            rve.paint_line [eye.across a], y, [eye.across b], y, 1.0, color, 255
+            if [n.layer] [
+                if [n.x0 gt mine_x1] [ gap_tag [eye.across mine_x1], y, [eye.across n.x0], y, [n.x0 sub mine_x1] ]
+                if [n.x1 lt mine_x0] [ gap_tag [eye.across n.x1], y, [eye.across mine_x0], y, [mine_x0 sub n.x1] ]
+            ]
+        ]
+    ]
+    = 0
+]
+
+fn gap_tag [float ax, float ay, float bx, float by, float far] int [
+    if [eye.distance ax, ay, bx, by lt 30.0] [ = 0 ]
+    str words = kit.number_text far, 1
+    float w = rve.text_measure words, 11.0, 600
+    float x = [ax add bx] div 2.0
+    float y = [ay add by] div 2.0
+    rve.paint_round [x sub [w div 2.0] sub 5.0], [y sub 8.0], [w add 10.0], 16.0, 5.0, [look.label 4], 255
+    rve.paint_text [x sub [w div 2.0]], [y sub [[rve.text_line 11.0] div 2.0]], words, 11.0, 600, look.label_ink, 255
+    = 0
+]
+
+# A point catches lines too. Results in geo.got_x, got_y.
+pub fn snap_point [float x, float y] int [
+    float dx = 0.0
+    float dy = 0.0
+    if [snaps []] [
+        dx = snap_way true, x, x, x
+        bool a = caught
+        dy = snap_way false, y, y, y
+        x = x add dx
+        y = y add dy
+        snap_show a, caught, x, y, x, y
+    ] else [ snap_clear [] ]
+    geo.got_x = x
+    geo.got_y = y
+    = 0
+]

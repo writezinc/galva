@@ -1,0 +1,321 @@
+# Where the viewer looks: how large the picture is shown and where it lies on
+# the screen, and the lines, handles and marks painted over it, which keep
+# their size at every zoom. `across` and `down_at` go from pixels of the
+# composition to the screen, `comp_x` and `comp_y` back.
+use 'rve' as rve
+use './theme.zn' as look
+use './model.zn' as m
+extern fn floor [float x] float
+extern fn sqrt [float x] float
+extern fn pow [float x, float y] float
+
+# The part of the window the picture may use.
+pub float eye_x = 0.0
+pub float eye_y = 0.0
+pub float eye_w = 1.0
+pub float eye_h = 1.0
+# Real pixels of the display for one of the composition: 1.0 is 100%.
+pub float eye_mag = 1.0
+# The same in logical pixels.
+pub float eye_zoom = 1.0
+# The top left corner of the composition on the screen.
+pub float eye_left = 0.0
+pub float eye_top = 0.0
+pub bool eye_fits = true
+
+# What each composition was last looked at with: the size, the point in the
+# middle, and whether it follows the size of the window.
+ptr float kept = null
+int kept_room = 0
+int now_comp = 0
+float mid_x = 0.0
+float mid_y = 0.0
+
+pub float eye_least = 0.05
+pub float eye_most = 16.0
+
+pub fn magnitude [float x] float [
+    if [x lt 0.0] [ = 0.0 sub x ]
+    = x
+]
+pub fn least [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+pub fn most [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+pub fn within [float x, float lo, float hi] float [ = most lo, [least hi, x] ]
+pub fn nearest_whole [float x] float [ = floor [x add 0.5] ]
+pub fn whole_below [float x] float [ = floor x ]
+pub fn distance [float ax, float ay, float bx, float by] float [
+    = sqrt [[[ax sub bx] mul [ax sub bx]] add [[ay sub by] mul [ay sub by]]]
+]
+
+fn keep [] int [
+    kept[now_comp mul 4] = eye_mag
+    kept[now_comp mul 4 add 1] = mid_x
+    kept[now_comp mul 4 add 2] = mid_y
+    kept[now_comp mul 4 add 3] = 1.0
+    if [eye_fits] [ kept[now_comp mul 4 add 3] = 2.0 ]
+    = 0
+]
+
+fn fit_size [] float [
+    float scale = rve.stage_scale []
+    float room = 28.0
+    if [eye_w lt 300.0 or eye_h lt 220.0] [ room = 10.0 ]
+    float x = [eye_w sub [room mul 2.0]] mul scale div m.comps[now_comp].w
+    float y = [eye_h sub [room mul 2.0]] mul scale div m.comps[now_comp].h
+    = within [least 1.0, [least x, y]], eye_least, eye_most
+]
+
+# Another project: every composition is shown whole again.
+pub fn eye_forget [] int [
+    int i = 0
+    while [i lt kept_room] [
+        kept[i mul 4 add 3] = 0.0
+        i = i add 1
+    ]
+    = 0
+]
+
+# Call at the start of every frame.
+pub fn eye_place [float x, float y, float w, float h, int comp] int [
+    eye_x = x
+    eye_y = y
+    eye_w = most 1.0, w
+    eye_h = most 1.0, h
+    now_comp = comp
+    if [comp ge kept_room] [
+        int room = comp mul 2 add 32
+        if [kept] [ kept = sys.realloc kept, [room mul 4] ]
+        else [ kept = sys.alloc [room mul 4] ]
+        while [kept_room lt room] [
+            kept[kept_room mul 4 add 3] = 0.0
+            kept_room = kept_room add 1
+        ]
+    ]
+    if [kept[comp mul 4 add 3] eq 0.0] [ eye_fit [] ]
+    eye_mag = kept[comp mul 4]
+    mid_x = kept[comp mul 4 add 1]
+    mid_y = kept[comp mul 4 add 2]
+    eye_fits = kept[comp mul 4 add 3] eq 2.0
+    if [eye_fits] [ eye_fit [] ]
+    = settle []
+]
+
+# Real pixels line up with real pixels, so 100% is as sharp as the file.
+fn settle [] int [
+    float scale = rve.stage_scale []
+    eye_zoom = eye_mag div scale
+    eye_left = eye_x add [eye_w div 2.0] sub [mid_x mul eye_zoom]
+    eye_top = eye_y add [eye_h div 2.0] sub [mid_y mul eye_zoom]
+    eye_left = [nearest_whole [eye_left mul scale]] div scale
+    eye_top = [nearest_whole [eye_top mul scale]] div scale
+    = 0
+]
+
+pub fn eye_fit [] int [
+    eye_fits = true
+    eye_mag = fit_size []
+    mid_x = m.comps[now_comp].w div 2.0
+    mid_y = m.comps[now_comp].h div 2.0
+    keep []
+    = settle []
+]
+
+pub fn across [float x] float [ = eye_left add [x mul eye_zoom] ]
+pub fn down_at [float y] float [ = eye_top add [y mul eye_zoom] ]
+pub fn comp_x [float sx] float [ = [sx sub eye_left] div eye_zoom ]
+pub fn comp_y [float sy] float [ = [sy sub eye_top] div eye_zoom ]
+
+# The picture can not get lost: a corner of it stays in sight.
+fn hold_near [] int [
+    float far_x = eye_w div eye_zoom div 2.0 sub [40.0 div eye_zoom]
+    float far_y = eye_h div eye_zoom div 2.0 sub [40.0 div eye_zoom]
+    mid_x = within mid_x, [0.0 sub far_x], [m.comps[now_comp].w add far_x]
+    mid_y = within mid_y, [0.0 sub far_y], [m.comps[now_comp].h add far_y]
+    = 0
+]
+
+# Changes the size around a point of the screen.
+pub fn eye_zoom_to [float mag, float sx, float sy] int [
+    mag = within mag, eye_least, eye_most
+    float x = comp_x sx
+    float y = comp_y sy
+    eye_fits = false
+    eye_mag = mag
+    float zoom = mag div rve.stage_scale []
+    mid_x = x sub [[sx sub eye_x sub [eye_w div 2.0]] div zoom]
+    mid_y = y sub [[sy sub eye_y sub [eye_h div 2.0]] div zoom]
+    eye_zoom = zoom
+    hold_near []
+    keep []
+    = settle []
+]
+
+pub fn eye_pan [float dx, float dy] int [
+    eye_fits = false
+    mid_x = mid_x sub [dx div eye_zoom]
+    mid_y = mid_y sub [dy div eye_zoom]
+    hold_near []
+    keep []
+    = settle []
+]
+
+# Shows this part of the composition as large as it can be.
+pub fn eye_show [float x0, float y0, float x1, float y1] int [
+    float scale = rve.stage_scale []
+    float w = most [x1 sub x0], 1.0
+    float h = most [y1 sub y0], 1.0
+    eye_mag = within [least [eye_w mul scale div w], [eye_h mul scale div h]], eye_least, eye_most
+    mid_x = [x0 add x1] div 2.0
+    mid_y = [y0 add y1] div 2.0
+    eye_fits = false
+    keep []
+    = settle []
+]
+
+arr float 16 stops = [0.05, 0.0625, 0.125, 0.25, 0.3333333, 0.5, 0.6666667, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0]
+# To the next round size.
+pub fn eye_step [int way, float sx, float sy] int [
+    int i = 0
+    float to = eye_mag
+    if [way gt 0] [
+        while [i lt 16] [
+            if [stops[i] gt [eye_mag mul 1.01]] [
+                to = stops[i]
+                break
+            ]
+            i = i add 1
+        ]
+    ] else [
+        i = 15
+        while [i ge 0] [
+            if [stops[i] lt [eye_mag mul 0.99]] [
+                to = stops[i]
+                break
+            ]
+            i = i sub 1
+        ]
+    ]
+    = eye_zoom_to to, sx, sy
+]
+
+pub fn eye_wheel [float notches, float sx, float sy] int [
+    = eye_zoom_to [eye_mag mul [pow 1.18, notches]], sx, sy
+]
+
+# Painting. A line is collected point by point and painted at once.
+pub ptr float line_xy = null
+int line_room = 0
+pub int line_count = 0
+
+pub fn line_start [] int [
+    line_count = 0
+    = 0
+]
+pub fn line_to [float sx, float sy] int [
+    if [line_count eq line_room] [
+        line_room = line_room mul 2 add 256
+        if [line_xy] [ line_xy = sys.realloc line_xy, [line_room mul 2] ]
+        else [ line_xy = sys.alloc [line_room mul 2] ]
+    ]
+    # Far away points would only cost precision.
+    line_xy[line_count mul 2] = within sx, [0.0 sub 100000.0], 100000.0
+    line_xy[line_count mul 2 add 1] = within sy, [0.0 sub 100000.0], 100000.0
+    line_count = line_count add 1
+    = line_count
+]
+pub fn line_paint [bool closed, float thickness, int color, int alpha] int [
+    if [line_count lt 2] [ = 0 ]
+    = rve.paint_poly line_xy, line_count, closed, thickness, color, alpha
+]
+# A line that can be seen on any picture: a soft dark one under it.
+pub fn line_show [bool closed, float thickness, int color] int [
+    line_paint closed, [thickness add 1.6], 0, 60
+    = line_paint closed, thickness, color, 255
+]
+
+pub fn stroke [float ax, float ay, float bx, float by, float thickness, int color] int [
+    rve.paint_line ax, ay, bx, by, [thickness add 1.6], 0, 60
+    = rve.paint_line ax, ay, bx, by, thickness, color, 255
+]
+
+pub int grip_white = 16777215
+
+# A square to grab, 8 pixels, crisp at every scale.
+pub fn grip [float sx, float sy, bool hot] int [
+    float scale = rve.stage_scale []
+    float r = 4.0
+    if [hot] [ r = 5.0 ]
+    float x = [nearest_whole [[sx sub r] mul scale]] div scale
+    float y = [nearest_whole [[sy sub r] mul scale]] div scale
+    rve.paint_shadow x, [y add 1.0], [r mul 2.0], [r mul 2.0], 2.0, 4.0, 0, 110
+    rve.paint_round [x sub 0.5], [y sub 0.5], [r mul 2.0 add 1.0], [r mul 2.0 add 1.0], 2.5, 0, 90
+    = rve.paint_round x, y, [r mul 2.0], [r mul 2.0], 2.0, grip_white, 255
+]
+
+# A point of a path: filled when it is selected.
+pub fn point_mark [float sx, float sy, bool on, bool hot, int color] int [
+    float r = 3.5
+    if [hot] [ r = 4.5 ]
+    rve.paint_round [sx sub r sub 1.0], [sy sub r sub 1.0], [r mul 2.0 add 2.0], [r mul 2.0 add 2.0], 2.5, 0, 90
+    rve.paint_round [sx sub r], [sy sub r], [r mul 2.0], [r mul 2.0], 1.5, grip_white, 255
+    if [on] [ = rve.paint_round [sx sub r add 1.0], [sy sub r add 1.0], [r mul 2.0 sub 2.0], [r mul 2.0 sub 2.0], 1.0, color, 255 ]
+    = 0
+]
+
+pub fn dot_mark [float sx, float sy, float r, int color, bool hot] int [
+    if [hot] [ r = r add 1.0 ]
+    rve.paint_dot sx, sy, [r add 1.0], 0, 90
+    rve.paint_dot sx, sy, r, grip_white, 255
+    if [r gt 2.5] [ = rve.paint_dot sx, sy, [r sub 1.2], color, 255 ]
+    = 0
+]
+
+# The anchor point: a ring with a cross.
+pub fn anchor_mark [float sx, float sy, bool hot] int [
+    float r = 5.0
+    if [hot] [ r = 6.0 ]
+    int pass = 0
+    while [pass lt 2] [
+        float t = 3.2
+        int color = 0
+        int alpha = 90
+        if [pass eq 1] [
+            t = 1.4
+            color = grip_white
+            alpha = 255
+        ]
+        rve.paint_ring [sx sub r], [sy sub r], [r mul 2.0], [r mul 2.0], r, t, color, alpha
+        rve.paint_line [sx sub r sub 3.0], sy, [sx sub 1.5], sy, t, color, alpha
+        rve.paint_line [sx add 1.5], sy, [sx add r add 3.0], sy, t, color, alpha
+        rve.paint_line sx, [sy sub r sub 3.0], sx, [sy sub 1.5], t, color, alpha
+        rve.paint_line sx, [sy add 1.5], sx, [sy add r add 3.0], t, color, alpha
+        pass = pass add 1
+    ]
+    = 0
+]
+
+# A few words on a dark ground beside the mouse or a line.
+pub fn tag [float sx, float sy, str words, int side] int [
+    float w = rve.text_measure words, 12.0, 500
+    float x = sx
+    if [side eq 1] [ x = sx sub [w div 2.0] sub 8.0 ]
+    if [side eq 2] [ x = sx sub w sub 16.0 ]
+    x = within x, [eye_x add 4.0], [eye_x add eye_w sub w sub 20.0]
+    float y = within sy, [eye_y add 4.0], [eye_y add eye_h sub 26.0]
+    rve.paint_shadow x, [y add 1.0], [w add 16.0], 22.0, 6.0, 8.0, 0, 90
+    rve.paint_round x, y, [w add 16.0], 22.0, 6.0, 1579032, 235
+    rve.paint_text [x add 8.0], [y add 11.0 sub [[rve.text_line 12.0] div 2.0]], words, 12.0, 500, 15592941, 255
+    = 0
+]
+
+# The line collected last, filled. Only for shapes without dents.
+pub fn shape_fill [int color, int alpha] int [
+    if [line_count lt 3] [ = 0 ]
+    = rve.paint_shape line_xy, line_count, color, alpha
+]

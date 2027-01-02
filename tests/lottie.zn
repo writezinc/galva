@@ -1,0 +1,131 @@
+# Reads Lottie files. features.json has one small animation for every feature,
+# and features.txt the colours that lottie-web shows at some places of it.
+use '../src/lottie.zn' as lottie
+use '../src/model.zn' as m
+use '../src/render.zn' as render
+extern fn getenv [str name] str
+int bad = 0
+ptr int px = null
+int wide = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn draw [int c, int t] int [
+    wide = render.size_w c, 1
+    int h = render.size_h c, 1
+    if [px] [ sys.free px ]
+    px = sys.alloc [wide mul h]
+    int i = 0
+    while [i lt wide mul h] [
+        px[i] = m.comps[c].background
+        i = i add 1
+    ]
+    = render.frame c, [t mul 1.0], 1, px, 0, 0, wide, h
+]
+fn off [int x, int y, int r, int g, int b] int [
+    int v = px[y mul wide add x]
+    = m.high [far [v shr 16 band 255], r], [m.high [far [v shr 8 band 255], g], [far [v band 255], b]]
+]
+fn far [int a, int b] int [
+    if [a lt b] [ = b sub a ]
+    = a sub b
+]
+
+str list = ''
+int at = 0
+fn next [] int [
+    int n = 0
+    while [at lt str.len list] [
+        int ch = str.at list, at
+        at = at add 1
+        if [ch lt 48] [ = n ]
+        n = n mul 10 add ch sub 48
+    ]
+    = n
+]
+fn places [int c] int [
+    list = fs.read_text 'lottie/features.txt'
+    int shown = -1
+    int count = 0
+    int wrong = 0
+    while [at lt str.len list] [
+        int t = next []
+        int x = next []
+        int y = next []
+        int r = next []
+        int g = next []
+        int b = next []
+        if [t ne shown] [ draw c, t ]
+        shown = t
+        count = count add 1
+        int by = off x, y, r, g, b
+        if [by gt 14] [
+            int cell = y div 100 mul 8 add [x div 100]
+            str name = m.layers[m.comps[c].order[cell]].name
+            io.print '[name], frame [t], at [x] [y]: off by [by], wanted [r] [g] [b]'
+            wrong = wrong add 1
+        ]
+    ]
+    check [count gt 600], 'there are places to look at'
+    = check [wrong eq 0], 'everything looks as in the player'
+]
+# The four colours of a picture 80 wide shown twice as large, 40 in the file.
+fn four_colors [str file, str what] int [
+    int c = lottie.load file
+    check [c ge 0], what
+    if [c lt 0] [ = 0 ]
+    check [[str.len lottie.left_out] eq 0], 'the picture is found'
+    draw c, 0
+    check [off 60, 60, 255, 0, 0 lt 3], what
+    check [off 140, 60, 0, 255, 0 lt 3], what
+    check [off 60, 140, 0, 0, 255 lt 3], what
+    = check [off 140, 140, 255, 255, 0 lt 3], what
+]
+fn copied [str name] str [
+    str to = path.join [getenv 'HOME'], name
+    = to
+]
+
+fn main [] int [
+    m.init []
+    render.init []
+    int c = lottie.load 'lottie/features.json'
+    check [c ge 0], 'the features are read'
+    if [c lt 0] [ = 1 ]
+    check [m.comps[c].w eq 800 and m.comps[c].frames eq 60], 'size and length'
+    check [m.comps[c].count ge 35], 'all layers'
+    check [[str.len lottie.left_out] eq 0], 'nothing is left out'
+    m.comps[c].background = 11579568
+    places c
+    # What was read can be saved and opened again.
+    str text = m.save_text []
+    check [m.load_text text], 'it can be saved'
+    str again = m.save_text []
+    check [str.eq text, again], 'and opened as it was'
+    m.clear []
+    # Pictures land beside the file, so these are read from the scratch folder.
+    str home = getenv 'HOME'
+    four_colors [path.join home, 'picture.json'], 'a picture inside the file'
+    four_colors [path.join home, 'package.lottie'], 'a picture in a package'
+    fs.write_text [path.join home, 'marks.json'], '{"fr":30,"ip":10,"op":70,"w":50,"h":50,"markers":[{"tm":25.0000001,"cm":"Turn\\r","dr":8},{"tm":10,"cm":"Start","dr":0}],"layers":[]}'
+    int marked = lottie.load [path.join home, 'marks.json']
+    check [m.count_markers marked, [0 sub 1] eq 2], 'markers'
+    int turn = m.nth_marker marked, [0 sub 1], 1
+    if [turn ge 0] [ check [m.markers[turn].t eq 15.0 and m.markers[turn].long eq 8.0 and [str.eq m.markers[turn].words, 'Turn']], 'a marker' ]
+    # What is not one says so.
+    check [lottie.load 'lottie/features.txt' lt 0], 'a text is none'
+    fs.write_text [path.join home, 'not.json'], '{"layers":3}'
+    check [lottie.load [path.join home, 'not.json'] lt 0], 'other JSON is none'
+    fs.write_text [path.join home, 'not.lottie'], 'PK nothing at all, but longer than a few letters'
+    check [lottie.load [path.join home, 'not.lottie'] lt 0], 'a broken package is none'
+    if [bad gt 0] [
+        io.print '[bad] checks failed'
+        = 1
+    ]
+    io.print 'lottie: all checks passed'
+    = 0
+]

@@ -1,0 +1,130 @@
+# Packed frames come back exactly, whatever is in them.
+use '../src/squeeze.zn' as squeeze
+use '../src/model.zn' as m
+use '../src/session.zn' as s
+use '../src/type.zn' as type
+use '../src/render.zn' as render
+use '../src/demo.zn' as demo
+use '../src/shared.zn' as sh
+int bad = 0
+int seed = 12345
+fn dice [int n] int [
+    seed = seed mul 1103515245 add 12345
+    = [[seed shr 8] band 8388607] mod n
+]
+# The words it took, or -1.
+fn round_trip [ptr int from, int w, int n, str what] int [
+    ptr int small = sys.alloc [n add 64]
+    ptr int back = sys.alloc [n add 1]
+    int words = squeeze.pack from, w, n, small, [n sub [n div 5]]
+    if [words gt 0] [
+        back[n] = 77
+        int used = squeeze.unpack small, back, w, n
+        int i = 0
+        while [i lt n and back[i] eq from[i]] [ i = i add 1 ]
+        if [i lt n or used ne words or back[n] ne 77] [
+            io.print 'FAIL [what], pixel [i] of [n], [used] of [words] words'
+            bad = bad add 1
+        ]
+    ]
+    sys.free small
+    sys.free back
+    = words
+]
+fn t_check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn grey [int a, int v] int [ = [a shl 24] bor [v shl 16] bor [v shl 8] bor v ]
+fn main [] int [
+    int w = 317
+    int h = 97
+    int n = w mul h
+    ptr int d = sys.alloc n
+    int i = 0
+    while [i lt n] [
+        d[i] = grey 255, 40
+        i = i add 1
+    ]
+    t_check [[round_trip d, w, n, 'one colour'] lt 32], 'one colour is tiny'
+    i = 0
+    while [i lt n] [
+        d[i] = [255 shl 24] bor [[dice 4096] shl 12] bor [dice 4096]
+        i = i add 1
+    ]
+    t_check [[round_trip d, w, n, 'noise'] eq 0], 'noise does not shrink'
+    i = 0
+    while [i lt n] [
+        d[i] = grey 255, [60 add [dice 30]]
+        i = i add 1
+    ]
+    int words = round_trip d, w, n, 'grain'
+    t_check [words gt 0 and words lt n div 3], 'grain shrinks to a third'
+    # Every width of every value, also with alpha and all bits set.
+    int round = 0
+    while [round lt 400] [
+        int ra = 1 shl [dice 9]
+        int rr = 1 shl [dice 9]
+        int rg = 1 shl [dice 9]
+        int rb = 1 shl [dice 9]
+        int a0 = dice [257 sub ra]
+        int r0 = dice [257 sub rr]
+        int g0 = dice [257 sub rg]
+        int b0 = dice [257 sub rb]
+        int size = 16 add [dice 900]
+        int wide = 16 add [dice 60]
+        i = 0
+        while [i lt size] [
+            d[i] = [[a0 add [dice ra]] shl 24] bor [[r0 add [dice rr]] shl 16] bor [[g0 add [dice rg]] shl 8] bor [b0 add [dice rb]]
+            # Now and then like the row above, or like the one before.
+            if [i ge wide and [[i div 40] mod 3] eq 1] [ d[i] = d[i sub wide] ]
+            if [i gt 0 and [[i div 50] mod 4] eq 2] [ d[i] = d[i sub 1] ]
+            i = i add 1
+        ]
+        round_trip d, wide, size, 'a mixture'
+        round = round add 1
+    ]
+    # Real frames.
+    s.init []
+    type.init '../assets'
+    render.init []
+    int k = 0
+    while [k lt 3] [
+        m.clear []
+        int c = demo.build k
+        int fw = render.size_w c, 2
+        int fh = render.size_h c, 2
+        int many = fw mul fh
+        ptr int out = sys.alloc many
+        ptr int small = sys.alloc many
+        ptr int back = sys.alloc many
+        render.frame c, [m.comps[c].frames div 2 mul 1.0], 2, out, 0, 0, fw, fh
+        int t0 = sh.now []
+        i = 0
+        while [i lt 20] [
+            words = squeeze.pack out, fw, many, small, many
+            i = i add 1
+        ]
+        int t1 = sh.now []
+        i = 0
+        while [i lt 20 and words gt 0] [
+            squeeze.unpack small, back, fw, many
+            i = i add 1
+        ]
+        int t2 = sh.now []
+        round_trip out, fw, many, 'an example'
+        float share = [words mul 100.0] div many
+        float in_ms = [t1 sub t0] div 20.0
+        float out_ms = [t2 sub t1] div 20.0
+        io.print 'example [k]: [share] percent, packed in [in_ms] ms, opened in [out_ms] ms'
+        sys.free out
+        sys.free small
+        sys.free back
+        k = k add 1
+    ]
+    if [bad eq 0] [ io.print 'ok' ]
+    = bad
+]

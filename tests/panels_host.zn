@@ -1,0 +1,78 @@
+# The panels around an empty middle, to try them out by hand:
+#   zinc tests/panels_host.zn -o /tmp/panels && /tmp/panels [example]
+use 'rve' as rve
+use '../src/session.zn' as s
+use '../src/model.zn' as m
+use '../src/kit.zn' as kit
+use '../src/theme.zn' as theme
+use '../src/project.zn' as project
+use '../src/library.zn' as library
+use '../src/controls.zn' as controls
+use '../src/dialogs.zn' as dialogs
+use '../src/demo.zn' as demo
+
+extern fn atoi [str text] int
+
+# Selects all keyframes of the selected layers.
+fn pick_keys [] int [
+    int i = 0
+    while [i lt m.prop_count] [
+        if [m.props[i].used and m.layers[m.props[i].layer].picked] [
+            int k = 0
+            while [k lt m.props[i].count] [
+                m.props[i].keys[k].picked = true
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn main [int count, ptr str words] int [
+    if [not rve.stage_open 'Panels', 1200, 900] [ = 1 ]
+    s.init []
+    rve.stage_font 'Inter'
+    kit.start []
+    if [count gt 1] [
+        int c = demo.build [atoi words[1]]
+        if [c ge 0] [ s.open_comp c ]
+    ] else [
+        s.new_comp 1920, 1080, 30.0, 240
+        s.add_shape 'star'
+        s.done 'Add star', 0
+    ]
+    while [not kit.quit] [
+        kit.wait 500
+        if [kit.fresh] [
+            kit.begin []
+            project.draw 6.0, 6.0, 280.0, [kit.h div 2.0 sub 9.0]
+            library.draw 6.0, [kit.h div 2.0 add 3.0], 280.0, [kit.h div 2.0 sub 9.0]
+            controls.draw [kit.w sub 326.0], 6.0, 320.0, [kit.h sub 12.0]
+            kit.words 300.0, 20.0, 300.0, 20.0, [s.undo_label []], theme.text, 400, theme.mu, 0
+            if [kit.chord 'F1'] [ dialogs.open_welcome [] ]
+            if [kit.chord 'F2'] [ dialogs.open_comp_settings [0 sub 1] ]
+            if [kit.chord 'F3'] [ dialogs.open_export [] ]
+            if [kit.chord 'F4'] [ dialogs.open_palette [] ]
+            if [kit.chord 'F5'] [ dialogs.open_precompose [] ]
+            if [kit.chord 'F6'] [ dialogs.open_settings [] ]
+            if [kit.chord 'F7'] [ dialogs.open_shortcuts [] ]
+            if [kit.chord 'F8'] [ dialogs.open_stretch [] ]
+            if [kit.chord 'F9'] [ dialogs.open_go_to [] ]
+            if [kit.chord 'F11'] [ dialogs.open_about [] ]
+            if [kit.chord 'F12'] [ pick_keys [] ]
+            if [s.drag_kind ne 0 and [kit.on 300.0, 50.0, 560.0, 800.0]] [ s.drop_in_picture [s.first_picked []], 400.0, 300.0 ]
+            if [kit.chord 'Ctrl+Z'] [ s.undo [] ]
+            if [kit.chord 'Ctrl+T'] [
+                s.theme = 1 sub s.theme
+                if [s.theme eq 1] [ theme.set_light [] ] else [ theme.set_dark [] ]
+            ]
+            dialogs.draw []
+            kit.finish []
+        ]
+    ]
+    project.stop []
+    kit.stop []
+    rve.stage_close []
+    = 0
+]

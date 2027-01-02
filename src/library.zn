@@ -1,0 +1,626 @@
+# Effects and presets: search, groups that fold, and everything goes onto the
+# selected layers with a double click, Enter, the plus, or by dragging it onto
+# a layer. Also the search used by the other panels.
+use './kit.zn' as kit
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './catalog.zn' as cat
+use './model.zn' as m
+use './session.zn' as s
+use './presets.zn' as presets
+
+int me = 1200
+
+# Searching.
+
+pub fn lower [int c] int [
+    if [c ge 65 and c le 90] [ = c add 32 ]
+    = c
+]
+
+fn word_at [str text, int at, str query, int from, int long] bool [
+    int i = 0
+    while [i lt long] [
+        if [lower [str.at text, [at add i]] ne lower [str.at query, [from add i]]] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# How well words fit: 0 not at all, up to 3 when the text starts with them.
+# Every word of the query has to be somewhere.
+pub fn score [str text, str query] int [
+    int n = str.len text
+    int end = str.len query
+    int best = 3
+    int i = 0
+    bool any = false
+    while [i lt end] [
+        if [str.at query, i eq 32] [
+            i = i add 1
+            continue
+        ]
+        int from = i
+        while [i lt end] [
+            if [str.at query, i eq 32] [ break ]
+            i = i add 1
+        ]
+        int long = i sub from
+        int found = 0
+        int at = 0
+        while [at add long le n] [
+            if [word_at text, at, query, from, long] [
+                int here = 1
+                if [at eq 0] [ here = 3 ]
+                else [ if [str.at text, [at sub 1] eq 32] [ here = 2 ] ]
+                if [any and here eq 3] [ here = 2 ]
+                if [here gt found] [ found = here ]
+            ]
+            at = at add 1
+        ]
+        any = true
+        if [found eq 0] [ = 0 ]
+        if [found lt best] [ best = found ]
+    ]
+    = best
+]
+
+pub fn matches [str text, str query] bool [ = score text, query gt 0 ]
+
+# A file name without what comes after the last point. The caller frees it.
+pub fn without_end [str name] str [
+    int i = str.len name sub 1
+    while [i gt 0] [
+        if [str.at name, i eq 46] [ = str.slice name, 0, i ]
+        i = i sub 1
+    ]
+    = m.own name
+]
+
+# The list. A line is a heading or something to add.
+int line_heading = 1
+int line_effect = 2
+int line_preset = 3
+int line_shape = 4
+
+ptr int line_kind = null
+ptr int line_item = null
+ptr int line_level = null
+int lines = 0
+int room = 0
+int current = 0
+str query = ''
+bool ready = false
+bool stale = true
+float tall = 28.0
+
+ptr str groups = null
+ptr bool open = null
+int group_count = 0
+
+int recent_room = 6
+ptr int recent_kind = null
+ptr int recent_item = null
+int recent_count = 0
+
+fn start [] int [
+    ready = true
+    query = m.own ''
+    current = 0 sub 1
+    groups = sys.alloc 64
+    open = sys.alloc 64
+    recent_kind = sys.alloc recent_room
+    recent_item = sys.alloc recent_room
+    room = cat.entry_count add presets.count add 128
+    line_kind = sys.alloc room
+    line_item = sys.alloc room
+    line_level = sys.alloc room
+    add_group 'Recent'
+    open[0] = true
+    int i = 0
+    while [i lt presets.count] [
+        add_group [presets.group i]
+        i = i add 1
+    ]
+    add_group 'Shapes'
+    i = 0
+    while [i lt cat.entry_count] [
+        if [cat.entries[i].space eq cat.in_effect] [ add_group cat.entries[i].group ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn group_of [str name] int [
+    int i = 0
+    while [i lt group_count] [
+        if [str.eq groups[i], name] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn add_group [str name] int [
+    if [group_of name ge 0 or group_count eq 64] [ = 0 ]
+    groups[group_count] = m.own name
+    open[group_count] = false
+    group_count = group_count add 1
+    = 1
+]
+
+pub fn group_icon [str name] str [
+    if [str.eq name, 'Recent'] [ = 'history' ]
+    if [str.eq name, 'Shapes'] [ = 'shape' ]
+    if [str.starts name, 'Blur'] [ = 'blur' ]
+    if [str.eq name, 'Color'] [ = 'color' ]
+    if [str.eq name, 'Light'] [ = 'glow' ]
+    if [str.eq name, 'Generate'] [ = 'generate' ]
+    if [str.eq name, 'Distort'] [ = 'distort' ]
+    if [str.eq name, 'Stylize'] [ = 'stylize' ]
+    if [str.starts name, 'Keying'] [ = 'keying' ]
+    if [str.eq name, 'Transition'] [ = 'transition' ]
+    if [str.eq name, 'Time'] [ = 'time' ]
+    if [str.eq name, 'Motion tracking'] [ = 'track' ]
+    if [str.eq name, 'Controls'] [ = 'controls' ]
+    if [str.starts name, 'Text'] [ = 'text' ]
+    if [str.starts name, 'Eas'] [ = 'ease' ]
+    = 'presets'
+]
+
+pub fn name_of [int kind, int item] str [
+    if [kind eq line_heading] [ = groups[item] ]
+    if [kind eq line_preset] [ = presets.name item ]
+    = cat.entries[item].label
+]
+
+pub fn icon_of [int kind, int item] str [
+    if [kind eq line_heading] [ = group_icon groups[item] ]
+    if [kind eq line_preset] [ = group_icon [presets.group item] ]
+    if [kind eq line_shape] [
+        str key = cat.entries[item].key
+        if [str.eq key, 'path'] [ = 'pen' ]
+        = key
+    ]
+    = group_icon cat.entries[item].group
+]
+
+fn line [int kind, int item, int level] int [
+    if [lines eq room] [ = 0 ]
+    line_kind[lines] = kind
+    line_item[lines] = item
+    line_level[lines] = level
+    lines = lines add 1
+    = 0
+]
+
+fn is_preset [int g] bool [
+    int i = 0
+    while [i lt presets.count] [
+        if [str.eq [presets.group i], groups[g]] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+# Everything of one group, or its best matches.
+fn group_lines [int g, int least, int most, int level] int [
+    int i = 0
+    int n = 0
+    if [str.eq groups[g], 'Recent'] [
+        while [i lt recent_count] [
+            line recent_kind[i], recent_item[i], level
+            i = i add 1
+        ]
+        = i
+    ]
+    if [str.eq groups[g], 'Shapes'] [
+        while [i lt cat.entry_count] [
+            if [cat.entries[i].space eq cat.in_shape and not str.eq cat.entries[i].key, 'path'] [
+                int fit = score cat.entries[i].label, query
+                if [fit ge least and fit le most] [
+                    line line_shape, i, level
+                    n = n add 1
+                ]
+            ]
+            i = i add 1
+        ]
+        = n
+    ]
+    while [i lt presets.count] [
+        if [str.eq [presets.group i], groups[g]] [
+            int fit = score [presets.name i], query
+            if [fit ge least and fit le most] [
+                line line_preset, i, level
+                n = n add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt cat.entry_count] [
+        if [cat.entries[i].space eq cat.in_effect] [
+            if [str.eq cat.entries[i].group, groups[g]] [
+                int fit = score cat.entries[i].label, query
+                if [fit ge least and fit le most] [
+                    line line_effect, i, level
+                    n = n add 1
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = n
+]
+
+fn gather [] int [
+    if [not stale] [ = 0 ]
+    stale = false
+    lines = 0
+    int g = 0
+    if [[str.len query] gt 0] [
+        int fit = 3
+        while [fit ge 1] [
+            g = 1
+            while [g lt group_count] [
+                group_lines g, fit, fit, 0
+                g = g add 1
+            ]
+            fit = fit sub 1
+        ]
+        current = 0 sub 1
+        if [lines gt 0] [ current = 0 ]
+        = 0
+    ]
+    while [g lt group_count] [
+        if [g ne 0 or recent_count gt 0] [
+            line line_heading, g, 0
+            if [open[g]] [ group_lines g, 1, 3, 1 ]
+        ]
+        g = g add 1
+    ]
+    if [current ge lines] [ current = lines sub 1 ]
+    = 0
+]
+
+fn used [int kind, int item] int [
+    int i = 0
+    while [i lt recent_count] [
+        if [recent_kind[i] eq kind and recent_item[i] eq item] [ break ]
+        i = i add 1
+    ]
+    if [i eq recent_count] [
+        if [recent_count lt recent_room] [
+            recent_count = recent_count add 1
+            # The list grows above the selected row.
+            if [current gt 0 or recent_count eq 1] [
+                if [[str.len query] eq 0 and current ge 0] [
+                    if [open[0]] [ current = current add 1 ]
+                    if [recent_count eq 1] [ current = current add 1 ]
+                ]
+            ]
+        ] else [ i = i sub 1 ]
+    ]
+    while [i gt 0] [
+        recent_kind[i] = recent_kind[i sub 1]
+        recent_item[i] = recent_item[i sub 1]
+        i = i sub 1
+    ]
+    recent_kind[0] = kind
+    recent_item[0] = item
+    stale = true
+    = 0
+]
+
+# A shape joins a selected shape layer, or becomes a layer of its own.
+fn put_shape [int entry] int [
+    int l = s.first_picked []
+    if [l ge 0] [ if [m.layers[l].kind eq m.l_shape and s.picked_count [] eq 1] [ = s.add_part entry ] ]
+    = s.add_shape cat.entries[entry].key
+]
+
+# Adds an effect, preset or shape to the selected layers. kind is one of the
+# drag kinds in session.zn.
+pub fn apply [int drag, int item] bool [
+    if [drag eq s.drag_shape] [
+        if [put_shape item lt 0] [
+            s.say 'Make a composition first.', true
+            = false
+        ]
+        used line_shape, item
+        = true
+    ]
+    if [s.picked_count [] eq 0] [
+        s.say 'Select a layer first.', true
+        = false
+    ]
+    if [drag eq s.drag_effect] [
+        if [s.add_part item lt 0] [ = false ]
+        used line_effect, item
+        = true
+    ]
+    if [drag eq s.drag_preset] [
+        int i = 0
+        int n = 0
+        int before = s.steps_done []
+        while [s.picked_layer i ge 0] [
+            int l = s.picked_layer i
+            i = i add 1
+            if [m.layers[l].locked] [ continue ]
+            if [presets.apply item, l, s.playhead] [ n = n add 1 ]
+        ]
+        if [n eq 0] [
+            s.say 'This does not fit the selected layer.', true
+            = false
+        ]
+        s.done [presets.name item], 0
+        s.join_steps before, [presets.name item]
+        used line_preset, item
+        = true
+    ]
+    = false
+]
+
+fn drag_of [int kind] int [
+    if [kind eq line_effect] [ = s.drag_effect ]
+    if [kind eq line_preset] [ = s.drag_preset ]
+    if [kind eq line_shape] [ = s.drag_shape ]
+    = 0
+]
+
+# What was dragged here from the list and let go: see the end of session.zn.
+pub fn drop [] int [
+    if [s.drag_kind eq s.drag_shape] [
+        if [put_shape s.drag_item lt 0] [ = 0 ]
+        int l = s.first_picked []
+        if [s.drop_placed and l ge 0] [
+            int p = m.prop l, [0 sub 1], 'position'
+            if [m.layers[l].parts eq 1] [ m.set p, [s.now l], s.drop_x, s.drop_y, 0.0, 0.0 ]
+        ]
+        = s.done 'Add shape', 0
+    ]
+    if [s.drop_layer lt 0] [
+        s.say 'Drop it onto a layer.', true
+        = 0
+    ]
+    if [not m.layers[s.drop_layer].picked] [ s.pick_layer s.drop_layer, 0 ]
+    apply s.drag_kind, s.drag_item
+    = 1
+]
+
+pub fn drag_name [] str [
+    if [s.drag_kind eq s.drag_preset] [ = presets.name s.drag_item ]
+    = cat.entries[s.drag_item].label
+]
+pub fn drag_icon [] str [
+    if [s.drag_kind eq s.drag_preset] [ = icon_of line_preset, s.drag_item ]
+    if [s.drag_kind eq s.drag_shape] [ = icon_of line_shape, s.drag_item ]
+    = icon_of line_effect, s.drag_item
+]
+
+fn act [int i] int [
+    if [i lt 0 or i ge lines] [ = 0 ]
+    if [line_kind[i] eq line_heading] [
+        open[line_item[i]] = not open[line_item[i]]
+        stale = true
+        = 0
+    ]
+    apply [drag_of line_kind[i]], line_item[i]
+    = 1
+]
+
+fn step [int way] int [
+    if [lines eq 0] [ = 0 ]
+    current = current add way
+    if [current lt 0] [ current = 0 ]
+    if [current ge lines] [ current = lines sub 1 ]
+    = kit.scroll_show [kit.id me, 1], [current mul tall], tall
+]
+
+bool active = false
+
+fn keys [] int [
+    if [kit.key eq 0 or not [kit.keys_free []]] [ = 0 ]
+    int field = kit.id me, 2
+    bool here = kit.focused field
+    if [not here and [not active or kit.typing]] [ = 0 ]
+    if [kit.key eq kit.key_down] [ step 1 ]
+    else [
+        if [kit.key eq kit.key_up] [ step [0 sub 1] ]
+        else [
+            if [kit.key eq kit.key_enter and current ge 0] [ act current ]
+            else [ = 0 ]
+        ]
+    ]
+    = kit.use_key []
+]
+
+pub fn focus_search [] int [ = kit.focus_on [kit.id me, 2] ]
+
+pub fn draw [float x, float y, float w, float h] int [
+    if [not ready] [ start [] ]
+    if [kit.pressed ne 0] [ active = kit.over x, y, w, h ]
+    kit.panel x, y, w, h
+    float px = x add theme.pad
+    float pw = w sub theme.pad mul 2.0
+    float at = y add theme.pad
+    keys []
+    if [kit.search [kit.id me, 2], px, at, pw, query, 'Search effects and presets'] [
+        sys.free query
+        query = m.own kit.text
+        stale = true
+        kit.scroll_to [kit.id me, 1], 0.0
+    ]
+    gather []
+    at = at add 34.0
+    float foot = 40.0
+    if [h lt 180.0] [ foot = 6.0 ]
+    float space = y add h sub at sub foot
+    int hovered = 0 sub 1
+    float all = lines mul tall add 6.0
+    float down = kit.scroll [kit.id me, 1], [x add 4.0], at, [w sub 8.0], space, all
+    int i = [down div tall] as int
+    int end = lines
+    while [i lt end] [
+        float ry = at add [i mul tall] sub down
+        if [ry gt [at add space]] [ break ]
+        if [draw_line i, [x add 6.0], ry, [w sub 12.0]] [ hovered = i ]
+        i = i add 1
+    ]
+    if [lines eq 0] [ kit.words px, [at add 8.0], pw, 20.0, 'Nothing has that name.', theme.text, 400, theme.mu, 0 ]
+    kit.scroll_end []
+    if [foot gt 20.0] [
+        if [hovered lt 0 and [active or kit.focused [kit.id me, 2]]] [ hovered = current ]
+        if [hovered ge 0 and hovered lt lines] [
+            str text = about line_kind[hovered], line_item[hovered]
+            kit.words px, [y add h sub 33.0], pw, 24.0, text, theme.small, 400, theme.mu, 0
+        ]
+    ]
+    = 0
+]
+
+fn draw_line [int i, float x, float y, float w] bool [
+    int kind = line_kind[i]
+    int item = line_item[i]
+    int id = kit.id [me add 1 add kind], [item add 4096 mul [m.high 0, [1 sub i]]]
+    bool here = kit.near x, y, w, tall
+    if [kind eq line_heading] [
+        if [kit.row id, x, y, w, tall, null, '', 0.0, [current eq i and active]] [ current = i ]
+        if [kit.let_go id and not kit.moved] [ act i ]
+        str arrow = 'right'
+        if [open[item]] [ arrow = 'down' ]
+        kit.icon [icons.named arrow], [x add 7.0], [y add 8.0], 12.0, theme.mu
+        kit.icon [icons.named [icon_of kind, item]], [x add 25.0], [y add 6.0], 16.0, theme.tx
+        kit.words [x add 48.0], y, [w sub 56.0], tall, groups[item], theme.text, 600, theme.tx, 0
+        = false
+    ]
+    float in = 6.0
+    if [line_level[i] gt 0] [ in = 25.0 ]
+    bool pressed = kit.row id, x, y, w, tall, null, '', 0.0, [current eq i]
+    float side = 8.0
+    if [here] [
+        side = 34.0
+        if [kit.icon_button [kit.id [me add 8], i], [x add w sub 27.0], [y add 2.0], 24.0, icons.plus, 'Add to the selected layers', ''] [
+            current = i
+            act i
+            = true
+        ]
+    ]
+    kit.icon [icons.named [icon_of kind, item]], [x add in], [y add 6.0], 16.0, theme.mu
+    kit.words [x add in add 23.0], y, [w sub in sub 23.0 sub side], tall, [name_of kind, item], theme.text, 400, theme.tx, 0
+    if [pressed] [ current = i ]
+    if [kit.held id and kit.moved and s.drag_kind eq 0] [
+        s.drag_kind = drag_of kind
+        s.drag_item = item
+    ]
+    if [kit.double_click x, y, w, tall] [ act i ]
+    = here
+]
+
+# One line about what a thing does.
+fn about [int kind, int item] str [
+    if [kind eq line_heading] [ = '' ]
+    if [kind eq line_preset] [ = 'Double click to put it on the selected layers.' ]
+    if [kind eq line_shape] [ = 'Joins the selected shape layer or makes a new one.' ]
+    = tells cat.entries[item].key
+]
+
+pub fn tells [str k] str [
+    if [str.eq k, 'blur'] [ = 'Softens everything evenly.' ]
+    if [str.eq k, 'box_blur'] [ = 'A quick blur with harder steps.' ]
+    if [str.eq k, 'directional_blur'] [ = 'Smears along one direction.' ]
+    if [str.eq k, 'radial_blur'] [ = 'Spins or zooms the blur around a point.' ]
+    if [str.eq k, 'lens_blur'] [ = 'Blurs like a camera, with bright discs.' ]
+    if [str.eq k, 'sharpen'] [ = 'Makes edges crisper.' ]
+    if [str.eq k, 'unsharp'] [ = 'Sharpens only what is large enough.' ]
+    if [str.eq k, 'brightness'] [ = 'Lighter, darker, more or less contrast.' ]
+    if [str.eq k, 'levels'] [ = 'Sets where black, gray and white lie.' ]
+    if [str.eq k, 'curves'] [ = 'Bends tones, all or a single channel.' ]
+    if [str.eq k, 'hue_saturation'] [ = 'Turns colors around the wheel.' ]
+    if [str.eq k, 'exposure'] [ = 'More or less light, in stops.' ]
+    if [str.eq k, 'vibrance'] [ = 'Strengthens weak colors first.' ]
+    if [str.eq k, 'color_balance'] [ = 'Tints shadows, middle and highlights.' ]
+    if [str.eq k, 'temperature'] [ = 'Warmer or cooler.' ]
+    if [str.eq k, 'tint'] [ = 'Maps black and white to two colors.' ]
+    if [str.eq k, 'tritone'] [ = 'Maps dark, middle and light to colors.' ]
+    if [str.eq k, 'gradient_map'] [ = 'Gives every brightness its own color.' ]
+    if [str.eq k, 'black_white'] [ = 'Gray, with a weight for each color.' ]
+    if [str.eq k, 'invert'] [ = 'Turns colors into their opposite.' ]
+    if [str.eq k, 'posterize'] [ = 'Leaves only a few tones.' ]
+    if [str.eq k, 'threshold'] [ = 'Only black and white are left.' ]
+    if [str.eq k, 'change_color'] [ = 'Turns one color into another.' ]
+    if [str.eq k, 'channel_mixer'] [ = 'Mixes red, green and blue anew.' ]
+    if [str.eq k, 'look'] [ = 'Ready-made film looks.' ]
+    if [str.eq k, 'glow'] [ = 'Bright parts shine into the dark.' ]
+    if [str.eq k, 'drop_shadow'] [ = 'A shadow behind the layer.' ]
+    if [str.eq k, 'inner_shadow'] [ = 'A shadow inside the edges.' ]
+    if [str.eq k, 'outer_glow'] [ = 'Light around the layer.' ]
+    if [str.eq k, 'inner_glow'] [ = 'Light along the inside of the edges.' ]
+    if [str.eq k, 'satin'] [ = 'Soft folds of shade, like on silk.' ]
+    if [str.eq k, 'gradient_overlay'] [ = 'Colors that fit themselves to the layer.' ]
+    if [str.eq k, 'stroke'] [ = 'A line around what the layer shows.' ]
+    if [str.eq k, 'bevel'] [ = 'Raised edges with light and shade.' ]
+    if [str.eq k, 'long_shadow'] [ = 'A flat shadow that runs far away.' ]
+    if [str.eq k, 'light_sweep'] [ = 'A stripe of light passes over it.' ]
+    if [str.eq k, 'light_rays'] [ = 'Rays stream out from a point.' ]
+    if [str.eq k, 'vignette'] [ = 'Darkens the corners.' ]
+    if [str.eq k, 'lens_flare'] [ = 'Reflections of a bright light.' ]
+    if [str.eq k, 'fill'] [ = 'One color for the whole layer.' ]
+    if [str.eq k, 'gradient'] [ = 'A blend between two colors.' ]
+    if [str.eq k, 'four_colors'] [ = 'Four colors flow into each other.' ]
+    if [str.eq k, 'fractal_noise'] [ = 'Clouds, smoke and moving texture.' ]
+    if [str.eq k, 'checkerboard'] [ = 'Squares in two colors.' ]
+    if [str.eq k, 'grid'] [ = 'Lines across and down.' ]
+    if [str.eq k, 'stripes'] [ = 'Stripes at any angle.' ]
+    if [str.eq k, 'circle'] [ = 'A disc or a ring.' ]
+    if [str.eq k, 'scanlines'] [ = 'Fine lines like an old screen.' ]
+    if [str.eq k, 'particles'] [ = 'Sparks, dust or snow from a point.' ]
+    if [str.eq k, 'confetti'] [ = 'Colorful paper that falls and turns.' ]
+    if [str.eq k, 'stars'] [ = 'Flies through a field of stars.' ]
+    if [str.eq k, 'transform'] [ = 'Moves and turns before later effects.' ]
+    if [str.eq k, 'corner_pin'] [ = 'Pulls each corner to a place.' ]
+    if [str.eq k, 'displacement'] [ = 'Another layer pushes the picture.' ]
+    if [str.eq k, 'turbulent_displace'] [ = 'Bends it like water or heat.' ]
+    if [str.eq k, 'wave_warp'] [ = 'Waves run through the layer.' ]
+    if [str.eq k, 'ripple'] [ = 'Rings spread from a point.' ]
+    if [str.eq k, 'twirl'] [ = 'Winds the picture around a point.' ]
+    if [str.eq k, 'bulge'] [ = 'Swells or pinches one place.' ]
+    if [str.eq k, 'spherize'] [ = 'Wraps the picture around a ball.' ]
+    if [str.eq k, 'polar'] [ = 'Bends lines into rings and back.' ]
+    if [str.eq k, 'mirror'] [ = 'Reflects one side onto the other.' ]
+    if [str.eq k, 'offset'] [ = 'Shifts it and comes in on the other side.' ]
+    if [str.eq k, 'motion_tile'] [ = 'Repeats the layer like tiles.' ]
+    if [str.eq k, 'kaleidoscope'] [ = 'Mirrors it around like a flower.' ]
+    if [str.eq k, 'lens_distortion'] [ = 'Curves the picture like a wide lens.' ]
+    if [str.eq k, 'glitch'] [ = 'Broken blocks and slipping colors.' ]
+    if [str.eq k, 'chromatic'] [ = 'Pulls red and blue apart.' ]
+    if [str.eq k, 'magnify'] [ = 'A magnifying glass.' ]
+    if [str.eq k, 'mosaic'] [ = 'Turns it into large squares.' ]
+    if [str.eq k, 'halftone'] [ = 'Dots like in a printed newspaper.' ]
+    if [str.eq k, 'find_edges'] [ = 'Shows only the outlines.' ]
+    if [str.eq k, 'emboss'] [ = 'Pressed into gray metal.' ]
+    if [str.eq k, 'roughen_edges'] [ = 'Frays the edges.' ]
+    if [str.eq k, 'grain'] [ = 'The fine noise of film.' ]
+    if [str.eq k, 'dither'] [ = 'Few colors and large pixels.' ]
+    if [str.eq k, 'vhs'] [ = 'A worn video tape.' ]
+    if [str.eq k, 'cartoon'] [ = 'Flat colors with dark outlines.' ]
+    if [str.eq k, 'chroma_key'] [ = 'Removes a green or blue screen.' ]
+    if [str.eq k, 'luma_key'] [ = 'Removes what is bright or dark.' ]
+    if [str.eq k, 'choker'] [ = 'Shrinks or grows the edges.' ]
+    if [str.eq k, 'feather'] [ = 'Softens only the edges.' ]
+    if [str.eq k, 'set_matte'] [ = 'Another layer decides what shows.' ]
+    if [str.eq k, 'linear_wipe'] [ = 'Wipes it away in one direction.' ]
+    if [str.eq k, 'radial_wipe'] [ = 'Wipes it away like a clock.' ]
+    if [str.eq k, 'iris'] [ = 'Opens from a shape in the middle.' ]
+    if [str.eq k, 'blinds'] [ = 'Opens in many stripes.' ]
+    if [str.eq k, 'block_dissolve'] [ = 'Falls apart in blocks.' ]
+    if [str.eq k, 'gradient_wipe'] [ = 'Dark parts of a layer go first.' ]
+    if [str.eq k, 'echo'] [ = 'Leaves copies from other times behind.' ]
+    if [str.eq k, 'posterize_time'] [ = 'Fewer frames, like stop motion.' ]
+    if [str.eq k, 'slider'] [ = 'A number for expressions to read.' ]
+    if [str.eq k, 'angle'] [ = 'An angle for expressions to read.' ]
+    if [str.eq k, 'checkbox'] [ = 'On or off for expressions to read.' ]
+    if [str.eq k, 'color'] [ = 'A color for expressions to read.' ]
+    if [str.eq k, 'point'] [ = 'A place for expressions to read.' ]
+    if [str.eq k, 'layer'] [ = 'A layer for expressions to read.' ]
+    = 'Double click to put it on the selected layers.'
+]

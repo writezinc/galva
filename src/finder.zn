@@ -1,0 +1,875 @@
+# Finds a small piece of a picture again in the next one, to a small part of a
+# pixel. This is what motion tracking is made of; track.zn feeds it.
+#
+# Two steps. First the piece as it was in the last picture is compared with
+# every place it may have gone to, on a smaller copy of the picture. Then the
+# best places are refined: the piece as it was at the very beginning is moved,
+# turned and stretched until it fits as well as it can. Comparing with the
+# beginning keeps errors from adding up. Brightness and contrast may change.
+#
+# Places are in pixels of the layer; the middle of the first one is at 0.5.
+link 'm'
+extern fn sqrt [float x] float
+extern fn floor [float x] float
+
+# Grey pictures of a part of the layer, each half as large as the one before.
+int deepest = 7
+struct View [
+    bool there
+    # Where its left top corner is.
+    int x
+    int y
+    int levels
+]
+ptr View views = null
+ptr ptr float grey = null
+ptr int grey_w = null
+ptr int grey_h = null
+ptr int grey_room = null
+
+# What is followed. Each has three views: the first one, the last good one, and
+# the newest.
+pub int most = 64
+struct Piece [
+    # Half as wide as the piece, and where it is.
+    float half
+    float x
+    float y
+    # Where it was taken from, and how it has turned and grown since.
+    float from_x
+    float from_y
+    float a
+    float b
+    float c
+    float d
+    # The turns are for its shape only; the place alone may be enough.
+    bool turns
+    int first
+    int last
+    int new
+]
+ptr Piece pieces = null
+
+# What `follow` found: the place, and how alike it is, from 0 to 1.
+pub float found_x = 0.0
+pub float found_y = 0.0
+pub float alike = 0.0
+
+int finest = 111
+ptr float want = null
+ptr float have = null
+ptr float over_x = null
+ptr float over_y = null
+ptr float share = null
+ptr float score = null
+int score_room = 0
+ptr float sums = null
+ptr float row = null
+
+fn size [float x] float [
+    if [x lt 0.0] [ = 0.0 sub x ]
+    = x
+]
+fn low [int a, int b] int [
+    if [a lt b] [ = a ]
+    = b
+]
+fn high [int a, int b] int [
+    if [a gt b] [ = a ]
+    = b
+]
+
+fn ready [] int [
+    if [pieces] [ = 0 ]
+    pieces = sys.alloc most
+    views = sys.alloc [most mul 3]
+    int n = most mul 3 mul deepest
+    grey = sys.alloc n
+    grey_w = sys.alloc n
+    grey_h = sys.alloc n
+    grey_room = sys.alloc n
+    int i = 0
+    while [i lt n] [
+        grey[i] = null
+        grey_room[i] = 0
+        i = i add 1
+    ]
+    i = 0
+    while [i lt most mul 3] [
+        views[i] = View [false, 0, 0, 0]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt most] [
+        pieces[i] = Piece [10.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, true, [i mul 3], [i mul 3 add 1], [i mul 3 add 2]]
+        i = i add 1
+    ]
+    want = sys.alloc [finest mul finest]
+    have = sys.alloc [finest mul finest]
+    over_x = sys.alloc [finest mul finest]
+    over_y = sys.alloc [finest mul finest]
+    share = sys.alloc [finest mul finest]
+    sums = sys.alloc 72
+    row = sys.alloc 8
+    = 0
+]
+
+fn space_for [int v, int level, int w, int h] ptr float [
+    int i = v mul deepest add level
+    if [grey_room[i] lt w mul h] [
+        if [grey[i]] [ sys.free grey[i] ]
+        grey[i] = sys.alloc [w mul h]
+        grey_room[i] = w mul h
+    ]
+    grey_w[i] = w
+    grey_h[i] = h
+    = grey[i]
+]
+
+# How far around a place `follow` has to see.
+pub fn margin [float wide, float reach] float [ = wide mul 0.75 add reach add 10.0 ]
+
+# The newest picture of a piece: w by h pixels with the corner at x, y, out of
+# four numbers a pixel that begin at from_x, from_y. Beyond them the edge goes
+# on. `channel` is 0 for how bright it is, 1 to 3 for red, green or blue.
+pub fn show [int p, int x, int y, int w, int h, ptr int d, int from_x, int from_y, int from_w, int from_h, int channel] int [
+    ready []
+    int v = pieces[p].new
+    views[v] = View [true, x, y, 1]
+    ptr float g = space_for v, 0, w, h
+    ptr float raw = sys.alloc [w mul h]
+    int j = 0
+    while [j lt h] [
+        int sy = high 0, [low [from_h sub 1], [y add j sub from_y]]
+        int i = 0
+        while [i lt w] [
+            int sx = high 0, [low [from_w sub 1], [x add i sub from_x]]
+            int at = [sy mul from_w add sx] mul 4
+            float seen = 0.0
+            if [channel eq 0] [ seen = [d[at] mul 0.2126] add [d[at add 1] mul 0.7152] add [d[at add 2] mul 0.0722] ]
+            else [ seen = d[at add channel sub 1] ]
+            raw[j mul w add i] = seen div 8192.0
+            i = i add 1
+        ]
+        j = j add 1
+    ]
+    # A little soft, so noise counts less and places between pixels are true.
+    j = 0
+    while [j lt h] [
+        int up = high 0, [j sub 1]
+        int down = low [h sub 1], [j add 1]
+        int i = 0
+        while [i lt w] [
+            g[j mul w add i] = raw[up mul w add i] add [2.0 mul raw[j mul w add i]] add raw[down mul w add i]
+            i = i add 1
+        ]
+        int r = j mul w
+        float before = g[r]
+        i = 0
+        while [i lt w] [
+            float now = g[r add i]
+            float next = now
+            if [i add 1 lt w] [ next = g[r add i add 1] ]
+            g[r add i] = [before add now add now add next] div 16.0
+            before = now
+            i = i add 1
+        ]
+        j = j add 1
+    ]
+    sys.free raw
+    int level = 1
+    while [level lt deepest] [
+        ptr float big = grey[v mul deepest add level sub 1]
+        int bw = grey_w[v mul deepest add level sub 1]
+        int nw = bw div 2
+        int nh = grey_h[v mul deepest add level sub 1] div 2
+        if [nw lt 8 or nh lt 8] [ break ]
+        ptr float to = space_for v, level, nw, nh
+        j = 0
+        while [j lt nh] [
+            int r = j mul 2 mul bw
+            int i = 0
+            while [i lt nw] [
+                int at = r add [i mul 2]
+                to[j mul nw add i] = [big[at] add big[at add 1] add big[at add bw] add big[at add bw add 1]] div 4.0
+                i = i add 1
+            ]
+            j = j add 1
+        ]
+        level = level add 1
+    ]
+    views[v].levels = level
+    = 0
+]
+
+# One place between the pixels of a view, and how it rises there, a pixel of
+# this level each. Cubic, so it does not favour whole pixels.
+float at_v = 0.0
+float at_x = 0.0
+float at_y = 0.0
+arr float 4 kx = [0.0, 0.0, 0.0, 0.0]
+arr float 4 ky = [0.0, 0.0, 0.0, 0.0]
+arr float 4 gx = [0.0, 0.0, 0.0, 0.0]
+arr float 4 gy = [0.0, 0.0, 0.0, 0.0]
+
+fn peek [ptr float g, int w, int h, float x, float y] int [
+    float fx = floor x
+    float fy = floor y
+    int ix = fx as int
+    int iy = fy as int
+    float u = x sub fx
+    float v = y sub fy
+    if [ix lt 1 or iy lt 1 or ix add 2 ge w or iy add 2 ge h] [
+        # At the very edge the nearest pixels are enough.
+        if [ix lt 0] [
+            ix = 0
+            u = 0.0
+        ]
+        if [iy lt 0] [
+            iy = 0
+            v = 0.0
+        ]
+        if [ix gt w sub 2] [
+            ix = w sub 2
+            u = 1.0
+        ]
+        if [iy gt h sub 2] [
+            iy = h sub 2
+            v = 1.0
+        ]
+        int r = iy mul w add ix
+        float a = g[r] add [[g[r add 1] sub g[r]] mul u]
+        float b = g[r add w] add [[g[r add w add 1] sub g[r add w]] mul u]
+        at_v = a add [[b sub a] mul v]
+        at_x = 0.0
+        at_y = 0.0
+        = 0
+    ]
+    float u2 = u mul u
+    float u3 = u2 mul u
+    kx[0] = [u2 mul 2.0 sub u3 sub u] mul 0.5
+    kx[1] = [u3 mul 3.0 sub [u2 mul 5.0] add 2.0] mul 0.5
+    kx[2] = [u2 mul 4.0 sub [u3 mul 3.0] add u] mul 0.5
+    kx[3] = [u3 sub u2] mul 0.5
+    gx[0] = [u mul 4.0 sub [u2 mul 3.0] sub 1.0] mul 0.5
+    gx[1] = [u2 mul 9.0 sub [u mul 10.0]] mul 0.5
+    gx[2] = [u mul 8.0 sub [u2 mul 9.0] add 1.0] mul 0.5
+    gx[3] = [u2 mul 3.0 sub [u mul 2.0]] mul 0.5
+    float v2 = v mul v
+    float v3 = v2 mul v
+    ky[0] = [v2 mul 2.0 sub v3 sub v] mul 0.5
+    ky[1] = [v3 mul 3.0 sub [v2 mul 5.0] add 2.0] mul 0.5
+    ky[2] = [v2 mul 4.0 sub [v3 mul 3.0] add v] mul 0.5
+    ky[3] = [v3 sub v2] mul 0.5
+    gy[0] = [v mul 4.0 sub [v2 mul 3.0] sub 1.0] mul 0.5
+    gy[1] = [v2 mul 9.0 sub [v mul 10.0]] mul 0.5
+    gy[2] = [v mul 8.0 sub [v2 mul 9.0] add 1.0] mul 0.5
+    gy[3] = [v2 mul 3.0 sub [v mul 2.0]] mul 0.5
+    float all = 0.0
+    float dx = 0.0
+    float dy = 0.0
+    int j = 0
+    while [j lt 4] [
+        int r = [iy add j sub 1] mul w add ix sub 1
+        float a = g[r]
+        float b = g[r add 1]
+        float c = g[r add 2]
+        float d = g[r add 3]
+        float here = [a mul kx[0]] add [b mul kx[1]] add [c mul kx[2]] add [d mul kx[3]]
+        all = all add [here mul ky[j]]
+        dy = dy add [here mul gy[j]]
+        dx = dx add [[[a mul gx[0]] add [b mul gx[1]] add [c mul gx[2]] add [d mul gx[3]]] mul ky[j]]
+        j = j add 1
+    ]
+    at_v = all
+    at_x = dx
+    at_y = dy
+    = 0
+]
+
+# The level on which this piece has at most `n` pixels each way.
+fn level_for [int p, int v, int n] int [
+    int level = 0
+    float wide = pieces[p].half mul 2.0 add 1.0
+    while [wide gt n and level add 1 lt views[v].levels] [
+        wide = wide div 2.0
+        level = level add 1
+    ]
+    = level
+]
+fn unit_of [int level] float [ = [1 shl level] as float ]
+
+# Pixels each way for a piece on this level, always an odd number.
+fn grid_of [int p, float unit] int [
+    int n = [pieces[p].half div unit] as int
+    = low finest, [high 3, [n mul 2 add 1]]
+]
+
+# The piece around a place, through a turned and stretched grid, into `to`.
+fn copy_piece [int v, int level, int n, float x, float y, float a, float b, float c, float d, ptr float to, bool rises] int [
+    int i = v mul deepest add level
+    ptr float g = grey[i]
+    int w = grey_w[i]
+    int h = grey_h[i]
+    float unit = unit_of level
+    float mx = [x sub views[v].x] div unit sub 0.5
+    float my = [y sub views[v].y] div unit sub 0.5
+    int half = n div 2
+    int j = 0
+    while [j lt n] [
+        float oy = j sub half
+        int k = 0
+        while [k lt n] [
+            float ox = k sub half
+            peek g, w, h, [mx add [a mul ox] add [b mul oy]], [my add [c mul ox] add [d mul oy]]
+            int at = j mul n add k
+            to[at] = at_v
+            if [rises] [
+                over_x[at] = at_x
+                over_y[at] = at_y
+            ]
+            k = k add 1
+        ]
+        j = j add 1
+    ]
+    = 0
+]
+
+# How much each pixel counts: less towards the border.
+fn weigh [int n] int [
+    float end = n mul 0.5 mul 1.12
+    int half = n div 2
+    int j = 0
+    while [j lt n] [
+        float y = [j sub half] div end
+        int k = 0
+        while [k lt n] [
+            float x = [k sub half] div end
+            share[j mul n add k] = [1.0 sub [x mul x]] mul [1.0 sub [y mul y]]
+            k = k add 1
+        ]
+        j = j add 1
+    ]
+    = 0
+]
+
+# How alike `want` and `have` are, whatever their brightness and contrast.
+fn likeness [int n] float [
+    float all = 0.0
+    float ma = 0.0
+    float mb = 0.0
+    int i = 0
+    while [i lt n mul n] [
+        all = all add share[i]
+        ma = ma add [share[i] mul want[i]]
+        mb = mb add [share[i] mul have[i]]
+        i = i add 1
+    ]
+    ma = ma div all
+    mb = mb div all
+    float aa = 0.0
+    float bb = 0.0
+    float ab = 0.0
+    i = 0
+    while [i lt n mul n] [
+        float a = want[i] sub ma
+        float b = have[i] sub mb
+        aa = aa add [share[i] mul a mul a]
+        bb = bb add [share[i] mul b mul b]
+        ab = ab add [share[i] mul a mul b]
+        i = i add 1
+    ]
+    float both = aa mul bb
+    if [not [both gt 0.0000000001 mul all mul all mul 0.0001]] [ = 0.0 ]
+    = ab div sqrt both
+]
+
+# Solves the `n` equations in `sums` (n rows of n) for `row`. False when they
+# do not say enough.
+fn solve [int n] bool [
+    int i = 0
+    while [i lt n] [
+        int best = i
+        int k = i add 1
+        while [k lt n] [
+            if [size sums[k mul n add i] gt size sums[best mul n add i]] [ best = k ]
+            k = k add 1
+        ]
+        float top = sums[best mul n add i]
+        if [size top lt 0.000000000001] [ = false ]
+        if [best ne i] [
+            k = 0
+            while [k lt n] [
+                float was = sums[i mul n add k]
+                sums[i mul n add k] = sums[best mul n add k]
+                sums[best mul n add k] = was
+                k = k add 1
+            ]
+            float was = row[i]
+            row[i] = row[best]
+            row[best] = was
+        ]
+        int j = i add 1
+        while [j lt n] [
+            float f = sums[j mul n add i] div top
+            k = i
+            while [k lt n] [
+                sums[j mul n add k] = sums[j mul n add k] sub [f mul sums[i mul n add k]]
+                k = k add 1
+            ]
+            row[j] = row[j] sub [f mul row[i]]
+            j = j add 1
+        ]
+        i = i add 1
+    ]
+    i = n sub 1
+    while [i ge 0] [
+        int k = i add 1
+        while [k lt n] [
+            row[i] = row[i] sub [sums[i mul n add k] mul row[k]]
+            k = k add 1
+        ]
+        row[i] = row[i] div sums[i mul n add i]
+        i = i sub 1
+    ]
+    = true
+]
+
+# The place that is being refined.
+float now_x = 0.0
+float now_y = 0.0
+float now_a = 1.0
+float now_b = 0.0
+float now_c = 0.0
+float now_d = 1.0
+
+# Moves the place in view `v` until it fits what is in `want`. With `turns` the
+# piece may turn and stretch as well. Returns how alike it is in the end.
+fn refine [int v, int level, int n, bool turns, int rounds] float [
+    float unit = unit_of level
+    float start_x = now_x
+    float start_y = now_y
+    int half = n div 2
+    int many = 4
+    if [turns] [ many = 8 ]
+    int round = 0
+    while [round lt rounds] [
+        copy_piece v, level, n, now_x, now_y, now_a, now_b, now_c, now_d, have, true
+        int i = 0
+        while [i lt many mul many] [
+            sums[i] = 0.0
+            i = i add 1
+        ]
+        i = 0
+        while [i lt many] [
+            row[i] = 0.0
+            i = i add 1
+        ]
+        arr float 8 f = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        int j = 0
+        while [j lt n] [
+            float oy = [j sub half] div [half add 0.5]
+            int k = 0
+            while [k lt n] [
+                int at = j mul n add k
+                float ox = [k sub half] div [half add 0.5]
+                f[0] = have[at]
+                f[1] = 1.0
+                f[2] = over_x[at]
+                f[3] = over_y[at]
+                f[4] = f[2] mul ox
+                f[5] = f[2] mul oy
+                f[6] = f[3] mul ox
+                f[7] = f[3] mul oy
+                float s = share[at]
+                float goal = want[at] mul s
+                int q = 0
+                while [q lt many] [
+                    float fq = f[q] mul s
+                    row[q] = row[q] add [f[q] mul goal]
+                    int r = q
+                    while [r lt many] [
+                        sums[q mul many add r] = sums[q mul many add r] add [fq mul f[r]]
+                        r = r add 1
+                    ]
+                    q = q add 1
+                ]
+                k = k add 1
+            ]
+            j = j add 1
+        ]
+        i = 0
+        while [i lt many] [
+            int r = 0
+            while [r lt i] [
+                sums[i mul many add r] = sums[r mul many add i]
+                r = r add 1
+            ]
+            # Holds back what the picture says little about.
+            if [i ge 2] [
+                float hold = 0.0005
+                if [i ge 4] [ hold = 0.004 ]
+                sums[i mul many add i] = sums[i mul many add i] mul [1.0 add hold] add 0.000001
+            ]
+            i = i add 1
+        ]
+        if [not [solve many]] [ = 0.0 ]
+        # The first number is the contrast. Upside down is not the same piece.
+        if [row[0] lt 0.05] [ = 0.0 ]
+        float dx = row[2] div row[0]
+        float dy = row[3] div row[0]
+        float far = sqrt [[dx mul dx] add [dy mul dy]]
+        if [far gt 1.5] [
+            dx = dx mul 1.5 div far
+            dy = dy mul 1.5 div far
+        ]
+        now_x = now_x add [dx mul unit]
+        now_y = now_y add [dy mul unit]
+        float moved = far
+        if [turns] [
+            i = 4
+            while [i lt 8] [
+                float by = row[i] div row[0]
+                if [size by gt moved] [ moved = size by ]
+                if [by gt 1.5] [ by = 1.5 ]
+                if [by lt 0.0 sub 1.5] [ by = 0.0 sub 1.5 ]
+                by = by div [half add 0.5]
+                if [i eq 4] [ now_a = now_a add by ]
+                if [i eq 5] [ now_b = now_b add by ]
+                if [i eq 6] [ now_c = now_c add by ]
+                if [i eq 7] [ now_d = now_d add by ]
+                i = i add 1
+            ]
+            float area = [now_a mul now_d] sub [now_b mul now_c]
+            if [area lt 0.04 or area gt 25.0] [ = 0.0 ]
+        ]
+        if [size [now_x sub start_x] gt unit mul 6.0 or size [now_y sub start_y] gt unit mul 6.0] [ = 0.0 ]
+        round = round add 1
+        if [moved lt 0.002] [ break ]
+    ]
+    copy_piece v, level, n, now_x, now_y, now_a, now_b, now_c, now_d, have, false
+    = likeness n
+]
+
+# Starts with the piece at x, y in the picture shown last. `wide` pixels are
+# followed, a square. Says what there is to hold on to: 0 enough, 1 it is all
+# the same, 2 it can slip along an edge.
+pub fn begin [int p, float x, float y, float wide, bool turns] int [
+    ready []
+    float half = wide div 2.0
+    if [half lt 3.0] [ half = 3.0 ]
+    pieces[p].half = half
+    pieces[p].x = x
+    pieces[p].y = y
+    pieces[p].from_x = x
+    pieces[p].from_y = y
+    pieces[p].turns = turns
+    straight p
+    int v = pieces[p].new
+    int level = level_for p, v, 41
+    int n = grid_of p, [unit_of level]
+    weigh n
+    copy_piece v, level, n, x, y, 1.0, 0.0, 0.0, 1.0, want, true
+    float xx = 0.0
+    float yy = 0.0
+    float xy = 0.0
+    float all = 0.0
+    int i = 0
+    while [i lt n mul n] [
+        all = all add share[i]
+        xx = xx add [share[i] mul over_x[i] mul over_x[i]]
+        yy = yy add [share[i] mul over_y[i] mul over_y[i]]
+        xy = xy add [share[i] mul over_x[i] mul over_y[i]]
+        i = i add 1
+    ]
+    keep p, true
+    float mid = [xx add yy] div 2.0
+    float off = sqrt [[[xx sub yy] mul [xx sub yy] div 4.0] add [xy mul xy]]
+    if [[mid add off] div all lt 0.000004] [ = 1 ]
+    if [[mid sub off] lt [mid add off] mul 0.012] [ = 2 ]
+    = 0
+]
+fn straight [int p] int [
+    pieces[p].a = 1.0
+    pieces[p].b = 0.0
+    pieces[p].c = 0.0
+    pieces[p].d = 1.0
+    = 0
+]
+
+# The newest picture becomes the last good one, or also the first one.
+fn keep [int p, bool as_first] int [
+    int v = pieces[p].new
+    pieces[p].new = pieces[p].last
+    pieces[p].last = v
+    if [not as_first] [ = 0 ]
+    # Both need it, so it is copied.
+    int to = pieces[p].first
+    views[to] = views[v]
+    int k = 0
+    while [k lt views[v].levels] [
+        int i = v mul deepest add k
+        ptr float g = space_for to, k, grey_w[i], grey_h[i]
+        ptr float s = grey[i]
+        int n = grey_w[i] mul grey_h[i]
+        int j = 0
+        while [j lt n] [
+            g[j] = s[j]
+            j = j add 1
+        ]
+        k = k add 1
+    ]
+    = 0
+]
+
+# Compares the piece in the last good picture with every place in the newest
+# one, up to `reach` from x, y. The best places go to `good_x` and `good_y`.
+int good_count = 0
+int good_most = 5
+arr float 5 good_x = [0.0, 0.0, 0.0, 0.0, 0.0]
+arr float 5 good_y = [0.0, 0.0, 0.0, 0.0, 0.0]
+arr float 5 good_v = [0.0, 0.0, 0.0, 0.0, 0.0]
+
+fn search [int p, float x, float y, float reach] int [
+    int from = pieces[p].last
+    int v = pieces[p].new
+    int level = level_for p, v, 21
+    if [level ge views[from].levels] [ level = views[from].levels sub 1 ]
+    float unit = unit_of level
+    int n = grid_of p, unit
+    copy_piece from, level, n, pieces[p].x, pieces[p].y, 1.0, 0.0, 0.0, 1.0, want, false
+    int count = n mul n
+    float mean = 0.0
+    int i = 0
+    while [i lt count] [
+        mean = mean add want[i]
+        i = i add 1
+    ]
+    mean = mean div count
+    float power = 0.0
+    i = 0
+    while [i lt count] [
+        want[i] = want[i] sub mean
+        power = power add [want[i] mul want[i]]
+        i = i add 1
+    ]
+    int g = v mul deepest add level
+    ptr float d = grey[g]
+    int w = grey_w[g]
+    int h = grey_h[g]
+    int half = n div 2
+    # The middle of the search, in whole pixels of this level.
+    float mx = [x sub views[v].x] div unit sub 0.5
+    float my = [y sub views[v].y] div unit sub 0.5
+    int cx = [floor [mx add 0.5]] as int
+    int cy = [floor [my add 0.5]] as int
+    int far = [reach div unit] as int add 1
+    int x0 = high half, [cx sub far]
+    int y0 = high half, [cy sub far]
+    int x1 = low [w sub half], [cx add far add 1]
+    int y1 = low [h sub half], [cy add far add 1]
+    good_count = 0
+    int sw = x1 sub x0
+    int sh = y1 sub y0
+    if [sw lt 1 or sh lt 1 or not [power gt 0.0]] [ = 0 ]
+    if [sw mul sh gt score_room] [
+        if [score] [ sys.free score ]
+        score_room = sw mul sh
+        score = sys.alloc score_room
+    ]
+    int py = y0
+    while [py lt y1] [
+        int px = x0
+        while [px lt x1] [
+            float sum = 0.0
+            float squares = 0.0
+            float both = 0.0
+            int j = 0
+            while [j lt n] [
+                int r = [py sub half add j] mul w add px sub half
+                int t = j mul n
+                int k = 0
+                while [k lt n] [
+                    float s = d[r add k]
+                    sum = sum add s
+                    squares = squares add [s mul s]
+                    both = both add [s mul want[t add k]]
+                    k = k add 1
+                ]
+                j = j add 1
+            ]
+            float spread = squares sub [sum mul sum div count]
+            float v_here = 0.0
+            if [spread gt 0.0000001 mul count] [ v_here = both div sqrt [spread mul power] ]
+            # Of two that are alike the nearer one.
+            float ax = [px sub mx] div [far add 1.0]
+            float ay = [py sub my] div [far add 1.0]
+            score[[py sub y0] mul sw add px sub x0] = v_here sub [0.02 mul [[ax mul ax] add [ay mul ay]]]
+            px = px add 1
+        ]
+        py = py add 1
+    ]
+    # The tops, each better than everything next to it.
+    int j = 0
+    while [j lt sh] [
+        int k = 0
+        while [k lt sw] [
+            float here = score[j mul sw add k]
+            bool top = here gt 0.2
+            int q = 0
+            while [q lt 9 and top] [
+                int a = j add [q div 3] sub 1
+                int b = k add [q mod 3] sub 1
+                if [a ge 0 and b ge 0 and a lt sh and b lt sw and q ne 4] [
+                    float other = score[a mul sw add b]
+                    if [other gt here or [other eq here and q lt 4]] [ top = false ]
+                ]
+                q = q add 1
+            ]
+            if [top] [ put_good [[x0 add k add 0.5] mul unit add views[v].x], [[y0 add j add 0.5] mul unit add views[v].y], here ]
+            k = k add 1
+        ]
+        j = j add 1
+    ]
+    = good_count
+]
+fn put_good [float x, float y, float v] int [
+    int at = good_count
+    while [at gt 0] [
+        if [good_v[at sub 1] ge v] [ break ]
+        if [at lt good_most] [
+            good_x[at] = good_x[at sub 1]
+            good_y[at] = good_y[at sub 1]
+            good_v[at] = good_v[at sub 1]
+        ]
+        at = at sub 1
+    ]
+    if [at ge good_most] [ = 0 ]
+    good_x[at] = x
+    good_y[at] = y
+    good_v[at] = v
+    if [good_count lt good_most] [ good_count = good_count add 1 ]
+    = 0
+]
+
+# Fits the piece from view `from` to a place near x, y in the newest picture.
+fn fit [int p, int from, float from_x, float from_y, float x, float y, bool as_before] float [
+    int v = pieces[p].new
+    now_x = x
+    now_y = y
+    now_a = 1.0
+    now_b = 0.0
+    now_c = 0.0
+    now_d = 1.0
+    if [as_before] [
+        now_a = pieces[p].a
+        now_b = pieces[p].b
+        now_c = pieces[p].c
+        now_d = pieces[p].d
+    ]
+    float got = 0.0
+    int coarse = level_for p, v, 21
+    int fine = level_for p, v, finest
+    int level = low coarse, [views[from].levels sub 1]
+    fine = low fine, level
+    while [level ge fine] [
+        int n = grid_of p, [unit_of level]
+        weigh n
+        copy_piece from, level, n, from_x, from_y, 1.0, 0.0, 0.0, 1.0, want, false
+        got = refine v, level, n, false, 12
+        if [not [got gt 0.0]] [ = 0.0 ]
+        level = level sub 1
+    ]
+    if [not pieces[p].turns] [ = got ]
+    # With turning, but only when that is really better.
+    float x0 = now_x
+    float y0 = now_y
+    float a = now_a
+    float b = now_b
+    float c = now_c
+    float d = now_d
+    float turned = refine v, fine, [grid_of p, [unit_of fine]], true, 16
+    if [turned gt got] [ = turned ]
+    now_x = x0
+    now_y = y0
+    now_a = a
+    now_b = b
+    now_c = c
+    now_d = d
+    = got
+]
+
+# Looks for a piece in the newest picture, near x, y. True when it is there;
+# then this is where it is from now on. `sure` is how alike it must be.
+pub fn follow [int p, float x, float y, float reach, float sure] bool [
+    search p, x, y, reach
+    alike = 0.0
+    int i = 0
+    float bx = 0.0
+    float by = 0.0
+    float a = 1.0
+    float b = 0.0
+    float c = 0.0
+    float d = 1.0
+    bool renewed = false
+    float best = 0.0
+    while [i lt good_count] [
+        if [good_v[i] lt good_v[0] sub 0.12] [ break ]
+        float got = fit p, pieces[p].first, pieces[p].from_x, pieces[p].from_y, good_x[i], good_y[i], true
+        bool other = false
+        if [got lt 0.8] [
+            # It has changed too much. From here on it is what it was last.
+            float x1 = now_x
+            float y1 = now_y
+            float a1 = now_a
+            float b1 = now_b
+            float c1 = now_c
+            float d1 = now_d
+            float again = fit p, pieces[p].last, pieces[p].x, pieces[p].y, good_x[i], good_y[i], false
+            if [again gt got add 0.05] [
+                got = again
+                other = true
+            ] else [
+                now_x = x1
+                now_y = y1
+                now_a = a1
+                now_b = b1
+                now_c = c1
+                now_d = d1
+            ]
+        ]
+        # One that is a little less alike but much nearer is the better guess.
+        float rank = got add [0.3 mul [good_v[i] sub good_v[0]]]
+        if [rank gt best] [
+            best = rank
+            alike = got
+            bx = now_x
+            by = now_y
+            a = now_a
+            b = now_b
+            c = now_c
+            d = now_d
+            renewed = other
+        ]
+        i = i add 1
+    ]
+    if [alike lt sure or size [bx sub x] gt reach add 2.0 or size [by sub y] gt reach add 2.0] [ = false ]
+    found_x = bx
+    found_y = by
+    if [renewed] [
+        # What was the last picture is the first one now.
+        int was = pieces[p].first
+        pieces[p].first = pieces[p].last
+        pieces[p].last = was
+        pieces[p].from_x = pieces[p].x
+        pieces[p].from_y = pieces[p].y
+    ]
+    pieces[p].x = bx
+    pieces[p].y = by
+    pieces[p].a = a
+    pieces[p].b = b
+    pieces[p].c = c
+    pieces[p].d = d
+    keep p, false
+    = true
+]

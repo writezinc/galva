@@ -1,0 +1,420 @@
+# Dialogs, popovers, questions and messages. See kit.zn.
+use 'rve' as rve
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './kit_core.zn' as core
+use './kit_basic.zn' as basic
+
+pub float in_x = 0.0
+pub float in_y = 0.0
+pub float in_w = 0.0
+pub float in_h = 0.0
+
+# Windows that are open or on their way out.
+struct Win [
+    int id
+    int since
+    bool closing
+    float x
+    float y
+    float w
+    float h
+]
+int most = 12
+int count = 0
+ptr Win wins = null
+
+fn find [int id] int [
+    int i = 0
+    while [i lt count] [
+        if [wins[i].id eq id] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+fn put [int id, float x, float y, float w, float h] int [
+    if [not wins] [ wins = sys.alloc most ]
+    int i = find id
+    if [i lt 0] [
+        if [count eq most] [ = 0 ]
+        i = count
+        count = count add 1
+    ]
+    wins[i] = Win [id, core.now, false, x, y, w, h]
+    core.again []
+    = 0
+]
+fn take [int id] int [
+    int i = find id
+    if [i ge 0 and not wins[i].closing] [
+        wins[i].closing = true
+        wins[i].since = core.now
+        core.again []
+    ]
+    = 0
+]
+fn open_now [int id] bool [
+    int i = find id
+    if [i lt 0] [ = false ]
+    = not wins[i].closing
+]
+# How much of it is there, 0 when it is gone.
+fn share [int id, float ms] float [
+    int i = find id
+    if [i lt 0] [ = 0.0 ]
+    float t = [core.now sub wins[i].since add 16] div ms
+    if [core.still or t gt 1.0] [ t = 1.0 ]
+    if [t lt 1.0] [ core.again [] ]
+    if [not wins[i].closing] [ = 1.0 sub [1.0 sub t] mul [1.0 sub t] mul [1.0 sub t] ]
+    if [t ge 1.0] [
+        count = count sub 1
+        wins[i] = wins[count]
+        = 0.0
+    ]
+    = 1.0 sub t
+]
+
+pub fn dialog_open [int id] int [
+    # No panel hears the keys that are meant for the window.
+    core.focus_on 0
+    = put id, 0.0, 0.0, 0.0, 0.0
+]
+pub fn dialog_close [int id] int [ = take id ]
+pub fn dialog_shown [int id] bool [ = open_now id ]
+
+int now_id = 0
+bool now_off = false
+bool cancelled = false
+bool has_buttons = false
+float box_x = 0.0
+float box_y = 0.0
+float box_w = 0.0
+float box_h = 0.0
+
+fn frame [int id, str title, float w, float h, float part] int [
+    w = core.low w, [core.w sub 24.0]
+    h = core.low h, [core.h sub 24.0]
+    core.fade = part
+    core.layer_begin id, 0.0, 0.0, core.w, core.h, true
+    rve.paint_fill 0.0, 0.0, core.w, core.h, 0, [core.part_of 0.5]
+    float x = core.floor [[core.w sub w] div 2.0]
+    float y = core.floor [[core.h sub h] mul 0.45 add 10.0 mul [1.0 sub part]]
+    rve.paint_shadow x, [y add 16.0], w, h, theme.round_dialog, 48.0, 0, [core.part_of 0.4]
+    core.box x, y, w, h, theme.round_dialog, theme.s1
+    core.words_at [x add 20.0], [y add 12.0], [w sub 76.0], 32.0, title, theme.title, 600, theme.tx, 0
+    box_x = x
+    box_y = y
+    box_w = w
+    box_h = h
+    now_id = id
+    in_x = x add 20.0
+    in_y = y add 54.0
+    in_w = w sub 40.0
+    in_h = h sub 54.0 sub 70.0
+    core.tall = theme.control_big
+    cancelled = false
+    has_buttons = false
+    = 0
+]
+
+pub fn dialog [int id, str title, float w, float h] bool [
+    bool live = open_now id
+    float part = share id, 200.0
+    if [part le 0.0] [ = false ]
+    now_off = core.off
+    frame id, title, w, h, part
+    core.off = not live
+    if [basic.icon_button [core.id id, 41], [box_x add box_w sub 42.0], [box_y add 14.0], 28.0, icons.close, null, null] [ cancelled = true ]
+    = true
+]
+
+fn buttons [int id, str main, str other, str third, bool danger] int [
+    has_buttons = true
+    float y = box_y add box_h sub 20.0 sub theme.control_big
+    float x = box_x add box_w sub 20.0
+    int result = 0
+    float w = core.high 80.0, [30.0 add core.width_of main, theme.text, 600]
+    x = x sub w
+    bool hit = false
+    if [danger] [ hit = basic.danger_button [core.id id, 42], x, y, w, main ]
+    else [ hit = basic.main_button [core.id id, 42], x, y, w, main ]
+    if [hit] [ result = 1 ]
+    int n = 2
+    while [n lt 4] [
+        str words = third
+        if [n eq 3] [ words = other ]
+        if [words] [
+            if [[str.len words] gt 0] [
+                w = core.high 80.0, [30.0 add core.width_of words, theme.text, 500]
+                x = x sub 8.0 sub w
+                if [basic.button [core.id id, [42 add n]], x, y, w, words] [ result = n ]
+            ]
+        ]
+        n = n add 1
+    ]
+    if [core.off] [ = 0 ]
+    if [core.key_here 13 or core.key_here core.key_num_enter] [
+        core.use_key []
+        result = 1
+    ]
+    if [core.key_here core.key_escape] [
+        core.use_key []
+        cancelled = true
+    ]
+    if [cancelled] [ result = 3 ]
+    = result
+]
+pub fn dialog_buttons [str main, str other] int [
+    int did = buttons now_id, main, other, null, false
+    if [did eq 3] [
+        take now_id
+        = 2
+    ]
+    = did
+]
+pub fn dialog_end [] int [
+    if [not has_buttons and not core.off] [
+        if [cancelled or core.key_here core.key_escape] [
+            if [not cancelled] [ core.use_key [] ]
+            take now_id
+        ]
+    ]
+    core.layer_end []
+    core.fade = 1.0
+    core.off = now_off
+    core.tall = theme.control
+    = 0
+]
+
+# --- Popovers
+
+int gone_id = 0
+int gone_at = 0
+
+pub fn popover_open [int id, float x, float y, float w, float h] int [
+    # The press that closed it was on its own button.
+    if [gone_id eq id and core.now sub gone_at lt 500] [
+        gone_id = 0
+        = 0
+    ]
+    = put id, x, y, w, h
+]
+pub fn popover_close [int id] int [ = take id ]
+pub fn popover_shown [int id] bool [ = open_now id ]
+pub fn popover [int id, float w, float h] bool [
+    bool live = open_now id
+    int i = find id
+    if [i lt 0] [ = false ]
+    float ax = wins[i].x
+    float ay = wins[i].y
+    float aw = wins[i].w
+    float ah = wins[i].h
+    float part = share id, 130.0
+    if [part le 0.0] [ = false ]
+    float x = core.clamp ax, 6.0, [core.w sub w sub 6.0]
+    float y = ay add ah add 6.0
+    if [y add h gt core.h sub 6.0] [
+        float above = ay sub 6.0 sub h
+        if [above ge 6.0] [ y = above ]
+        else [
+            y = core.high 6.0, [core.h sub 6.0 sub h]
+            # Never on top of its own button.
+            x = ax sub w sub 6.0
+            if [x lt 6.0] [ x = core.clamp [ax add aw add 6.0], 6.0, [core.w sub w sub 6.0] ]
+        ]
+    ]
+    now_off = core.off
+    core.fade = part
+    core.layer_begin id, x, y, w, h, false
+    if [live and core.top_layer []] [
+        bool inside = core.mx ge x and core.my ge y and core.mx lt x add w and core.my lt y add h
+        if [core.pressed ne 0 and not inside] [
+            take id
+            if [core.mx ge ax and core.my ge ay and core.mx lt ax add aw and core.my lt ay add ah] [
+                gone_id = id
+                gone_at = core.now
+            ]
+        ]
+        if [core.key eq core.key_escape and not core.typing] [
+            core.use_key []
+            take id
+        ]
+    ]
+    rve.paint_shadow x, [y add 10.0], w, h, 14.0, 32.0, 0, [core.part_of 0.4]
+    core.box x, y, w, h, 14.0, theme.s2
+    core.off = not live
+    in_x = x add 12.0
+    in_y = y add 12.0
+    in_w = w sub 24.0
+    in_h = h sub 24.0
+    = true
+]
+pub fn popover_end [] int [
+    core.layer_end []
+    core.fade = 1.0
+    core.off = now_off
+    = 0
+]
+
+# --- Questions
+
+int ask_id = 0
+int ask_box = 90301
+str ask_title = null
+str ask_text = null
+str ask_yes = null
+str ask_no = null
+bool ask_danger = false
+int answer_id = 0
+int answer_is = 0
+
+pub fn ask [int id, str title, str text, str yes, str no, bool danger] int [
+    if [ask_title] [
+        sys.free ask_title
+        sys.free ask_text
+        sys.free ask_yes
+        sys.free ask_no
+    ]
+    ask_id = id
+    ask_title = core.copy title
+    ask_text = core.copy text
+    ask_yes = core.copy yes
+    ask_no = core.copy no
+    ask_danger = danger
+    answer_id = 0
+    = put ask_box, 0.0, 0.0, 0.0, 0.0
+]
+pub fn answer [int id] int [
+    if [answer_id ne id or id eq 0] [ = 0 ]
+    answer_id = 0
+    = answer_is
+]
+fn draw_ask [] int [
+    if [find ask_box lt 0] [ = 0 ]
+    bool live = open_now ask_box
+    float part = share ask_box, 200.0
+    if [part le 0.0] [ = 0 ]
+    float w = 420.0
+    float text_h = core.paragraph_height [w sub 40.0], ask_text, theme.text
+    frame ask_box, ask_title, w, [48.0 add text_h add 78.0], part
+    core.off = not live
+    core.paragraph in_x, [in_y sub 6.0], in_w, ask_text, theme.text, theme.mu
+    int did = buttons ask_box, ask_yes, 'Cancel', ask_no, ask_danger
+    if [did ne 0 and live] [
+        answer_id = ask_id
+        answer_is = did
+        take ask_box
+    ]
+    dialog_end []
+    core.off = false
+    = 0
+]
+
+# --- Messages
+
+struct Note [
+    int id
+    int since
+    int stays
+    str text
+    str button
+    bool bad
+]
+ptr Note notes = null
+int note_most = 4
+int note_count = 0
+int pressed_note = 0
+
+fn drop_note [int at] int [
+    sys.free notes[at].text
+    sys.free notes[at].button
+    note_count = note_count sub 1
+    while [at lt note_count] [
+        notes[at] = notes[at add 1]
+        at = at add 1
+    ]
+    = 0
+]
+fn note [int id, str text, str button, bool bad] int [
+    if [not notes] [ notes = sys.alloc note_most ]
+    # The same words again only stay longer.
+    int i = 0
+    while [i lt note_count] [
+        if [str.eq notes[i].text, text] [ drop_note i ]
+        i = i add 1
+    ]
+    if [note_count eq note_most] [ drop_note 0 ]
+    int stays = 3200
+    if [button] [ stays = 6500 ]
+    if [bad] [ stays = 9000 ]
+    notes[note_count] = Note [id, core.now, stays, [core.copy text], [core.copy button], bad]
+    note_count = note_count add 1
+    core.again []
+    = 0
+]
+pub fn toast [str text] int [ = note 0, text, null, false ]
+pub fn toast_with [int id, str text, str button] int [ = note id, text, button, false ]
+pub fn problem [str text] int [ = note 0, text, null, true ]
+pub fn toast_pressed [int id] bool [
+    if [pressed_note ne id or id eq 0] [ = false ]
+    pressed_note = 0
+    = true
+]
+fn draw_notes [] int [
+    float bottom = core.h sub 20.0
+    int i = note_count sub 1
+    while [i ge 0] [
+        int age = core.now sub notes[i].since
+        float part = 1.0
+        if [age lt 180] [ part = [age add 16] div 196.0 ]
+        if [age gt notes[i].stays] [ part = 1.0 sub [age sub notes[i].stays] div 160.0 ]
+        if [core.still and part gt 0.0] [ part = 1.0 ]
+        if [part le 0.0] [ drop_note i ]
+        else [
+            if [part lt 1.0] [ core.again [] ]
+            else [ core.later [notes[i].stays sub age add 1] ]
+            core.fade = part
+            float side = 16.0
+            if [notes[i].bad] [ side = 42.0 ]
+            float words = core.low [core.width_of notes[i].text, theme.text, 500], [core.high 80.0, [core.w sub 200.0]]
+            float tail = 16.0
+            bool has = [str.len notes[i].button] gt 0
+            if [has] [ tail = 30.0 add core.width_of notes[i].button, theme.text, 500 ]
+            if [notes[i].bad] [ tail = 40.0 ]
+            float w = side add words add tail
+            float x = core.floor [[core.w sub w] div 2.0]
+            float y = bottom sub 40.0 add 8.0 mul [1.0 sub part]
+            core.layer_begin [core.id 90302, notes[i].since], x, y, w, 40.0, false
+            rve.paint_shadow x, [y add 8.0], w, 40.0, 12.0, 28.0, 0, [core.part_of 0.4]
+            core.box x, y, w, 40.0, 12.0, theme.s3
+            if [notes[i].bad] [ core.icon icons.warning, [x add 14.0], [y add 11.0], 18.0, theme.warn ]
+            core.words_at [x add side], y, [words add 2.0], 40.0, notes[i].text, theme.text, 500, theme.tx, 0
+            if [has] [
+                float bx = x add side add words add 8.0
+                float bw = w sub [bx sub x] sub 6.0
+                bool near = core.over bx, [y add 6.0], bw, 28.0
+                if [near] [ core.box bx, [y add 6.0], bw, 28.0, 7.0, theme.s2 ]
+                core.words_at bx, y, bw, 40.0, notes[i].button, theme.text, 600, theme.tx, 1
+                if [core.click [core.id 90303, notes[i].since], bx, [y add 6.0], bw, 28.0] [
+                    pressed_note = notes[i].id
+                    notes[i].stays = age
+                    core.again []
+                ]
+            ]
+            if [notes[i].bad] [
+                if [basic.icon_button [core.id 90304, notes[i].since], [x add w sub 34.0], [y add 6.0], 28.0, icons.close, null, null] [ notes[i].stays = age ]
+            ]
+            core.layer_end []
+            bottom = bottom sub 48.0 mul part
+        ]
+        core.fade = 1.0
+        i = i sub 1
+    ]
+    = 0
+]
+
+pub fn draw [] int [
+    draw_ask []
+    = 0
+]
+pub fn draw_last [] int [ = draw_notes [] ]

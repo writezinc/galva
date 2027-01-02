@@ -1,0 +1,292 @@
+# The part of time the timeline and the graph show: which frame is where, the
+# steps of the ruler, and what things snap to while they are dragged.
+use './model.zn' as m
+use './session.zn' as s
+use './kit.zn' as kit
+extern fn floor [float x] float
+
+# The time area of this frame, in the window.
+pub float x = 0.0
+pub float w = 100.0
+# Pixels for one frame, and the frame at the left edge.
+pub float px = 4.0
+pub float first = 0.0
+# Room before frame 0, so the playhead can be taken there.
+pub float margin = 12.0
+pub float most_px = 90.0
+
+# Each composition keeps its own place and zoom.
+ptr float kept_places = null
+int place_room = 0
+int shown_comp = 0
+int shown_work = 0
+bool fitted = false
+
+pub fn round [float v] int [ = [floor [v add 0.5]] as int ]
+pub fn size [float v] float [
+    if [v lt 0.0] [ = 0.0 sub v ]
+    = v
+]
+pub fn between [float v, float lo, float hi] float [
+    if [v gt hi] [ v = hi ]
+    if [v lt lo] [ v = lo ]
+    = v
+]
+pub fn least [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+pub fn largest [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+
+pub fn frames [] int [
+    if [not s.has_comp []] [ = 1 ]
+    = m.high 1, m.comps[s.comp].frames
+]
+pub fn fps [] float [
+    if [not s.has_comp []] [ = 30.0 ]
+    if [m.comps[s.comp].fps lt 1.0] [ = 1.0 ]
+    = m.comps[s.comp].fps
+]
+
+pub fn x_of [float frame] float [ = x add margin add [[frame sub first] mul px] ]
+pub fn frame_at [float at] float [ = first add [[at sub x sub margin] div px] ]
+# The frame a click on the ruler means.
+pub fn whole_at [float at] int [ = [floor [frame_at at]] as int ]
+
+fn fit_px [] float [
+    float room = w sub [margin mul 2.0]
+    if [room lt 20.0] [ room = 20.0 ]
+    = room div [frames []]
+]
+
+pub fn keep [] int [
+    float all = fit_px []
+    if [px lt all] [ px = all ]
+    if [px gt most_px and all lt most_px] [ px = most_px ]
+    float last = [frames []] sub [[w sub [margin mul 2.0]] div px]
+    if [first gt last] [ first = last ]
+    if [first lt 0.0] [ first = 0.0 ]
+    = 0
+]
+
+# Call when the area is known, before anything asks for places.
+pub fn begin [float area_x, float area_w] int [
+    x = area_x
+    if [s.work ne shown_work] [
+        shown_work = s.work
+        fitted = false
+        int k = 0
+        while [k lt place_room mul 2] [
+            kept_places[k] = 0.0
+            k = k add 1
+        ]
+    ]
+    if [w ne area_w and fitted and area_w gt 40.0] [
+        # A wider or narrower area shows the same part of time.
+        if [px le [[fit_px []] mul 1.001]] [
+            w = area_w
+            px = fit_px []
+        ]
+    ]
+    w = area_w
+    if [s.comp ge place_room] [
+        int room = [s.comp add 1] mul 2 add 16
+        if [kept_places] [ kept_places = sys.realloc kept_places, [room mul 2] ]
+        else [ kept_places = sys.alloc [room mul 2] ]
+        int i = place_room
+        while [i lt room] [
+            kept_places[i mul 2] = 0.0
+            kept_places[i mul 2 add 1] = 0.0
+            i = i add 1
+        ]
+        place_room = room
+    ]
+    if [s.comp ge 0 and [s.comp ne shown_comp or not fitted]] [
+        shown_comp = s.comp
+        fitted = true
+        first = kept_places[shown_comp mul 2]
+        px = kept_places[shown_comp mul 2 add 1]
+        if [px le 0.0] [
+            first = 0.0
+            px = fit_px []
+        ]
+    ]
+    keep []
+    if [shown_comp ge 0 and shown_comp lt place_room] [
+        kept_places[shown_comp mul 2] = first
+        kept_places[shown_comp mul 2 add 1] = px
+    ]
+    = 0
+]
+
+pub fn zoom_at [float at, float times] int [
+    float frame = frame_at at
+    px = px mul times
+    float all = fit_px []
+    if [px lt all] [ px = all ]
+    if [px gt most_px] [ px = largest most_px, all ]
+    first = frame sub [[at sub x sub margin] div px]
+    = keep []
+]
+# The keys = and -: around the playhead when it shows, else around the middle.
+fn zoom_keys [float times] int [
+    float at = x_of s.playhead
+    if [at lt x or at gt [x add w]] [ at = x add [w div 2.0] ]
+    = zoom_at at, times
+]
+pub fn zoom_in [] int [ = zoom_keys 1.5 ]
+pub fn zoom_out [] int [ = zoom_keys [1.0 div 1.5] ]
+pub fn zoom_fit [] int [
+    px = fit_px []
+    first = 0.0
+    = keep []
+]
+# Single frames, or everything when they are already large.
+pub fn zoom_frames [] int [
+    if [px gt 20.0] [ = zoom_fit [] ]
+    px = 28.0
+    = to_playhead []
+]
+pub fn is_fitted [] bool [ = px le [[fit_px []] mul 1.001] ]
+pub fn to_playhead [] int [
+    first = s.playhead sub [[w div 2.0 sub margin] div px]
+    = keep []
+]
+pub fn scroll_by [float pixels] int [
+    first = first add [pixels div px]
+    = keep []
+]
+# While playing the area turns pages; a jump elsewhere brings the playhead back.
+int seen_head = 0
+pub fn follow [] int [
+    if [s.playhead eq seen_head] [ = 0 ]
+    seen_head = s.playhead
+    float at = x_of s.playhead
+    if [s.playing] [
+        if [at gt [x add w sub 8.0] or at lt x] [
+            first = s.playhead
+            keep []
+        ]
+        = 0
+    ]
+    if [at gt [x add w sub 4.0]] [ first = s.playhead sub [[w sub [margin mul 2.0] sub 40.0] div px] ]
+    if [at lt x] [ first = s.playhead sub [28.0 div px] ]
+    = keep []
+]
+# The mouse went past an edge while it drags something.
+pub fn push [float at] int [
+    float by = 0.0
+    if [at gt [x add w sub 4.0]] [ by = [at sub [x add w sub 4.0]] mul 0.3 ]
+    if [at lt [x add 4.0]] [ by = [at sub [x add 4.0]] mul 0.3 ]
+    if [by eq 0.0] [ = 0 ]
+    float was = first
+    scroll_by [between by, [0.0 sub 40.0], 40.0]
+    if [first ne was] [ kit.again [] ]
+    = 1
+]
+
+# The ruler.
+
+pub int tick = 30
+pub int minor = 10
+pub fn whole_fps [] int [
+    int n = round [fps []]
+    if [n lt 1] [ = 1 ]
+    = n
+]
+
+fn wide_enough [int candidate, float room] bool [ = [candidate mul px] ge room ]
+
+# Chooses `tick`, the frames between two words, and `minor`, between two marks.
+pub fn choose_steps [float room] int [
+    int one = whole_fps []
+    tick = 0
+    int i = 1
+    while [i lt one and tick eq 0] [
+        if [[one mod i] eq 0] [ if [wide_enough i, room] [ tick = i ] ]
+        i = i add 1
+    ]
+    arr list = [1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200]
+    i = 0
+    while [i lt 14 and tick eq 0] [
+        if [wide_enough [list[i] mul one], room] [ tick = list[i] mul one ]
+        i = i add 1
+    ]
+    if [tick eq 0] [ tick = 14400 mul one ]
+    minor = tick
+    int parts = 10
+    while [parts gt 1 and minor eq tick] [
+        if [[tick mod parts] eq 0] [ if [wide_enough [tick div parts], 6.0] [ minor = tick div parts ] ]
+        parts = parts sub 1
+    ]
+    = tick
+]
+
+# '4 s', '1:05' or '12f'. Freed with the next frame.
+pub fn tick_text [int frame] str [
+    int one = whole_fps []
+    int rest = frame mod one
+    if [rest ne 0] [ = kit.join [kit.temp [int.str rest]], 'f' ]
+    int sec = frame div one
+    if [sec lt 60] [ = kit.join [kit.temp [int.str sec]], ' s' ]
+    int minutes = sec div 60
+    sec = sec mod 60
+    str lead = ':'
+    if [sec lt 10] [ lead = ':0' ]
+    str tail = kit.temp [int.str sec]
+    if [minutes lt 60] [ = kit.join3 [kit.temp [int.str minutes]], lead, tail ]
+    str middle = kit.join3 [kit.temp [int.str [minutes mod 60]]], lead, tail
+    str before = ':'
+    if [[minutes mod 60] lt 10] [ before = ':0' ]
+    = kit.join3 [kit.temp [int.str [minutes div 60]]], before, middle
+]
+
+# Snapping.
+
+ptr float near = null
+int near_count = 0
+int near_room = 0
+# Where the last drag snapped, for the guide line. `snapped` lasts one frame.
+pub float snap_at = 0.0
+pub bool snapped = false
+
+pub fn snap_start [] int [
+    near_count = 0
+    = 0
+]
+pub fn snap_add [float frame] int [
+    if [near_count eq near_room] [
+        int room = near_room mul 2 add 256
+        if [near] [ near = sys.realloc near, room ]
+        else [ near = sys.alloc room ]
+        near_room = room
+    ]
+    near[near_count] = frame
+    near_count = near_count add 1
+    = 0
+]
+pub fn snapping [] bool [
+    if [kit.shift] [ = not s.snapping ]
+    = s.snapping
+]
+# How far this frame has to move to lie on something near, else 0.
+pub fn snap_step [float frame] float [
+    float best = 9.0 div px
+    float move = 0.0
+    int i = 0
+    while [i lt near_count] [
+        float off = near[i] sub frame
+        if [[size off] lt best] [
+            best = size off
+            move = off
+            snap_at = near[i]
+            snapped = true
+        ]
+        i = i add 1
+    ]
+    = move
+]
+pub fn snap [float frame] float [ = frame add [snap_step frame] ]

@@ -1,0 +1,1474 @@
+# Compiles expressions: the text someone typed for a property becomes a short
+# list of instructions for the stack machine in expr_run.zn. The language is
+# the part of JavaScript that motion designers use, with two differences: a
+# line that starts with [ or ( is a new statement, and mistakes are explained
+# in plain words.
+use './expr_words.zn' as w
+extern fn atof [str text] float
+
+pub struct Ins [
+    pub int op
+    pub int a
+    pub int b
+    # The text this instruction is about, as a number in `texts`, or -1.
+    pub int c
+    pub int line
+]
+
+pub struct Function [
+    pub int text
+    pub int start
+    pub int params
+    pub int locals
+]
+
+# A compiled expression. `problem` says why it did not compile, else null.
+pub struct Program [
+    pub str source
+    pub str problem
+    pub int count
+    pub int room
+    pub ptr Ins code
+    pub int num_count
+    pub int num_room
+    pub ptr float nums
+    pub int text_count
+    pub int text_room
+    pub ptr str texts
+    pub int locals
+    # Written by an export to Lottie: its value is in a variable, $bm_rt.
+    pub bool exported
+    pub int function_count
+    pub ptr Function functions
+]
+
+pub ptr Program programs = null
+pub int program_count = 0
+int program_room = 0
+
+pub int o_end = 0
+pub int o_num = 1
+pub int o_text = 2
+pub int o_bool = 3
+pub int o_none = 4
+pub int o_load = 5
+pub int o_store = 6
+pub int o_load_local = 7
+pub int o_store_local = 8
+pub int o_drop = 9
+pub int o_result = 10
+pub int o_list = 11
+pub int o_add = 12
+pub int o_sub = 13
+pub int o_mul = 14
+pub int o_div = 15
+pub int o_mod = 16
+pub int o_pow = 17
+pub int o_bit_and = 18
+pub int o_bit_or = 19
+pub int o_bit_xor = 20
+pub int o_shl = 21
+pub int o_shr = 22
+pub int o_eq = 23
+pub int o_ne = 24
+pub int o_lt = 25
+pub int o_gt = 26
+pub int o_le = 27
+pub int o_ge = 28
+pub int o_neg = 29
+pub int o_plus = 30
+pub int o_not = 31
+pub int o_bit_not = 32
+pub int o_jump = 33
+pub int o_jump_false = 34
+pub int o_and = 35
+pub int o_or = 36
+pub int o_index = 37
+pub int o_get = 38
+pub int o_member = 39
+pub int o_call = 40
+pub int o_method = 41
+pub int o_apply = 42
+pub int o_user = 43
+pub int o_return = 44
+pub int o_set_index = 45
+pub int o_dup2 = 46
+pub int o_push = 47
+pub int o_try = 48
+pub int o_end_try = 49
+pub int o_nullish = 50
+
+# Tokens. An operator's code is its characters in base 256.
+int t_end = 0
+int t_num = 1
+int t_str = 2
+int t_word = 3
+int t_op = 4
+int t_template = 5
+
+int g = 0
+bytes src = null
+int len = 0
+int at = 0
+int line = 1
+int kind = 0
+float tnum = 0.0
+str ttext = null
+int code_of = 0
+int tline = 1
+# Did the current token start on a new line?
+bool fresh = false
+int last_line = 1
+bool bad = false
+int nesting = 0
+
+struct Name [
+    str text
+    int slot
+    bool local
+    # The function it is local to.
+    int home
+]
+ptr Name names = null
+int name_count = 0
+int in_function = 0
+int local_count = 0
+int loop_depth = 0
+int switch_depth = 0
+ptr int breaks = null
+int break_count = 0
+ptr int continues = null
+int continue_count = 0
+# What the last primary was: 1 a variable, 2 a place in a variable.
+int target = 0
+int target_slot = 0
+bool target_local = false
+
+# The number of a word the language knows, or 0.
+pub fn word_id [str text] int [
+    str all = w.word_list
+    bytes raw = bytes.from_str all
+    int n = bytes.len raw
+    int m = str.len text
+    int id = 1
+    int i = 0
+    int found = 0
+    while [i lt n] [
+        int k = 0
+        while [k lt m and [i add k] lt n] [
+            if [[bytes.at raw, [i add k]] ne [str.at text, k]] [ break ]
+            k = k add 1
+        ]
+        if [k eq m] [
+            int after = 44
+            if [i add k lt n] [ after = bytes.at raw, [i add k] ]
+            if [after eq 44] [
+                found = id
+                break
+            ]
+        ]
+        while [i lt n] [
+            if [[bytes.at raw, i] eq 44] [ break ]
+            i = i add 1
+        ]
+        i = i add 1
+        id = id add 1
+    ]
+    bytes.free raw
+    = found
+]
+
+fn problem_at [int where, str a, str b, str c] int [
+    if [bad] [ = 0 ]
+    bad = true
+    str number = int.str where
+    str one = str.concat 'Line ', number
+    str two = str.concat one, ': '
+    str three = str.concat two, a
+    str four = str.concat three, b
+    programs[g].problem = str.concat four, c
+    sys.free number
+    sys.free one
+    sys.free two
+    sys.free three
+    sys.free four
+    kind = t_end
+    at = len
+    = 0
+]
+fn wrong [str a, str b, str c] int [ = problem_at tline, a, b, c ]
+
+fn peek [int ahead] int [
+    if [at add ahead ge len] [ = 0 ]
+    = [bytes.at src, [at add ahead]] band 255
+]
+
+fn letter [int c] bool [
+    = [c ge 65 and c le 90] or [c ge 97 and c le 122] or c eq 95 or c eq 36 or c ge 128
+]
+fn digit [int c] bool [ = c ge 48 and c le 57 ]
+
+fn part [int from, int to] str [
+    bytes piece = bytes.slice src, from, to
+    str text = bytes.to_str piece
+    bytes.free piece
+    = text
+]
+
+fn hex_digit [int c] int [
+    if [digit c] [ = c sub 48 ]
+    if [c ge 97 and c le 102] [ = c sub 87 ]
+    if [c ge 65 and c le 70] [ = c sub 55 ]
+    = 0 sub 1
+]
+
+bytes piece_buffer = null
+int piece_room = 0
+int piece_len = 0
+fn piece_put [int c] int [
+    if [piece_len ge piece_room] [
+        int room = piece_room mul 2 add 256
+        bytes bigger = bytes.alloc room
+        int i = 0
+        while [i lt piece_len] [
+            bytes.set bigger, i, [bytes.at piece_buffer, i]
+            i = i add 1
+        ]
+        if [piece_buffer] [ bytes.free piece_buffer ]
+        piece_buffer = bigger
+        piece_room = room
+    ]
+    bytes.set piece_buffer, piece_len, c
+    piece_len = piece_len add 1
+    = 0
+]
+fn piece_letter [int c] int [
+    if [c lt 128] [ = piece_put c ]
+    if [c lt 2048] [
+        piece_put [192 add [c div 64]]
+        = piece_put [128 add [c mod 64]]
+    ]
+    piece_put [224 add [c div 4096]]
+    piece_put [128 add [[c div 64] mod 64]]
+    = piece_put [128 add [c mod 64]]
+]
+fn piece_text [] str [
+    if [piece_len eq 0] [ = str.slice '', 0, 0 ]
+    bytes piece = bytes.slice piece_buffer, 0, piece_len
+    str text = bytes.to_str piece
+    bytes.free piece
+    if [not text] [ = str.slice '', 0, 0 ]
+    = text
+]
+
+# One character of a string after a backslash.
+fn escaped [] int [
+    int c = peek 0
+    at = at add 1
+    if [c eq 110 or c eq 114] [ = piece_put 10 ]
+    if [c eq 116] [ = piece_put 9 ]
+    if [c eq 10] [
+        line = line add 1
+        = 0
+    ]
+    if [c eq 117 or c eq 120] [
+        int digits = 4
+        if [c eq 120] [ digits = 2 ]
+        int n = 0
+        int i = 0
+        while [i lt digits] [
+            int d = hex_digit [peek i]
+            if [d lt 0] [ = piece_put c ]
+            n = n mul 16 add d
+            i = i add 1
+        ]
+        at = at add digits
+        if [n eq 0] [ = 0 ]
+        = piece_letter n
+    ]
+    = piece_put c
+]
+
+fn read_string [int quote] int [
+    piece_len = 0
+    at = at add 1
+    while [true] [
+        if [at ge len] [ = wrong 'the text that starts here has no closing quote.', '', '' ]
+        int c = peek 0
+        if [c eq 10] [ = wrong 'the text that starts here has no closing quote.', '', '' ]
+        if [c eq quote] [ break ]
+        at = at add 1
+        if [c eq 92] [ escaped [] ] else [ piece_put c ]
+    ]
+    at = at add 1
+    kind = t_str
+    ttext = piece_text []
+    = 0
+]
+
+# Reads the next token.
+fn next [] int [
+    last_line = tline
+    if [ttext] [
+        sys.free ttext
+        ttext = null
+    ]
+    if [bad] [
+        kind = t_end
+        = 0
+    ]
+    fresh = false
+    while [at lt len] [
+        int c = peek 0
+        if [c eq 10] [
+            line = line add 1
+            fresh = true
+            at = at add 1
+            continue
+        ]
+        if [c eq 32 or c eq 9 or c eq 13] [
+            at = at add 1
+            continue
+        ]
+        # A no-break space from a web page.
+        if [c eq 194 and [peek 1] eq 160] [
+            at = at add 2
+            continue
+        ]
+        if [c eq 47 and [peek 1] eq 47] [
+            while [at lt len and [peek 0] ne 10] [ at = at add 1 ]
+            continue
+        ]
+        if [c eq 47 and [peek 1] eq 42] [
+            tline = line
+            at = at add 2
+            while [at lt len and not [[peek 0] eq 42 and [peek 1] eq 47]] [
+                if [[peek 0] eq 10] [
+                    line = line add 1
+                    fresh = true
+                ]
+                at = at add 1
+            ]
+            if [at ge len] [ = wrong 'the comment that starts here has no closing */.', '', '' ]
+            at = at add 2
+            continue
+        ]
+        break
+    ]
+    tline = line
+    if [at ge len] [
+        kind = t_end
+        fresh = true
+        = 0
+    ]
+    int c = peek 0
+    if [digit c or [c eq 46 and digit [peek 1]]] [ = read_number [] ]
+    if [letter c] [
+        int from = at
+        while [letter [peek 0] or digit [peek 0]] [ at = at add 1 ]
+        kind = t_word
+        ttext = part from, at
+        = 0
+    ]
+    if [c eq 34 or c eq 39] [ = read_string c ]
+    if [c eq 96] [
+        kind = t_template
+        at = at add 1
+        = 0
+    ]
+    kind = t_op
+    code_of = c
+    at = at add 1
+    int d = peek 0
+    bool pair = d eq 61 and [c eq 61 or c eq 33 or c eq 60 or c eq 62 or c eq 43 or c eq 45 or c eq 42 or c eq 47 or c eq 37]
+    if [d eq c and [c eq 38 or c eq 124 or c eq 43 or c eq 45 or c eq 42 or c eq 60 or c eq 62 or c eq 63]] [ pair = true ]
+    if [c eq 61 and d eq 62] [ pair = true ]
+    if [pair] [
+        code_of = c mul 256 add d
+        at = at add 1
+        # === and !== mean the same as == and != here.
+        if [d eq 61 and [c eq 61 or c eq 33] and [peek 0] eq 61] [ at = at add 1 ]
+    ]
+    = 0
+]
+
+fn read_number [] int [
+    int from = at
+    if [[peek 0] eq 48 and [[peek 1] eq 120 or [peek 1] eq 88]] [
+        at = at add 2
+        while [[hex_digit [peek 0]] ge 0] [ at = at add 1 ]
+    ] else [
+        while [digit [peek 0]] [ at = at add 1 ]
+        if [[peek 0] eq 46] [
+            at = at add 1
+            while [digit [peek 0]] [ at = at add 1 ]
+        ]
+        if [[peek 0] eq 101 or [peek 0] eq 69] [
+            int sign = 0
+            if [[peek 1] eq 43 or [peek 1] eq 45] [ sign = 1 ]
+            if [digit [peek [1 add sign]]] [
+                at = at add 1 add sign
+                while [digit [peek 0]] [ at = at add 1 ]
+            ]
+        ]
+    ]
+    str text = part from, at
+    tnum = atof text
+    kind = t_num
+    if [letter [peek 0]] [
+        int start = at
+        while [letter [peek 0] or digit [peek 0]] [ at = at add 1 ]
+        str extra = part start, at
+        wrong 'there is something stuck to the number: ', extra, '.'
+        sys.free extra
+    ]
+    sys.free text
+    = 0
+]
+
+fn is_op [int c] bool [ = kind eq t_op and code_of eq c ]
+fn is_word [str text] bool [
+    if [kind ne t_word] [ = false ]
+    = str.eq ttext, text
+]
+
+# What the current token looks like, for messages. The caller frees it.
+fn shown [] str [
+    if [kind eq t_end] [ = str.slice 'the end', 0, 7 ]
+    if [kind eq t_word] [
+        str a = str.concat '"', ttext
+        str b = str.concat a, '"'
+        sys.free a
+        = b
+    ]
+    if [kind eq t_num] [ = str.slice 'a number', 0, 8 ]
+    if [kind eq t_str or kind eq t_template] [ = str.slice 'a text', 0, 6 ]
+    if [code_of gt 255] [
+        str a = str.chr [code_of div 256]
+        str b = str.chr [code_of mod 256]
+        str c = str.concat a, b
+        sys.free a
+        sys.free b
+        = c
+    ]
+    = str.chr code_of
+]
+
+fn need [int c, str text] int [
+    if [is_op c] [ = next [] ]
+    if [bad] [ = 0 ]
+    str here = shown []
+    str a = str.concat text, ' is missing before '
+    if [fresh] [ problem_at last_line, text, ' is missing.', '' ]
+    else [ wrong a, here, '.' ]
+    sys.free a
+    sys.free here
+    = 0
+]
+
+# Instructions.
+
+fn emit [int op, int a, int b, int c] int [
+    int n = programs[g].count
+    if [n eq programs[g].room] [
+        int room = n mul 2 add 64
+        if [programs[g].code] [ programs[g].code = sys.realloc programs[g].code, room ]
+        else [ programs[g].code = sys.alloc room ]
+        programs[g].room = room
+    ]
+    programs[g].code[n] = Ins [op, a, b, c, tline]
+    programs[g].count = n add 1
+    if [n gt 60000] [ wrong 'this expression is too long.', '', '' ]
+    = n
+]
+fn here [] int [ = programs[g].count ]
+fn land [int jump] int [
+    programs[g].code[jump].a = programs[g].count
+    = 0
+]
+
+fn put_num [float x] int [
+    int n = programs[g].num_count
+    if [n eq programs[g].num_room] [
+        int room = n mul 2 add 16
+        if [programs[g].nums] [ programs[g].nums = sys.realloc programs[g].nums, room ]
+        else [ programs[g].nums = sys.alloc room ]
+        programs[g].num_room = room
+    ]
+    programs[g].nums[n] = x
+    programs[g].num_count = n add 1
+    = emit o_num, n, 0, [0 sub 1]
+]
+
+# Keeps a copy of the text.
+fn put_text [str text] int [
+    int n = programs[g].text_count
+    int i = 0
+    while [i lt n] [
+        if [str.eq programs[g].texts[i], text] [ = i ]
+        i = i add 1
+    ]
+    if [n eq programs[g].text_room] [
+        int room = n mul 2 add 16
+        if [programs[g].texts] [ programs[g].texts = sys.realloc programs[g].texts, room ]
+        else [ programs[g].texts = sys.alloc room ]
+        programs[g].text_room = room
+    ]
+    programs[g].texts[n] = str.slice text, 0, [str.len text]
+    programs[g].text_count = n add 1
+    = n
+]
+
+# Variables.
+
+fn find_name [str text] int [
+    int i = name_count sub 1
+    while [i ge 0] [
+        if [str.eq names[i].text, text] [
+            if [not names[i].local or names[i].home eq in_function] [ = i ]
+        ]
+        i = i sub 1
+    ]
+    = 0 sub 1
+]
+
+fn new_name [str text, bool local] int [
+    int i = 0
+    while [i lt name_count] [
+        if [names[i].local eq local and [not local or names[i].home eq in_function]] [ if [str.eq names[i].text, text] [ = i ] ]
+        i = i add 1
+    ]
+    if [name_count ge 200] [
+        wrong 'there are too many variables.', '', ''
+        = 0
+    ]
+    int slot = 0
+    if [local] [
+        slot = local_count
+        local_count = local_count add 1
+    ] else [
+        slot = programs[g].locals
+        programs[g].locals = slot add 1
+    ]
+    names[name_count] = Name [[str.slice text, 0, [str.len text]], slot, local, in_function]
+    name_count = name_count add 1
+    = name_count sub 1
+]
+
+fn drop_locals [] int [
+    int kept = 0
+    int i = 0
+    while [i lt name_count] [
+        if [names[i].local and names[i].home eq in_function] [ sys.free names[i].text ]
+        else [
+            names[kept] = names[i]
+            kept = kept add 1
+        ]
+        i = i add 1
+    ]
+    name_count = kept
+    = 0
+]
+
+fn find_function [str text] int [
+    int i = 0
+    while [i lt programs[g].function_count] [
+        if [str.eq programs[g].texts[programs[g].functions[i].text], text] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn load_name [int n] int [
+    int op = o_load
+    if [names[n].local] [ op = o_load_local ]
+    = emit op, names[n].slot, [word_id names[n].text], [put_text names[n].text]
+]
+fn store_name [int slot, bool local] int [
+    int op = o_store
+    if [local] [ op = o_store_local ]
+    = emit op, slot, 0, [0 sub 1]
+]
+
+# Expressions.
+
+fn deeper [] bool [
+    nesting = nesting add 1
+    if [nesting gt 120] [
+        wrong 'there are too many brackets inside each other.', '', ''
+        = false
+    ]
+    = true
+]
+
+fn arguments [int close] int [
+    int n = 0
+    next []
+    while [not is_op close] [
+        if [bad] [ = 0 ]
+        if [kind eq t_end] [
+            need close, [closing close]
+            = 0
+        ]
+        assignment []
+        n = n add 1
+        if [not is_op close] [
+            if [not is_op 44] [
+                need close, [closing close]
+                = 0
+            ]
+            next []
+        ]
+    ]
+    next []
+    = n
+]
+fn closing [int c] str [
+    if [c eq 41] [ = 'a )' ]
+    if [c eq 93] [ = 'a ]' ]
+    = 'a }'
+]
+
+# `text ${value} text` becomes a sum of texts.
+fn template [] int [
+    int first = at
+    put_piece []
+    bool more = not bad
+    while [more] [
+        more = false
+        if [[peek 0] eq 36 and [peek 1] eq 123] [
+            at = at add 2
+            next []
+            assignment []
+            if [bad] [ = 0 ]
+            if [not is_op 125] [ = need 125, 'a }' ]
+            emit o_add, 0, 0, [0 sub 1]
+            put_piece []
+            emit o_add, 0, 0, [0 sub 1]
+            more = not bad
+        ]
+    ]
+    at = at add 1
+    = next []
+]
+# The plain text up to a value or the end.
+fn put_piece [] int [
+    piece_len = 0
+    while [true] [
+        if [at ge len] [ = wrong 'the text that starts here has no closing `.', '', '' ]
+        int c = peek 0
+        if [c eq 96 or [c eq 36 and [peek 1] eq 123]] [ break ]
+        if [c eq 10] [ line = line add 1 ]
+        at = at add 1
+        if [c eq 92] [ escaped [] ] else [ piece_put c ]
+    ]
+    str text = piece_text []
+    emit o_text, [put_text text], 0, [0 sub 1]
+    sys.free text
+    = 0
+]
+
+fn primary [] int [
+    target = 0
+    if [bad] [ = 0 ]
+    if [kind eq t_num] [
+        put_num tnum
+        = next []
+    ]
+    if [kind eq t_str] [
+        emit o_text, [put_text ttext], 0, [0 sub 1]
+        = next []
+    ]
+    if [kind eq t_template] [ = template [] ]
+    if [is_op 40] [
+        next []
+        assignment []
+        while [is_op 44] [
+            emit o_drop, 0, 0, [0 sub 1]
+            next []
+            assignment []
+        ]
+        need 41, 'a )'
+        if [is_op 15678] [ wrong 'write "function name(a) { ... }" instead of =>.', '', '' ]
+        target = 0
+        = 0
+    ]
+    if [is_op 91] [
+        int n = arguments 93
+        emit o_list, n, 0, [0 sub 1]
+        target = 0
+        = 0
+    ]
+    if [is_op 123] [ = wrong 'values in { } are not supported, use a list like [1, 2].', '', '' ]
+    if [kind eq t_word] [ = word_value [] ]
+    str text = shown []
+    if [kind eq t_end] [ problem_at last_line, 'something is missing at the end.', '', '' ]
+    else [ wrong 'a value is expected here, not ', text, '.' ]
+    sys.free text
+    = 0
+]
+
+fn word_value [] int [
+    if [is_word 'true' or is_word 'false'] [
+        emit o_bool, [[is_word 'true'] as int], 0, [0 sub 1]
+        = next []
+    ]
+    if [is_word 'null' or is_word 'undefined'] [
+        emit o_none, 0, 0, [0 sub 1]
+        = next []
+    ]
+    if [is_word 'function'] [ = wrong 'give the function a name: function name(a) { ... }.', '', '' ]
+    if [is_word 'new' or is_word 'class' or is_word 'import' or is_word 'typeof' or is_word 'await' or is_word 'delete'] [
+        = wrong '"', ttext, '" is not supported here.'
+    ]
+    if [is_word 'else'] [ = wrong 'this "else" has no "if" before it.', '', '' ]
+    int text = put_text ttext
+    int id = word_id ttext
+    int n = find_name ttext
+    int fn_index = 0 sub 1
+    if [n lt 0] [ fn_index = find_function ttext ]
+    next []
+    if [is_op 15678] [ = wrong 'write "function name(a) { ... }" instead of =>.', '', '' ]
+    # thisLayer(4) is one of its groups.
+    bool thing = id ge w.w_thisComp and id le w.w_parent and fn_index lt 0
+    if [is_op 40 and not fresh and n lt 0 and not thing] [
+        int count = arguments 41
+        if [fn_index ge 0] [ emit o_user, fn_index, count, text ]
+        else [ emit o_call, id, count, text ]
+        target = 0
+        = 0
+    ]
+    if [fn_index ge 0] [ = wrong 'this function needs ( ) after its name: ', programs[g].texts[text], '.' ]
+    if [n ge 0] [
+        load_name n
+        target = 1
+        target_slot = names[n].slot
+        target_local = names[n].local
+        = 0
+    ]
+    emit o_get, id, 0, text
+    = 0
+]
+
+fn postfix [] int [
+    primary []
+    while [not bad] [
+        int none = 0 sub 1
+        if [is_op 46] [
+            next []
+            if [kind ne t_word] [ = wrong 'a name is expected after the dot.', '', '' ]
+            int id = word_id ttext
+            int text = put_text ttext
+            int was = target
+            int slot = target_slot
+            bool local = target_local
+            next []
+            if [is_op 40 and not fresh] [
+                int count = arguments 41
+                if [id eq w.w_push and was eq 1] [
+                    emit o_push, slot, count, [local as int]
+                ] else [ emit o_method, id, count, text ]
+            ] else [ emit o_member, id, 0, text ]
+            target = 0
+            continue
+        ]
+        if [is_op 91 and not fresh] [
+            int was = target
+            int slot = target_slot
+            bool local = target_local
+            next []
+            assignment []
+            need 93, 'a ]'
+            emit o_index, 0, 0, none
+            target = 0
+            if [was eq 1] [
+                target = 2
+                target_slot = slot
+                target_local = local
+            ]
+            continue
+        ]
+        if [is_op 40 and not fresh] [
+            int count = arguments 41
+            emit o_apply, count, 0, none
+            target = 0
+            continue
+        ]
+        break
+    ]
+    if [is_op 11051 or is_op 11565] [
+        if [not fresh] [
+            int op = o_add
+            if [is_op 11565] [ op = o_sub ]
+            if [target ne 1] [ = wrong 'only a variable can be counted up or down.', '', '' ]
+            int none = 0 sub 1
+            int slot = target_slot
+            bool local = target_local
+            int load = o_load
+            if [local] [ load = o_load_local ]
+            emit load, slot, 0, none
+            put_num 1.0
+            emit op, 0, 0, none
+            store_name slot, local
+            emit o_drop, 0, 0, none
+            target = 0
+            next []
+        ]
+    ]
+    = 0
+]
+
+fn unary [] int [
+    int none = 0 sub 1
+    if [is_op 11051 or is_op 11565] [
+        int op = o_add
+        if [is_op 11565] [ op = o_sub ]
+        next []
+        unary []
+        if [target ne 1] [ = wrong 'only a variable can be counted up or down.', '', '' ]
+        int slot = target_slot
+        bool local = target_local
+        put_num 1.0
+        emit op, 0, 0, none
+        store_name slot, local
+        target = 0
+        = 0
+    ]
+    int op = 0
+    if [is_op 45] [ op = o_neg ]
+    if [is_op 43] [ op = o_plus ]
+    if [is_op 33] [ op = o_not ]
+    if [is_op 126] [ op = o_bit_not ]
+    if [op gt 0] [
+        if [not deeper []] [ = 0 ]
+        next []
+        unary []
+        emit op, 0, 0, none
+        target = 0
+        nesting = nesting sub 1
+        = 0
+    ]
+    postfix []
+    if [is_op 10794] [
+        next []
+        unary []
+        emit o_pow, 0, 0, none
+        target = 0
+    ]
+    = 0
+]
+
+# How tightly the current operator binds, 0 for anything else.
+fn strength [] int [
+    if [kind ne t_op] [ = 0 ]
+    int c = code_of
+    if [c eq 42 or c eq 47 or c eq 37] [ = 10 ]
+    if [c eq 43 or c eq 45] [ = 9 ]
+    if [c eq 15420 or c eq 15934] [ = 8 ]
+    if [c eq 60 or c eq 62 or c eq 15421 or c eq 15933] [ = 7 ]
+    if [c eq 15677 or c eq 8509] [ = 6 ]
+    if [c eq 38] [ = 5 ]
+    if [c eq 94] [ = 4 ]
+    if [c eq 124] [ = 3 ]
+    if [c eq 9766] [ = 2 ]
+    if [c eq 31868 or c eq 16191] [ = 1 ]
+    = 0
+]
+fn operator [int c] int [
+    if [c eq 42] [ = o_mul ]
+    if [c eq 47] [ = o_div ]
+    if [c eq 37] [ = o_mod ]
+    if [c eq 43] [ = o_add ]
+    if [c eq 45] [ = o_sub ]
+    if [c eq 15420] [ = o_shl ]
+    if [c eq 15934] [ = o_shr ]
+    if [c eq 60] [ = o_lt ]
+    if [c eq 62] [ = o_gt ]
+    if [c eq 15421] [ = o_le ]
+    if [c eq 15933] [ = o_ge ]
+    if [c eq 15677] [ = o_eq ]
+    if [c eq 8509] [ = o_ne ]
+    if [c eq 38] [ = o_bit_and ]
+    if [c eq 94] [ = o_bit_xor ]
+    if [c eq 124] [ = o_bit_or ]
+    if [c eq 9766] [ = o_and ]
+    if [c eq 31868] [ = o_or ]
+    = o_nullish
+]
+
+fn binary [int least] int [
+    unary []
+    int none = 0 sub 1
+    while [not bad] [
+        int power = strength []
+        if [power eq 0 or power lt least] [ break ]
+        int op = operator code_of
+        int where = tline
+        next []
+        if [op eq o_and or op eq o_or or op eq o_nullish] [
+            int jump = emit op, 0, 0, none
+            binary [power add 1]
+            land jump
+        ] else [
+            binary [power add 1]
+            int made = emit op, 0, 0, none
+            programs[g].code[made].line = where
+        ]
+        target = 0
+    ]
+    = 0
+]
+
+fn ternary [] int [
+    binary 1
+    if [is_op 63] [
+        int none = 0 sub 1
+        next []
+        int no = emit o_jump_false, 0, 0, none
+        assignment []
+        need 58, 'a :'
+        int done = emit o_jump, 0, 0, none
+        land no
+        assignment []
+        land done
+        target = 0
+    ]
+    = 0
+]
+
+fn assignment [] int [
+    if [bad] [ = 0 ]
+    if [not deeper []] [ = 0 ]
+    int start = here []
+    ternary []
+    nesting = nesting sub 1
+    if [bad or kind ne t_op] [ = 0 ]
+    int c = code_of
+    int op = 0
+    if [c eq 11069] [ op = o_add ]
+    if [c eq 11581] [ op = o_sub ]
+    if [c eq 10813] [ op = o_mul ]
+    if [c eq 12093] [ op = o_div ]
+    if [c eq 9533] [ op = o_mod ]
+    if [op eq 0 and c ne 61] [ = 0 ]
+    int none = 0 sub 1
+    int what = target
+    int slot = target_slot
+    bool local = target_local
+    if [what eq 0] [ = wrong 'only a variable can get a new value. To compare, write ==.', '', '' ]
+    if [not deeper []] [ = 0 ]
+    next []
+    if [what eq 1] [
+        if [op eq 0] [ programs[g].count = programs[g].count sub 1 ]
+        assignment []
+        if [op gt 0] [ emit op, 0, 0, none ]
+        store_name slot, local
+    ] else [
+        # The variable, the place and the new value end up on the stack.
+        programs[g].count = programs[g].count sub 1
+        if [op gt 0] [
+            emit o_dup2, 0, 0, none
+            emit o_index, 0, 0, none
+        ]
+        assignment []
+        if [op gt 0] [ emit op, 0, 0, none ]
+        emit o_set_index, slot, [local as int], none
+    ]
+    nesting = nesting sub 1
+    target = 0
+    = 0
+]
+
+# Statements.
+
+fn ends [] int [
+    if [is_op 59] [ = next [] ]
+    if [fresh or kind eq t_end or is_op 125 or bad] [ = 0 ]
+    str text = shown []
+    if [is_op 41 or is_op 93] [ wrong 'there is one ', text, ' too many.' ]
+    else [ wrong 'this does not belong here: ', text, '. Is an operator, a comma or a new line missing?' ]
+    sys.free text
+    = 0
+]
+
+fn declaration [] int [
+    next []
+    int none = 0 sub 1
+    while [not bad] [
+        if [is_op 91] [
+            # let [x, y] = position
+            next []
+            int first = 0
+            int count = 0
+            arr int 8 slots = [0, 0, 0, 0, 0, 0, 0, 0]
+            while [not is_op 93 and count lt 8] [
+                if [kind ne t_word] [ = wrong 'a name is expected here.', '', '' ]
+                slots[count] = new_name ttext, [in_function ge 0]
+                count = count add 1
+                next []
+                if [is_op 44] [ next [] ]
+            ]
+            need 93, 'a ]'
+            need 61, 'a ='
+            assignment []
+            int whole = new_name '[]', [in_function ge 0]
+            store_name names[whole].slot, names[whole].local
+            emit o_drop, 0, 0, none
+            while [first lt count] [
+                load_name whole
+                put_num first
+                emit o_index, 0, 0, none
+                store_name names[slots[first]].slot, names[slots[first]].local
+                emit o_drop, 0, 0, none
+                first = first add 1
+            ]
+        ] else [
+            if [kind ne t_word] [ = wrong 'a name for the variable is expected here.', '', '' ]
+            int n = new_name ttext, [in_function ge 0]
+            next []
+            if [is_op 61] [
+                next []
+                assignment []
+            ] else [ emit o_none, 0, 0, none ]
+            store_name names[n].slot, names[n].local
+            emit o_drop, 0, 0, none
+        ]
+        if [not is_op 44] [ break ]
+        next []
+    ]
+    = 0
+]
+
+fn block [] int [
+    next []
+    while [not is_op 125 and not bad] [
+        if [kind eq t_end] [ = need 125, 'a }' ]
+        statement []
+    ]
+    = next []
+]
+
+fn condition [] int [
+    need 40, 'a ('
+    assignment []
+    = need 41, 'a )'
+]
+
+fn loop_body [] int [
+    int old_breaks = break_count
+    int old_continues = continue_count
+    loop_depth = loop_depth add 1
+    statement []
+    loop_depth = loop_depth sub 1
+    while [continue_count gt old_continues] [
+        continue_count = continue_count sub 1
+        land continues[continue_count]
+    ]
+    = old_breaks
+]
+fn end_loop [int old_breaks] int [
+    while [break_count gt old_breaks] [
+        break_count = break_count sub 1
+        land breaks[break_count]
+    ]
+    = 0
+]
+
+fn for_loop [] int [
+    int none = 0 sub 1
+    next []
+    need 40, 'a ('
+    if [is_word 'var' or is_word 'let' or is_word 'const'] [ declaration [] ]
+    else [
+        if [not is_op 59] [
+            assignment []
+            emit o_drop, 0, 0, none
+        ]
+    ]
+    if [is_word 'of' or is_word 'in'] [ = wrong 'write for (let i = 0; i < 10; i++) instead.', '', '' ]
+    need 59, 'a ;'
+    int test = here []
+    int leave = none
+    if [not is_op 59] [
+        assignment []
+        leave = emit o_jump_false, 0, 0, none
+    ]
+    need 59, 'a ;'
+    int into = emit o_jump, 0, 0, none
+    int step = here []
+    if [not is_op 41] [
+        assignment []
+        emit o_drop, 0, 0, none
+        while [is_op 44] [
+            next []
+            assignment []
+            emit o_drop, 0, 0, none
+        ]
+    ]
+    emit o_jump, test, 0, none
+    need 41, 'a )'
+    land into
+    int old = loop_body []
+    emit o_jump, step, 0, none
+    if [leave ge 0] [ land leave ]
+    = end_loop old
+]
+
+# switch (value) { case 1: ... break; default: ... }. The tests stand between
+# the parts, and whoever runs on from one part into the next jumps over them.
+fn switch_statement [] int [
+    int none = 0 sub 1
+    next []
+    need 40, 'a ('
+    assignment []
+    need 41, 'a )'
+    str hidden = int.str switch_depth
+    str called = str.concat 'switch ', hidden
+    int n = new_name called, [in_function ge 0]
+    sys.free hidden
+    sys.free called
+    int slot = names[n].slot
+    bool local = names[n].local
+    store_name slot, local
+    emit o_drop, 0, 0, none
+    int old = break_count
+    switch_depth = switch_depth add 1
+    need 123, 'a {'
+    # The test that failed goes to the next one, or to the default part.
+    int failed = emit o_jump, 0, 0, none
+    int other = none
+    bool open = false
+    while [not is_op 125 and not bad] [
+        if [kind eq t_end] [ = need 125, 'a }' ]
+        if [is_word 'case'] [
+            next []
+            int over = none
+            if [open] [ over = emit o_jump, 0, 0, none ]
+            if [failed ge 0] [ land failed ]
+            int load = o_load
+            if [local] [ load = o_load_local ]
+            emit load, slot, 0, none
+            assignment []
+            need 58, 'a :'
+            emit o_eq, 0, 0, none
+            failed = emit o_jump_false, 0, 0, none
+            if [over ge 0] [ land over ]
+            open = true
+            continue
+        ]
+        if [is_word 'default'] [
+            next []
+            need 58, 'a :'
+            other = here []
+            open = true
+            continue
+        ]
+        if [not open] [ = wrong 'a "case" is expected here.', '', '' ]
+        statement []
+    ]
+    next []
+    int out = emit o_jump, 0, 0, none
+    if [failed ge 0] [ land failed ]
+    if [other ge 0] [ emit o_jump, other, 0, none ]
+    land out
+    switch_depth = switch_depth sub 1
+    = end_loop old
+]
+
+fn function_statement [] int [
+    int none = 0 sub 1
+    # Inside another one: that one goes on afterwards.
+    int outer = in_function
+    int outer_locals = local_count
+    int outer_loops = loop_depth
+    int outer_switches = switch_depth
+    loop_depth = 0
+    switch_depth = 0
+    next []
+    if [kind ne t_word] [ = wrong 'a name for the function is expected here.', '', '' ]
+    int f = find_function ttext
+    if [f lt 0] [ = wrong 'this function could not be read: ', ttext, '.' ]
+    next []
+    int around = emit o_jump, 0, 0, none
+    in_function = f
+    local_count = 0
+    need 40, 'a ('
+    int params = 0
+    while [not is_op 41 and not bad] [
+        if [kind ne t_word] [ = wrong 'a name is expected here.', '', '' ]
+        new_name ttext, true
+        params = params add 1
+        next []
+        if [is_op 44] [ next [] ]
+    ]
+    next []
+    if [bad] [ = 0 ]
+    if [not is_op 123] [ = need 123, 'a {' ]
+    programs[g].functions[f].start = here []
+    programs[g].functions[f].params = params
+    block []
+    emit o_none, 0, 0, none
+    emit o_return, 0, 0, none
+    programs[g].functions[f].locals = local_count
+    drop_locals []
+    in_function = outer
+    local_count = outer_locals
+    loop_depth = outer_loops
+    switch_depth = outer_switches
+    land around
+    = 0
+]
+
+fn statement [] int [
+    if [bad] [ = 0 ]
+    if [not deeper []] [ = 0 ]
+    one_statement []
+    nesting = nesting sub 1
+    = 0
+]
+
+fn one_statement [] int [
+    int none = 0 sub 1
+    if [is_op 59] [ = next [] ]
+    if [is_op 123] [ = block [] ]
+    if [is_word 'var' or is_word 'let' or is_word 'const'] [
+        declaration []
+        = ends []
+    ]
+    if [is_word 'if'] [
+        next []
+        condition []
+        int no = emit o_jump_false, 0, 0, none
+        statement []
+        if [is_word 'else'] [
+            next []
+            int done = emit o_jump, 0, 0, none
+            land no
+            statement []
+            = land done
+        ]
+        = land no
+    ]
+    if [is_word 'for'] [ = for_loop [] ]
+    if [is_word 'while'] [
+        next []
+        int test = here []
+        condition []
+        int leave = emit o_jump_false, 0, 0, none
+        int old = loop_body []
+        emit o_jump, test, 0, none
+        land leave
+        = end_loop old
+    ]
+    if [is_word 'do'] [
+        next []
+        int start = here []
+        int old = loop_body []
+        if [not is_word 'while'] [ = wrong 'a "do" needs a "while" after its { }.', '', '' ]
+        next []
+        condition []
+        emit o_not, 0, 0, none
+        emit o_jump_false, start, 0, none
+        end_loop old
+        = ends []
+    ]
+    if [is_word 'break' or is_word 'continue'] [
+        if [loop_depth eq 0 and [switch_depth eq 0 or is_word 'continue']] [ = wrong 'this only works inside a loop: ', ttext, '.' ]
+        int jump = emit o_jump, 0, 0, none
+        if [break_count ge 100 or continue_count ge 100] [ = wrong 'this expression is too long.', '', '' ]
+        if [is_word 'break'] [
+            breaks[break_count] = jump
+            break_count = break_count add 1
+        ] else [
+            continues[continue_count] = jump
+            continue_count = continue_count add 1
+        ]
+        next []
+        = ends []
+    ]
+    if [is_word 'function'] [ = function_statement [] ]
+    if [is_word 'return'] [
+        next []
+        if [fresh or kind eq t_end or is_op 59 or is_op 125] [ emit o_none, 0, 0, none ]
+        else [ assignment [] ]
+        if [in_function ge 0] [ emit o_return, 0, 0, none ]
+        else [
+            emit o_result, 0, 0, none
+            emit o_end, 0, 0, none
+        ]
+        = ends []
+    ]
+    if [is_word 'try'] [
+        next []
+        int guard = emit o_try, 0, 0, none
+        if [not is_op 123] [ = need 123, 'a {' ]
+        block []
+        emit o_end_try, 0, 0, none
+        int done = emit o_jump, 0, 0, none
+        land guard
+        if [not is_word 'catch'] [ = wrong 'a "try" needs a "catch" after its { }.', '', '' ]
+        next []
+        if [is_op 40] [
+            next []
+            if [kind eq t_word] [
+                int n = new_name ttext, [in_function ge 0]
+                emit o_none, 0, 0, none
+                store_name names[n].slot, names[n].local
+                emit o_drop, 0, 0, none
+                next []
+            ]
+            need 41, 'a )'
+        ]
+        if [not is_op 123] [ = need 123, 'a {' ]
+        block []
+        = land done
+    ]
+    if [is_word 'switch'] [ = switch_statement [] ]
+    if [is_word 'case' or is_word 'default'] [ = wrong 'this belongs into a "switch": ', ttext, '.' ]
+    assignment []
+    while [is_op 44] [
+        emit o_drop, 0, 0, none
+        next []
+        assignment []
+    ]
+    emit o_result, 0, 0, none
+    = ends []
+]
+
+# Finds the functions, and the variables made by just giving them a value, so
+# they can be used before the line that makes them.
+fn scan [] int [
+    str last = null
+    bool after_function = false
+    bool after_dot = false
+    next []
+    while [kind ne t_end] [
+        # The inside of a template is read with its text; skip to its end.
+        if [kind eq t_template] [
+            while [at lt len and [peek 0] ne 96] [
+                if [[peek 0] eq 92] [ at = at add 1 ]
+                if [[peek 0] eq 10] [ line = line add 1 ]
+                at = at add 1
+            ]
+            at = at add 1
+        ]
+        if [last] [
+            bool gives = is_op 61 or is_op 11069 or is_op 11581 or is_op 10813 or is_op 12093 or is_op 9533
+            # Also in functions: one that is not made there with var is everybody's.
+            if [gives] [ new_name last, false ]
+            sys.free last
+            last = null
+        ]
+        bool dot = is_op 46
+        if [kind eq t_word] [
+            if [after_function] [
+                int f = programs[g].function_count
+                if [f lt 32 and find_function ttext lt 0] [
+                    programs[g].functions[f] = Function [[put_text ttext], 0, 0, 0]
+                    programs[g].function_count = f add 1
+                ]
+            ]
+            if [not after_dot] [ last = str.slice ttext, 0, [str.len ttext] ]
+        ]
+        after_function = is_word 'function'
+        after_dot = dot
+        next []
+    ]
+    if [last] [ sys.free last ]
+    = 0
+]
+
+fn restart [] int [
+    at = 0
+    line = 1
+    tline = 1
+    last_line = 1
+    fresh = true
+    kind = t_end
+    = 0
+]
+
+fn wipe [int slot] int [
+    int i = 0
+    while [i lt programs[slot].text_count] [
+        sys.free programs[slot].texts[i]
+        i = i add 1
+    ]
+    if [programs[slot].source] [ sys.free programs[slot].source ]
+    if [programs[slot].problem] [ sys.free programs[slot].problem ]
+    programs[slot].source = null
+    programs[slot].problem = null
+    programs[slot].count = 0
+    programs[slot].num_count = 0
+    programs[slot].text_count = 0
+    programs[slot].locals = 0
+    programs[slot].exported = false
+    programs[slot].function_count = 0
+    = 0
+]
+
+pub fn new_program [] int [
+    if [program_count eq program_room] [
+        program_room = program_room mul 2 add 32
+        if [programs] [ programs = sys.realloc programs, program_room ]
+        else [ programs = sys.alloc program_room ]
+    ]
+    programs[program_count] = Program [null, null, 0, 0, null, 0, 0, null, 0, 0, null, 0, false, 0, null]
+    programs[program_count].functions = sys.alloc 32
+    program_count = program_count add 1
+    = program_count sub 1
+]
+
+# Compiles a text into a program. False when it has a mistake; its `problem`
+# explains it.
+pub fn compile [int slot, str text] bool [
+    if [not names] [
+        names = sys.alloc 256
+        breaks = sys.alloc 128
+        continues = sys.alloc 128
+    ]
+    wipe slot
+    programs[slot].source = str.slice text, 0, [str.len text]
+    g = slot
+    src = bytes.from_str text
+    len = bytes.len src
+    bad = false
+    nesting = 0
+    name_count = 0
+    in_function = 0 sub 1
+    local_count = 0
+    loop_depth = 0
+    switch_depth = 0
+    break_count = 0
+    continue_count = 0
+    restart []
+    scan []
+    if [not bad] [
+        restart []
+        next []
+        while [kind ne t_end and not bad] [
+            statement []
+            if [is_op 125] [ wrong 'there is one } too many.', '', '' ]
+        ]
+        int result = find_name '$bm_rt'
+        if [result ge 0 and not bad] [
+            programs[g].exported = true
+            load_name result
+            emit o_result, 0, 0, [0 sub 1]
+        ]
+        emit o_end, 0, 0, [0 sub 1]
+    ]
+    if [ttext] [
+        sys.free ttext
+        ttext = null
+    ]
+    int i = 0
+    while [i lt name_count] [
+        sys.free names[i].text
+        i = i add 1
+    ]
+    name_count = 0
+    bytes.free src
+    src = null
+    = not bad
+]

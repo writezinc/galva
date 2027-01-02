@@ -1,0 +1,1501 @@
+# What all effects share: reading parameters, rows of pixels as numbers,
+# blurring, picking pixels from anywhere, distances, noise and colour maths.
+#
+# Effects work in output pixels. Place (x + 0.5, y + 0.5) plus the corner of a
+# picture is the middle of its pixel (x, y), so every size gives the same look.
+use './pix.zn' as pix
+use './catalog.zn' as cat
+use './model.zn' as m
+use './value.zn' as value
+
+link 'm'
+pub extern fn floor [float x] float
+pub extern fn sqrt [float x] float
+pub extern fn sin [float x] float
+pub extern fn cos [float x] float
+pub extern fn atan2 [float y, float x] float
+pub extern fn asin [float x] float
+pub extern fn tan [float x] float
+pub extern fn pow [float x, float y] float
+pub extern fn exp [float x] float
+pub extern fn log2 [float x] float
+pub extern fn fabs [float x] float
+
+pub float pi = 3.141592653589793
+pub float tau = 6.283185307179586
+
+# Colour never gets brighter than 128 times white, so sums of rows fit an int.
+pub int cap = 1048576
+pub float top = 128.0
+
+# The picture of the layer that a `layer` parameter names, in the space of
+# this layer. render.zn sets it before `fx.run`; -1 when there is none.
+pub int input = 0
+
+# With `limited`, only this part of the result is needed, in output pixels.
+# Big blurs and generated pictures then stay as small as possible.
+pub bool limited = false
+pub int need_x0 = 0
+pub int need_y0 = 0
+pub int need_x1 = 0
+pub int need_y1 = 0
+
+# A bleed this large means that the effect needs the whole layer.
+pub int whole = 20000
+
+# The effect that runs now.
+
+int part = 0
+int layer = 0
+int cursor = 0
+pub float now = 0.0
+# Output pixels for one layer unit.
+pub float s = 1.0
+# The layer's own rectangle in output pixels, whatever the picture covers.
+pub float lx = 0.0
+pub float ly = 0.0
+pub float lw = 1.0
+pub float lh = 1.0
+# Solids, images, videos and compositions end there; text and shapes do not.
+pub bool bounded = true
+
+pub fn begin [int p, int l, float t, float scale] int [
+    part = p
+    layer = l
+    cursor = 0
+    now = t
+    s = scale
+    lw = [m.layer_w l] mul scale
+    lh = [m.layer_h l] mul scale
+    if [lw lt 1.0] [ lw = 1.0 ]
+    if [lh lt 1.0] [ lh = 1.0 ]
+    lx = 0.0
+    ly = 0.0
+    bounded = not m.centered l
+    if [not bounded] [
+        lx = lw mul [0.0 sub 0.5]
+        ly = lh mul [0.0 sub 0.5]
+    ]
+    = 0
+]
+
+pub fn seconds [] float [
+    float fps = m.comps[m.layers[layer].comp].fps
+    if [fps lt 0.01] [ fps = 0.01 ]
+    = now div fps
+]
+
+# Parameters are stored in the order of the catalogue. Reading them in that
+# order finds each with one comparison.
+fn load [str key] bool [
+    int n = m.parts[part].count
+    int i = 0
+    while [i lt n] [
+        if [cursor ge n] [ cursor = 0 ]
+        int p = m.parts[part].props[cursor]
+        cursor = cursor add 1
+        if [p ge 0] [
+            if [str.eq cat.params[m.props[p].param].key, key] [
+                value.at p, now
+                = true
+            ]
+        ]
+        i = i add 1
+    ]
+    value.r0 = 0.0
+    value.r1 = 0.0
+    value.r2 = 0.0
+    value.r3 = 0.0
+    = false
+]
+
+pub fn num [str key] float [
+    load key
+    = value.r0
+]
+# A length in output pixels.
+pub fn long [str key] float [ = num key mul s ]
+# A percentage as 0 to 1.
+pub fn part_of [str key] float [ = num key mul 0.01 ]
+pub fn turn [str key] float [ = num key mul pi div 180.0 ]
+pub fn on [str key] bool [ = num key gt 0.5 ]
+pub fn pick [str key] int [ = [num key add 0.5] as int ]
+
+pub float px = 0.0
+pub float py = 0.0
+pub fn point [str key] int [
+    load key
+    px = value.r0 mul s
+    py = value.r1 mul s
+    = 0
+]
+
+# Two percentages, in px and py.
+pub fn pair [str key] int [
+    load key
+    px = value.r0
+    py = value.r1
+    = 0
+]
+
+pub float cr = 0.0
+pub float cg = 0.0
+pub float cb = 0.0
+pub float ca = 1.0
+pub fn color [str key] int [
+    load key
+    cr = value.r0
+    cg = value.r1
+    cb = value.r2
+    ca = value.r3
+    = 0
+]
+
+# Numbers.
+
+pub fn low [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+pub fn high [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+pub fn clamp [float x, float a, float b] float [
+    if [x lt a] [ = a ]
+    if [x gt b] [ = b ]
+    = x
+]
+pub fn mix [float a, float b, float x] float [ = a add [[b sub a] mul x] ]
+# 0 before a, 1 after b and soft between them.
+pub fn step [float a, float b, float x] float [
+    if [b sub a lt 0.0000001] [
+        if [x lt a] [ = 0.0 ]
+        = 1.0
+    ]
+    float u = clamp [[x sub a] div [b sub a]], 0.0, 1.0
+    = u mul u mul [3.0 sub [2.0 mul u]]
+]
+pub fn round_up [float x] int [
+    if [x gt 1000000.0] [ = 1000000 ]
+    if [x lt 0.0] [ = 0 ]
+    int i = x as int
+    if [i lt x] [ = i add 1 ]
+    = i
+]
+pub fn round_down [float x] int [ = [floor [clamp x, [0.0 sub 1000000.0], 1000000.0]] as int ]
+pub fn luma [float r, float g, float b] float [ = 0.299 mul r add [0.587 mul g] add [0.114 mul b] ]
+
+# No picture becomes larger than this many pixels by spreading. render.zn
+# lowers it for small frames.
+pub float most = 16000000.0
+
+# Room around a picture for effects that spread, but only where it is needed.
+pub fn spread [int img, float left, float up, float right, float down] int [
+    int x0 = pix.imgs[img].x
+    int y0 = pix.imgs[img].y
+    int x1 = x0 add pix.imgs[img].w
+    int y1 = y0 add pix.imgs[img].h
+    int a = round_up left
+    int b = round_up up
+    int c = round_up right
+    int d = round_up down
+    if [limited] [
+        a = m.low a, [x0 sub need_x0]
+        b = m.low b, [y0 sub need_y0]
+        c = m.low c, [need_x1 sub x1]
+        d = m.low d, [need_y1 sub y1]
+    ]
+    a = m.high a, 0
+    b = m.high b, 0
+    c = m.high c, 0
+    d = m.high d, 0
+    # a huge blur must not use up the memory, or minutes for a small picture
+    while [a add b add c add d gt 0 and [x1 sub x0 add a add c mul 1.0] mul [y1 sub y0 add b add d] gt most] [
+        a = a mul 3 div 4
+        b = b mul 3 div 4
+        c = c mul 3 div 4
+        d = d mul 3 div 4
+    ]
+    = pix.grow img, a, b, c, d
+]
+
+# The same, until the whole layer is covered.
+pub fn cover [int img] int [
+    float x0 = pix.imgs[img].x
+    float y0 = pix.imgs[img].y
+    float x1 = x0 add pix.imgs[img].w
+    float y1 = y0 add pix.imgs[img].h
+    = spread img, [x0 sub lx], [y0 sub ly], [lx add lw sub x1], [ly add lh sub y1]
+]
+
+# Room for `n` whole numbers, from the pictures that are used again. Give the
+# slot back with `pix.drop`.
+pub fn plane [int w, int h] int [ = pix.take_raw 0, 0, [[w mul h add 3] div 4], 1 ]
+
+# One channel of a picture by itself.
+pub fn channel [int img, int which] int [
+    int n = pix.imgs[img].w mul pix.imgs[img].h
+    int p = plane pix.imgs[img].w, pix.imgs[img].h
+    ptr int d = pix.imgs[img].d
+    ptr int o = pix.imgs[p].d
+    int i = 0
+    while [i lt n] [
+        o[i] = d[i mul 4 add which]
+        i = i add 1
+    ]
+    = p
+]
+
+# A row of pixels as numbers: straight colour, 0 to 1 and brighter, with the
+# alpha beside it. `k` is for whatever an effect works out.
+
+int room = 0
+pub ptr float r = null
+pub ptr float g = null
+pub ptr float b = null
+pub ptr float a = null
+pub ptr float k = null
+pub ptr float k2 = null
+pub ptr float k3 = null
+
+fn floats [ptr float old, int n] ptr float [
+    if [old] [ sys.free old ]
+    ptr float fresh = sys.alloc n
+    = fresh
+]
+
+pub fn rows [int n] int [
+    if [n add 8 le room] [ = 0 ]
+    room = n mul 5 div 4 add 64
+    r = floats r, room
+    g = floats g, room
+    b = floats b, room
+    a = floats a, room
+    k = floats k, room
+    k2 = floats k2, room
+    k3 = floats k3, room
+    int i = 0
+    while [i lt 8] [
+        warps[i] = floats warps[i], room
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn open_row [int img, int y] int [
+    int w = pix.imgs[img].w
+    int from = y mul w mul 4
+    ptr int d = pix.imgs[img].d
+    ptr float rr = r
+    ptr float gg = g
+    ptr float bb = b
+    ptr float aa = a
+    float unit = 1.0 div 8192.0
+    int x = 0
+    while [x lt w] [
+        int i = from add [x mul 4]
+        int al = d[i add 3]
+        int safe = al
+        if [safe lt 1] [ safe = 1 ]
+        float f = 1.0 div safe
+        rr[x] = d[i] mul f
+        gg[x] = d[i add 1] mul f
+        bb[x] = d[i add 2] mul f
+        aa[x] = al mul unit
+        x = x add 1
+    ]
+    = w
+]
+
+pub fn close_row [int img, int y] int [
+    int w = pix.imgs[img].w
+    int from = y mul w mul 4
+    ptr int d = pix.imgs[img].d
+    ptr float rr = r
+    ptr float gg = g
+    ptr float bb = b
+    ptr float aa = a
+    float most = top
+    int x = 0
+    while [x lt w] [
+        int i = from add [x mul 4]
+        float al = aa[x] mul 8192.0
+        float cr = rr[x]
+        float cg = gg[x]
+        float cb = bb[x]
+        if [not [cr gt 0.0]] [ cr = 0.0 ]
+        if [not [cg gt 0.0]] [ cg = 0.0 ]
+        if [not [cb gt 0.0]] [ cb = 0.0 ]
+        if [cr gt most] [ cr = most ]
+        if [cg gt most] [ cg = most ]
+        if [cb gt most] [ cb = most ]
+        d[i] = [cr mul al add 0.5] as int
+        d[i add 1] = [cg mul al add 0.5] as int
+        d[i add 2] = [cb mul al add 0.5] as int
+        d[i add 3] = [al add 0.5] as int
+        x = x add 1
+    ]
+    = 0
+]
+
+# Multiplies a row of a picture, alpha too, by `k`.
+pub fn fade_row [int img, int y] int [
+    int w = pix.imgs[img].w
+    int from = y mul w mul 4
+    ptr int d = pix.imgs[img].d
+    ptr float kk = k
+    int x = 0
+    while [x lt w] [
+        int i = from add [x mul 4]
+        float f = kk[x]
+        d[i] = [d[i] mul f add 0.5] as int
+        d[i add 1] = [d[i add 1] mul f add 0.5] as int
+        d[i add 2] = [d[i add 2] mul f add 0.5] as int
+        d[i add 3] = [d[i add 3] mul f add 0.5] as int
+        x = x add 1
+    ]
+    = 0
+]
+
+# Blurs.
+
+int thick = 128
+int side_room = 0
+ptr int side_a = null
+ptr int side_b = null
+ptr int sums = null
+
+fn sides [int n] int [
+    if [not sums] [ sums = sys.alloc [thick mul 2] ]
+    if [n mul thick le side_room] [ = 0 ]
+    side_room = n mul thick mul 5 div 4
+    if [side_a] [ sys.free side_a ]
+    if [side_b] [ sys.free side_b ]
+    side_a = sys.alloc side_room
+    side_b = sys.alloc side_room
+    = 0
+]
+
+# The average of 2 * reach + 1 lines around each line from `first` to `last`,
+# and of the two next to them as much as `soft` says. A line has `wide` numbers.
+fn average [ptr int from, ptr int to, int first, int last, int wide, int reach, float soft] int [
+    ptr int sum = sums
+    float all = 1.0 div [reach mul 2 add 1 add [2.0 mul soft]]
+    float edge = all mul soft
+    int n = 0
+    while [n lt wide] [
+        sum[n] = 0
+        n = n add 1
+    ]
+    int i = first sub reach sub 1
+    while [i lt first add reach] [
+        int at = i mul wide
+        n = 0
+        while [n lt wide] [
+            sum[n] = sum[n] add from[at add n]
+            n = n add 1
+        ]
+        i = i add 1
+    ]
+    i = first
+    while [i lt last] [
+        int at = i mul wide
+        int gone = [i sub reach sub 1] mul wide
+        int far = [i add reach add 1] mul wide
+        int fresh = [i add reach] mul wide
+        n = 0
+        if [reach eq 0] [
+            while [n lt wide] [
+                to[at add n] = [from[at add n] mul all add [[from[gone add n] add from[far add n]] mul edge] add 0.5] as int
+                n = n add 1
+            ]
+        ] else [
+            while [n lt wide] [
+                sum[n] = sum[n] add from[fresh add n] sub from[gone add n]
+                n = n add 1
+            ]
+            n = 0
+            while [n lt wide] [
+                to[at add n] = [sum[n] mul all add [[from[gone add n] add from[far add n]] mul edge] add 0.5] as int
+                n = n add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Runs `passes` averages over the lines between two margins. Returns where the
+# result is.
+fn averages [int n, int margin, int wide, int passes, int reach, float soft] ptr int [
+    int i = 1
+    ptr int from = side_a
+    ptr int to = side_b
+    while [i le passes] [
+        int cut = [reach add 1] mul i
+        average from, to, cut, [n add [margin mul 2] sub cut], wide, reach, soft
+        ptr int swap = from
+        from = to
+        to = swap
+        i = i add 1
+    ]
+    = from
+]
+
+fn fill_margin [int n, int margin, int wide, bool repeat] int [
+    ptr int d = side_a
+    int i = 0
+    int first = margin mul wide
+    int last = [margin add n] mul wide
+    int j = 0
+    while [i lt margin] [
+        int up = i mul wide
+        int down = last add up
+        j = 0
+        if [repeat] [
+            while [j lt wide] [
+                d[up add j] = d[first add j]
+                d[down add j] = d[last sub wide add j]
+                j = j add 1
+            ]
+        ] else [
+            while [j lt wide] [
+                d[up add j] = 0
+                d[down add j] = 0
+                j = j add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn blur_down [ptr int d, int w, int h, int ch, int passes, int reach, float soft, bool repeat] int [
+    int row = w mul ch
+    int margin = [reach add 1] mul passes
+    sides [h add [margin mul 2]]
+    int x = 0
+    while [x lt row] [
+        int wide = thick
+        if [x add wide gt row] [ wide = row sub x ]
+        ptr int from = side_a
+        int y = 0
+        while [y lt h] [
+            int i = y mul row add x
+            int o = [y add margin] mul wide
+            int n = 0
+            while [n lt wide] [
+                from[o add n] = d[i add n]
+                n = n add 1
+            ]
+            y = y add 1
+        ]
+        fill_margin h, margin, wide, repeat
+        ptr int done = averages h, margin, wide, passes, reach, soft
+        y = 0
+        while [y lt h] [
+            int i = y mul row add x
+            int o = [y add margin] mul wide
+            int n = 0
+            while [n lt wide] [
+                d[i add n] = done[o add n]
+                n = n add 1
+            ]
+            y = y add 1
+        ]
+        x = x add thick
+    ]
+    = 0
+]
+
+fn blur_along [ptr int d, int w, int h, int ch, int passes, int reach, float soft, bool repeat] int [
+    int margin = [reach add 1] mul passes
+    int many = thick div ch
+    sides [w add [margin mul 2]]
+    int y = 0
+    while [y lt h] [
+        if [y add many gt h] [ many = h sub y ]
+        int wide = many mul ch
+        ptr int from = side_a
+        int j = 0
+        while [j lt many] [
+            int i = [y add j] mul w mul ch
+            int o = margin mul wide add [j mul ch]
+            int x = 0
+            if [ch eq 4] [
+                while [x lt w] [
+                    from[o] = d[i]
+                    from[o add 1] = d[i add 1]
+                    from[o add 2] = d[i add 2]
+                    from[o add 3] = d[i add 3]
+                    i = i add 4
+                    o = o add wide
+                    x = x add 1
+                ]
+            ] else [
+                while [x lt w] [
+                    from[o] = d[i]
+                    i = i add 1
+                    o = o add wide
+                    x = x add 1
+                ]
+            ]
+            j = j add 1
+        ]
+        fill_margin w, margin, wide, repeat
+        ptr int done = averages w, margin, wide, passes, reach, soft
+        j = 0
+        while [j lt many] [
+            int i = [y add j] mul w mul ch
+            int o = margin mul wide add [j mul ch]
+            int x = 0
+            if [ch eq 4] [
+                while [x lt w] [
+                    d[i] = done[o]
+                    d[i add 1] = done[o add 1]
+                    d[i add 2] = done[o add 2]
+                    d[i add 3] = done[o add 3]
+                    i = i add 4
+                    o = o add wide
+                    x = x add 1
+                ]
+            ] else [
+                while [x lt w] [
+                    d[i] = done[o]
+                    i = i add 1
+                    o = o add wide
+                    x = x add 1
+                ]
+            ]
+            j = j add 1
+        ]
+        y = y add many
+    ]
+    = 0
+]
+
+# A smaller copy: each block of fx by fy pixels becomes one. Blocks lie on a
+# fixed grid, so a cropped picture gives the same blocks. Fills small_w and
+# small_h, and small_x and small_y with the number of the first block.
+pub int small_x = 0
+pub int small_y = 0
+pub int small_w = 0
+pub int small_h = 0
+
+fn below [int x, int f] int [
+    int q = x div f
+    if [q mul f gt x] [ = q sub 1 ]
+    = q
+]
+
+pub fn shrink [ptr int d, int x0, int y0, int w, int h, int ch, int fx, int fy, bool repeat] int [
+    small_x = below x0, fx
+    small_y = below y0, fy
+    small_w = below [x0 add w sub 1], fx sub small_x add 1
+    small_h = below [y0 add h sub 1], fy sub small_y add 1
+    int to = plane [small_w mul ch], small_h
+    int line = plane w, ch
+    ptr int o = pix.imgs[to].d
+    ptr int sum = pix.imgs[line].d
+    int row = w mul ch
+    int j = 0
+    while [j lt small_h] [
+        int first = [j add small_y] mul fy sub y0
+        int last = first add fy
+        if [first lt 0] [ first = 0 ]
+        if [last gt h] [ last = h ]
+        int i = 0
+        int y = first
+        int from = y mul row
+        while [i lt row] [
+            sum[i] = d[from add i]
+            i = i add 1
+        ]
+        y = y add 1
+        while [y lt last] [
+            from = y mul row
+            i = 0
+            while [i lt row] [
+                sum[i] = sum[i] add d[from add i]
+                i = i add 1
+            ]
+            y = y add 1
+        ]
+        int n = 0
+        while [n lt small_w] [
+            int l = [n add small_x] mul fx sub x0
+            int r = l add fx
+            if [l lt 0] [ l = 0 ]
+            if [r gt w] [ r = w ]
+            float part = 1.0 div [fx mul fy]
+            if [repeat] [ part = 1.0 div [[r sub l] mul [last sub first]] ]
+            int c = 0
+            while [c lt ch] [
+                float all = 0.0
+                int x = l
+                while [x lt r] [
+                    all = all add sum[x mul ch add c]
+                    x = x add 1
+                ]
+                o[[j mul small_w add n] mul ch add c] = [all mul part add 0.5] as int
+                c = c add 1
+            ]
+            n = n add 1
+        ]
+        j = j add 1
+    ]
+    pix.drop line
+    = to
+]
+
+# Back to full size over `d`, soft between the blocks.
+pub fn enlarge [ptr int d, int x0, int y0, int w, int h, int ch, int from, int fx, int fy] int [
+    ptr int e = pix.imgs[from].d
+    int sw = small_w
+    int sh = small_h
+    int bx = small_x mul fx
+    int by = small_y mul fy
+    int row = sw mul ch
+    int line = plane sw, ch
+    int places = plane w, 2
+    ptr int t = pix.imgs[line].d
+    ptr int where = pix.imgs[places].d
+    int x = 0
+    while [x lt w] [
+        float u = [x add x0 sub bx add 0.5] div fx sub 0.5
+        if [u lt 0.0] [ u = 0.0 ]
+        if [u gt sw sub 1] [ u = sw sub 1 ]
+        int i = u as int
+        if [i gt sw sub 2] [ i = m.high [sw sub 2], 0 ]
+        where[x mul 2] = i mul ch
+        where[x mul 2 add 1] = [[u sub i] mul 1024.0] as int
+        x = x add 1
+    ]
+    int next = ch
+    if [sw lt 2] [ next = 0 ]
+    int y = 0
+    while [y lt h] [
+        float v = [y add y0 sub by add 0.5] div fy sub 0.5
+        if [v lt 0.0] [ v = 0.0 ]
+        if [v gt sh sub 1] [ v = sh sub 1 ]
+        int j = v as int
+        int f = [[v sub j] mul 1024.0] as int
+        int l0 = j mul row
+        int l1 = l0
+        if [j lt sh sub 1] [ l1 = l0 add row ]
+        int i = 0
+        while [i lt row] [
+            t[i] = [e[l0 add i] mul [1024 sub f] add [e[l1 add i] mul f] add 512] shr 10
+            i = i add 1
+        ]
+        int o = y mul w mul ch
+        x = 0
+        if [ch eq 4] [
+            while [x lt w] [
+                int p = where[x mul 2]
+                int q = p add next
+                f = where[x mul 2 add 1]
+                int g = 1024 sub f
+                d[o] = [t[p] mul g add [t[q] mul f] add 512] shr 10
+                d[o add 1] = [t[p add 1] mul g add [t[q add 1] mul f] add 512] shr 10
+                d[o add 2] = [t[p add 2] mul g add [t[q add 2] mul f] add 512] shr 10
+                d[o add 3] = [t[p add 3] mul g add [t[q add 3] mul f] add 512] shr 10
+                o = o add 4
+                x = x add 1
+            ]
+        ] else [
+            while [x lt w] [
+                int p = where[x mul 2]
+                f = where[x mul 2 add 1]
+                d[o add x] = [t[p] mul [1024 sub f] add [t[p add next] mul f] add 512] shr 10
+                x = x add 1
+            ]
+        ]
+        y = y add 1
+    ]
+    pix.drop line
+    = pix.drop places
+]
+
+int box_reach = 0
+float box_soft = 0.0
+
+# The box whose passes together have this variance.
+fn box_for [float variance, int passes] int [
+    float v = variance div passes
+    int n = [[[sqrt [12.0 mul v add 1.0]] sub 1.0] mul 0.5] as int
+    box_reach = n
+    float next = [n add 1.0] mul [n add 1.0]
+    box_soft = [n mul 2.0 add 1.0] mul [n mul [n add 1.0] sub [3.0 mul v]] div [6.0 mul [v sub next]]
+    box_soft = clamp box_soft, 0.0, 1.0
+    = 0
+]
+
+fn box_of [float radius] int [
+    box_reach = radius as int
+    box_soft = radius sub box_reach
+    = 0
+]
+
+# How many times smaller a picture can be while it is blurred this much.
+pub fn coarser [float size, float keep] int [
+    int f = 1
+    while [size div [f mul 2] ge keep and f lt 128] [ f = f mul 2 ]
+    = f
+]
+
+# Blurs numbers in place, `ch` of them a pixel, (x0, y0) being the corner of
+# the picture. Outside is nothing, or the edge again.
+pub fn smooth [ptr int d, int x0, int y0, int w, int h, int ch, float sx, float sy, bool repeat] int [
+    sx = clamp sx, 0.0, 4000.0
+    sy = clamp sy, 0.0, 4000.0
+    int fx = coarser sx, 6.0
+    int fy = coarser sy, 6.0
+    ptr int e = d
+    int small = 0 sub 1
+    int ew = w
+    int eh = h
+    float vx = sx mul sx
+    float vy = sy mul sy
+    if [fx gt 1 or fy gt 1] [
+        small = shrink d, x0, y0, w, h, ch, fx, fy, repeat
+        e = pix.imgs[small].d
+        ew = small_w
+        eh = small_h
+        # blocks and the way back blur a little too
+        vx = vx div [fx mul fx]
+        vy = vy div [fy mul fy]
+        if [fx gt 1] [ vx = vx sub 0.25 ]
+        if [fy gt 1] [ vy = vy sub 0.25 ]
+    ]
+    if [vy gt 0.0004] [
+        box_for vy, 3
+        blur_down e, ew, eh, ch, 3, box_reach, box_soft, repeat
+    ]
+    if [vx gt 0.0004] [
+        box_for vx, 3
+        blur_along e, ew, eh, ch, 3, box_reach, box_soft, repeat
+    ]
+    if [small ge 0] [
+        enlarge d, x0, y0, w, h, ch, small, fx, fy
+        pix.drop small
+    ]
+    = 0
+]
+
+# The same with plain boxes: `passes` averages over 2 * radius + 1 pixels.
+pub fn boxes [ptr int d, int x0, int y0, int w, int h, int ch, float rx, float ry, int passes, bool repeat] int [
+    int fx = coarser rx, 12.0
+    int fy = coarser ry, 12.0
+    ptr int e = d
+    int small = 0 sub 1
+    int ew = w
+    int eh = h
+    if [fx gt 1 or fy gt 1] [
+        small = shrink d, x0, y0, w, h, ch, fx, fy, repeat
+        e = pix.imgs[small].d
+        ew = small_w
+        eh = small_h
+    ]
+    if [ry gt 0.0] [
+        box_of [[[ry mul 2.0 add 1.0] div fy sub 1.0] mul 0.5]
+        blur_down e, ew, eh, ch, passes, box_reach, box_soft, repeat
+    ]
+    if [rx gt 0.0] [
+        box_of [[[rx mul 2.0 add 1.0] div fx sub 1.0] mul 0.5]
+        blur_along e, ew, eh, ch, passes, box_reach, box_soft, repeat
+    ]
+    if [small ge 0] [
+        enlarge d, x0, y0, w, h, ch, small, fx, fy
+        pix.drop small
+    ]
+    = 0
+]
+
+# How far a blur spreads.
+pub fn reach_of [float sigma] float [
+    if [sigma lt 0.02] [ = 0.0 ]
+    = sigma mul 3.0 add 2.0
+]
+
+pub fn blur_image [int img, float sx, float sy, bool repeat] int [
+    if [not repeat] [ img = spread img, [reach_of sx], [reach_of sy], [reach_of sx], [reach_of sy] ]
+    smooth pix.imgs[img].d, pix.imgs[img].x, pix.imgs[img].y, pix.imgs[img].w, pix.imgs[img].h, 4, sx, sy, repeat
+    = img
+]
+
+# A blurred copy; the picture stays.
+pub fn blurred [int img, float sigma, bool repeat] int [
+    int to = pix.copy img
+    smooth pix.imgs[to].d, pix.imgs[to].x, pix.imgs[to].y, pix.imgs[to].w, pix.imgs[to].h, 4, sigma, sigma, repeat
+    = to
+]
+
+# Moving pixels. An effect works out for each pixel where it comes from:
+#
+#   int to = warp_begin img, edges
+#   for each row y:  fill warp_u y and warp_v y with places in output pixels
+#                    warp_row y
+#   = warp_end
+#
+# Pixels that come from far apart are averaged, so nothing flickers when it
+# gets small. `edges`: 0 nothing outside, 1 the edge again, 2 tiles, 3 mirrored
+# tiles. Except for 0, the edge is that of the layer.
+
+arr ptr float 8 warps = [null, null, null, null, null, null, null, null]
+int warp_from = 0
+int warp_to = 0
+int warp_edges = 0
+int warp_levels = 0
+arr int 12 level_img = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+arr int 12 level_x = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+arr int 12 level_y = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+arr int 12 level_w = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+arr int 12 level_h = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+int tile_x = 0
+int tile_y = 0
+int tile_w = 1
+int tile_h = 1
+
+pub fn warp_u [int y] ptr float [ = warps[y band 3] ]
+pub fn warp_v [int y] ptr float [ = warps[y band 3 add 4] ]
+
+# The result covers `to`, whose contents do not matter.
+pub fn warp_into [int img, int to, int edges] int [
+    warp_from = img
+    warp_to = to
+    warp_edges = edges
+    warp_levels = 1
+    level_img[0] = img
+    level_x[0] = pix.imgs[img].x
+    level_y[0] = pix.imgs[img].y
+    level_w[0] = pix.imgs[img].w
+    level_h[0] = pix.imgs[img].h
+    tile_x = round_down [lx add 0.5]
+    tile_y = round_down [ly add 0.5]
+    tile_w = m.high [round_down [lw add 0.5]], 1
+    tile_h = m.high [round_down [lh add 0.5]], 1
+    rows pix.imgs[to].w
+    = to
+]
+
+pub fn warp_begin [int img, int edges] int [
+    int to = pix.take_raw pix.imgs[img].x, pix.imgs[img].y, pix.imgs[img].w, pix.imgs[img].h
+    = warp_into img, to, edges
+]
+
+fn level [int n] int [
+    while [warp_levels le n] [
+        int last = warp_levels sub 1
+        int from = level_img[last]
+        int made = shrink pix.imgs[from].d, level_x[last], level_y[last], level_w[last], level_h[last], 4, 2, 2, false
+        level_img[warp_levels] = made
+        level_x[warp_levels] = small_x
+        level_y[warp_levels] = small_y
+        level_w[warp_levels] = small_w
+        level_h[warp_levels] = small_h
+        warp_levels = warp_levels add 1
+    ]
+    = level_img[n]
+]
+
+float got_r = 0.0
+float got_g = 0.0
+float got_b = 0.0
+float got_a = 0.0
+
+# Which column or row is meant by `i` when there are `n`; -1 for none.
+fn wrap [int i, int n] int [
+    if [warp_edges eq 1] [
+        if [i lt 0] [ = 0 ]
+        if [i ge n] [ = n sub 1 ]
+        = i
+    ]
+    if [warp_edges eq 2] [
+        i = i mod n
+        if [i lt 0] [ i = i add n ]
+        = i
+    ]
+    if [warp_edges eq 3] [
+        int two = n mul 2
+        i = i mod two
+        if [i lt 0] [ i = i add two ]
+        if [i ge n] [ = two sub 1 sub i ]
+        = i
+    ]
+    if [i ge n] [ = 0 sub 1 ]
+    = i
+]
+
+fn add_pixel [int img, int x, int y, int w, int h, float part] int [
+    if [x lt 0 or y lt 0 or x ge w or y ge h] [ = 0 ]
+    int i = [y mul w add x] mul 4
+    ptr int d = pix.imgs[img].d
+    got_r = got_r add [d[i] mul part]
+    got_g = got_g add [d[i add 1] mul part]
+    got_b = got_b add [d[i add 2] mul part]
+    got_a = got_a add [d[i add 3] mul part]
+    = 0
+]
+
+# Adds what is at (u, v), in pixels of level n, to got_.
+fn add_place [int n, float u, float v, float part] int [
+    int img = level n
+    int w = level_w[n]
+    int h = level_h[n]
+    u = u sub 0.5
+    v = v sub 0.5
+    float fu = floor u
+    float fv = floor v
+    int x = fu as int
+    int y = fv as int
+    fu = u sub fu
+    fv = v sub fv
+    int x0 = x sub level_x[n]
+    int y0 = y sub level_y[n]
+    int x1 = x0 add 1
+    int y1 = y0 add 1
+    if [warp_edges gt 0] [
+        # the size of the layer at this level
+        int f = 1 shl n
+        int tw = m.high [tile_w div f], 1
+        int th = m.high [tile_h div f], 1
+        int tx = below tile_x, f
+        int ty = below tile_y, f
+        x0 = [wrap [x sub tx], tw] add tx sub level_x[n]
+        x1 = [wrap [x add 1 sub tx], tw] add tx sub level_x[n]
+        y0 = [wrap [y sub ty], th] add ty sub level_y[n]
+        y1 = [wrap [y add 1 sub ty], th] add ty sub level_y[n]
+    ]
+    add_pixel img, x0, y0, w, h, [part mul [1.0 sub fu] mul [1.0 sub fv]]
+    add_pixel img, x1, y0, w, h, [part mul fu mul [1.0 sub fv]]
+    add_pixel img, x0, y1, w, h, [part mul [1.0 sub fu] mul fv]
+    = add_pixel img, x1, y1, w, h, [part mul fu mul fv]
+]
+
+# Everything between places that are (ax, ay) and (bx, by) apart.
+fn add_area [float u, float v, float ax, float ay, float bx, float by] int [
+    float la = sqrt [ax mul ax add [ay mul ay]]
+    float lb = sqrt [bx mul bx add [by mul by]]
+    if [la lt lb] [
+        float swap = la
+        la = lb
+        lb = swap
+        ax = bx
+        ay = by
+    ]
+    float size = high lb, [la div 12.0]
+    if [size lt 1.0] [ size = 1.0 ]
+    int steps = [la div size add 0.5] as int
+    if [steps lt 1] [ steps = 1 ]
+    if [steps gt 12] [ steps = 12 ]
+    float depth = clamp [log2 size], 0.0, 10.0
+    int n = depth as int
+    float deeper = depth sub n
+    int i = 0
+    while [i lt steps] [
+        float at = [i add 0.5] div steps sub 0.5
+        float x = [u add [ax mul at]] div [1 shl n]
+        float y = [v add [ay mul at]] div [1 shl n]
+        add_place n, x, y, [[1.0 sub deeper] div steps]
+        if [deeper gt 0.02] [ add_place [n add 1], [x mul 0.5], [y mul 0.5], [deeper div steps] ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# The smaller of two differences, so that a jump from one end of the picture
+# to the other does not count as far apart.
+fn nearer [float a, float b] float [
+    if [a mul a lt [b mul b]] [ = a ]
+    = b
+]
+
+fn warp_out [int y, int before, int after] int [
+    int to = warp_to
+    int w = pix.imgs[to].w
+    ptr int o = pix.imgs[to].d
+    ptr int d = pix.imgs[warp_from].d
+    int from_x = pix.imgs[warp_from].x
+    int from_y = pix.imgs[warp_from].y
+    int dw = pix.imgs[warp_from].w
+    int dh = pix.imgs[warp_from].h
+    ptr float u = warp_u y
+    ptr float v = warp_v y
+    ptr float u0 = warp_u before
+    ptr float v0 = warp_v before
+    ptr float u1 = warp_u after
+    ptr float v1 = warp_v after
+    int inside_w = dw sub 1
+    int inside_h = dh sub 1
+    if [warp_edges gt 0] [
+        # the quick way must not see pixels outside the layer
+        if [from_x lt tile_x or from_y lt tile_y or from_x add dw gt tile_x add tile_w or from_y add dh gt tile_y add tile_h] [ inside_w = 0 sub 1 ]
+    ]
+    int at = y mul w mul 4
+    float limit = 1000000.0
+    int x = 0
+    while [x lt w] [
+        float fu = u[x]
+        float fv = v[x]
+        if [not [fu gt [0.0 sub limit]]] [ fu = 0.0 sub limit ]
+        if [not [fv gt [0.0 sub limit]]] [ fv = 0.0 sub limit ]
+        if [fu gt limit] [ fu = limit ]
+        if [fv gt limit] [ fv = limit ]
+        float bx = nearer [u1[x] sub fu], [fu sub u0[x]]
+        float by = nearer [v1[x] sub fv], [fv sub v0[x]]
+        if [y eq before] [
+            bx = u1[x] sub fu
+            by = v1[x] sub fv
+        ]
+        if [y eq after] [
+            bx = fu sub u0[x]
+            by = fv sub v0[x]
+        ]
+        float ax = 0.0
+        float ay = 0.0
+        if [x eq 0] [
+            if [w gt 1] [
+                ax = u[1] sub fu
+                ay = v[1] sub fv
+            ]
+        ] else [
+            ax = fu sub u[x sub 1]
+            ay = fv sub v[x sub 1]
+            if [x add 1 lt w] [
+                ax = nearer ax, [u[x add 1] sub fu]
+                ay = nearer ay, [v[x add 1] sub fv]
+            ]
+        ]
+        if [ax mul ax add [ay mul ay] lt 1.96 and bx mul bx add [by mul by] lt 1.96] [
+            float cu = fu sub from_x sub 0.5
+            float cv = fv sub from_y sub 0.5
+            float iu = floor cu
+            float iv = floor cv
+            int ix = iu as int
+            int iy = iv as int
+            if [ix ge 0 and iy ge 0 and ix lt inside_w and iy lt inside_h] [
+                cu = cu sub iu
+                cv = cv sub iv
+                int p = [iy mul dw add ix] mul 4
+                int q = p add [dw mul 4]
+                float k11 = cu mul cv
+                float k10 = cu sub k11
+                float k01 = cv sub k11
+                float k00 = 1.0 sub cu sub k01
+                o[at] = [d[p] mul k00 add [d[p add 4] mul k10] add [d[q] mul k01] add [d[q add 4] mul k11] add 0.5] as int
+                o[at add 1] = [d[p add 1] mul k00 add [d[p add 5] mul k10] add [d[q add 1] mul k01] add [d[q add 5] mul k11] add 0.5] as int
+                o[at add 2] = [d[p add 2] mul k00 add [d[p add 6] mul k10] add [d[q add 2] mul k01] add [d[q add 6] mul k11] add 0.5] as int
+                o[at add 3] = [d[p add 3] mul k00 add [d[p add 7] mul k10] add [d[q add 3] mul k01] add [d[q add 7] mul k11] add 0.5] as int
+                x = x add 1
+                at = at add 4
+                continue
+            ]
+        ]
+        got_r = 0.5
+        got_g = 0.5
+        got_b = 0.5
+        got_a = 0.5
+        add_area fu, fv, ax, ay, bx, by
+        o[at] = got_r as int
+        o[at add 1] = got_g as int
+        o[at add 2] = got_b as int
+        o[at add 3] = got_a as int
+        x = x add 1
+        at = at add 4
+    ]
+    = 0
+]
+
+pub fn warp_row [int y] int [
+    if [y eq 0] [ = 0 ]
+    = warp_out [y sub 1], [m.high [y sub 2], 0], y
+]
+
+# Drops the source and gives the result.
+pub fn warp_end [] int [
+    int last = pix.imgs[warp_to].h sub 1
+    warp_out last, [m.high [last sub 1], 0], last
+    while [warp_levels gt 1] [
+        warp_levels = warp_levels sub 1
+        pix.drop level_img[warp_levels]
+    ]
+    pix.drop warp_from
+    = warp_to
+]
+
+# Distances. Fills a plane of numbers with how far each pixel's middle is from
+# the edge of what is in the alpha plane: outside it, or inside it when
+# `within`. No more than `far`. Soft edge pixels place the edge between pixels.
+
+int far_room = 0
+ptr float far_a = null
+ptr float far_b = null
+ptr int far_i = null
+
+pub fn distances [ptr int al, int w, int h, float far, bool within] ptr float [
+    int need = w mul h
+    if [need gt far_room] [
+        far_room = need
+        far_a = floats far_a, far_room
+    ]
+    float none = 1000000.0
+    ptr float d = far_a
+    float unit = 1.0 div 8192.0
+    int n = w mul h
+    int i = 0
+    while [i lt n] [
+        float c = al[i] mul unit
+        if [within] [ c = 1.0 sub c ]
+        d[i] = 0.5 sub c
+        if [c le 0.0] [ d[i] = none ]
+        i = i add 1
+    ]
+    int y = 1
+    while [y lt h] [
+        int row = y mul w
+        int x = 0
+        while [x lt w] [
+            float up = d[row sub w add x] add 1.0
+            if [up lt d[row add x]] [ d[row add x] = up ]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    y = h sub 2
+    while [y ge 0] [
+        int row = y mul w
+        int x = 0
+        while [x lt w] [
+            float up = d[row add w add x] add 1.0
+            if [up lt d[row add x]] [ d[row add x] = up ]
+            x = x add 1
+        ]
+        y = y sub 1
+    ]
+    rows w
+    y = 0
+    while [y lt h] [
+        nearest_in_row d, [y mul w], w, far
+        y = y add 1
+    ]
+    = d
+]
+
+# The lower edge of the parabolas (x - i)^2 + d[i]^2.
+fn nearest_in_row [ptr float d, int row, int w, float far] int [
+    ptr float place = k
+    ptr float height = k2
+    ptr float start = k3
+    int n = 0
+    int x = 0
+    while [x lt w] [
+        float v = d[row add x]
+        if [v le far] [
+            float f = v mul v
+            if [v lt 0.0] [ f = 0.0 ]
+            float cut = 0.0 sub 1.0
+            while [n gt 0] [
+                float o = place[n sub 1]
+                cut = [f add [x mul 1.0 mul x] sub height[n sub 1] sub [o mul o]] div [2.0 mul [x sub o]]
+                if [cut gt start[n sub 1]] [ break ]
+                n = n sub 1
+            ]
+            if [n eq 0] [ cut = 0.0 sub 1.0 ]
+            place[n] = x
+            height[n] = f
+            start[n] = cut
+            n = n add 1
+        ]
+        x = x add 1
+    ]
+    if [n eq 0] [
+        x = 0
+        while [x lt w] [
+            d[row add x] = far
+            x = x add 1
+        ]
+        = 0
+    ]
+    int i = 0
+    x = 0
+    while [x lt w] [
+        while [i lt n sub 1] [
+            if [start[i add 1] gt x] [ break ]
+            i = i add 1
+        ]
+        float away = x sub place[i]
+        float v = d[row add x]
+        # the pixel's own soft edge counts as it is, even below zero
+        if [away ne 0.0 or v gt 0.0] [ v = sqrt [away mul away add height[i]] ]
+        if [d[row add x] lt v] [ v = d[row add x] ]
+        if [v gt far] [ v = far ]
+        r[x] = v
+        x = x add 1
+    ]
+    x = 0
+    while [x lt w] [
+        d[row add x] = r[x]
+        x = x add 1
+    ]
+    = 0
+]
+
+# Noise. The same place always has the same value.
+
+arr float 48 slopes = [1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0, 0.0]
+bool slopes_ready = false
+
+# The twelve edges of a cube, four of them twice.
+fn make_slopes [] int [
+    arr int 48 e = [1, 1, 0, 9, 1, 0, 1, 9, 0, 9, 9, 0, 1, 0, 1, 9, 0, 1, 1, 0, 9, 9, 0, 9, 0, 1, 1, 0, 9, 1, 0, 1, 9, 0, 9, 9, 1, 1, 0, 0, 9, 1, 9, 1, 0, 0, 9, 9]
+    int i = 0
+    while [i lt 48] [
+        slopes[i] = e[i]
+        if [e[i] eq 9] [ slopes[i] = 0.0 sub 1.0 ]
+        i = i add 1
+    ]
+    slopes_ready = true
+    = 0
+]
+
+pub fn scramble [int x, int y, int z, int seed] int [
+    int h = x mul 374761393 add [y mul 668265263] add [z mul 1440662683] add [seed mul 1610612741]
+    h = [h bxor [[h shr 13] band 524287]] mul 1274126177
+    h = [h bxor [[h shr 15] band 131071]] mul 2024237689
+    = h bxor [[h shr 16] band 65535]
+]
+# 0 to 1
+pub fn random [int x, int y, int z, int seed] float [ = [scramble x, y, z, seed] band 16777215 div 16777216.0 ]
+
+fn bend [float x] float [ = x mul x mul x mul [x mul [x mul 6.0 sub 15.0] add 10.0] ]
+
+# Smooth noise in three directions, about -1 to 1, a wave a unit long.
+pub fn noise [float x, float y, float z, int seed] float [
+    if [not slopes_ready] [ make_slopes [] ]
+    float fx = floor x
+    float fy = floor y
+    float fz = floor z
+    int ix = fx as int
+    int iy = fy as int
+    int iz = fz as int
+    x = x sub fx
+    y = y sub fy
+    z = z sub fz
+    float u = bend x
+    float v = bend y
+    float w = bend z
+    float all = 0.0
+    int c = 0
+    while [c lt 8] [
+        int dx = c band 1
+        int dy = [c shr 1] band 1
+        int dz = c shr 2
+        int h = [[scramble [ix add dx], [iy add dy], [iz add dz], seed] band 15] mul 3
+        float part = 1.0
+        if [dx eq 1] [ part = u ] else [ part = 1.0 sub u ]
+        if [dy eq 1] [ part = part mul v ] else [ part = part mul [1.0 sub v] ]
+        if [dz eq 1] [ part = part mul w ] else [ part = part mul [1.0 sub w] ]
+        all = all add [part mul [slopes[h] mul [x sub dx] add [slopes[h add 1] mul [y sub dy]] add [slopes[h add 2] mul [z sub dz]]]]
+        c = c add 1
+    ]
+    = all mul 1.15
+]
+
+# Adds one row of that noise times `part` to `out`: places x, x + dx, ... Kind
+# 0 adds it as it is, 1 without its sign, 2 with sharp ridges.
+fn noise_row [ptr float out, int n, float x, float dx, float y, float z, int seed, float part, int kind] int [
+    float fy = floor y
+    float fz = floor z
+    int iy = fy as int
+    int iz = fz as int
+    y = y sub fy
+    z = z sub fz
+    float v = bend y
+    float w = bend z
+    float p00 = [1.0 sub v] mul [1.0 sub w]
+    float p10 = v mul [1.0 sub w]
+    float p01 = [1.0 sub v] mul w
+    float p11 = v mul w
+    float back = 1.0 div dx
+    int i = 0
+    int cell = [floor x] as int
+    float s0 = 0.0
+    float t0 = 0.0
+    float s1 = 0.0
+    float t1 = 0.0
+    bool first = true
+    while [i lt n] [
+        int side = 0
+        while [side lt 2] [
+            if [side eq 0 and not first] [
+                s0 = s1
+                t0 = t1
+                side = 1
+            ]
+            int ix = cell add side
+            int h00 = [[scramble ix, iy, iz, seed] band 15] mul 3
+            int h10 = [[scramble ix, [iy add 1], iz, seed] band 15] mul 3
+            int h01 = [[scramble ix, iy, [iz add 1], seed] band 15] mul 3
+            int h11 = [[scramble ix, [iy add 1], [iz add 1], seed] band 15] mul 3
+            float slope = slopes[h00] mul p00 add [slopes[h10] mul p10] add [slopes[h01] mul p01] add [slopes[h11] mul p11]
+            float base = [slopes[h00 add 1] mul y add [slopes[h00 add 2] mul z]] mul p00
+            base = base add [[slopes[h10 add 1] mul [y sub 1.0] add [slopes[h10 add 2] mul z]] mul p10]
+            base = base add [[slopes[h01 add 1] mul y add [slopes[h01 add 2] mul [z sub 1.0]]] mul p01]
+            base = base add [[slopes[h11 add 1] mul [y sub 1.0] add [slopes[h11 add 2] mul [z sub 1.0]]] mul p11]
+            if [side eq 0] [
+                s0 = slope
+                t0 = base
+            ] else [
+                s1 = slope
+                t1 = base
+            ]
+            side = side add 1
+        ]
+        first = false
+        # all places before the next cell
+        int end = [floor [[cell add 1 sub x] mul back]] as int
+        while [end gt i and x add [end mul dx] ge cell add 1] [ end = end sub 1 ]
+        while [x add [[end add 1] mul dx] lt cell add 1] [ end = end add 1 ]
+        end = m.low [end add 1], n
+        if [end le i] [ end = i add 1 ]
+        if [kind eq 0] [
+            while [i lt end] [
+                float f = x add [i mul dx] sub cell
+                float u = f mul f mul f mul [f mul [f mul 6.0 sub 15.0] add 10.0]
+                float a = s0 mul f add t0
+                float b = s1 mul [f sub 1.0] add t1
+                out[i] = out[i] add [[a add [[b sub a] mul u]] mul part]
+                i = i add 1
+            ]
+        ] else [
+            float lift = 0.0
+            float sign = part
+            if [kind eq 2] [
+                lift = part
+                sign = 0.0 sub part
+            ]
+            while [i lt end] [
+                float f = x add [i mul dx] sub cell
+                float u = f mul f mul f mul [f mul [f mul 6.0 sub 15.0] add 10.0]
+                float a = s0 mul f add t0
+                float b = s1 mul [f sub 1.0] add t1
+                out[i] = out[i] add lift add [[fabs [a add [[b sub a] mul u]]] mul sign]
+                i = i add 1
+            ]
+        ]
+        # next cell that has a place in it
+        int next = [floor [x add [i mul dx]]] as int
+        if [next gt cell add 1] [ first = true ]
+        cell = next
+    ]
+    = 0
+]
+
+pub float cloud_sum = 1.0
+
+# A row of noise with ever finer detail in `out`. The first wave is a unit
+# long, each next one smaller by 1.86 and weaker by `keep`. Finer than a pixel
+# is left out. cloud_sum is the strength of all waves together.
+pub fn clouds [ptr float out, int n, float x, float dx, float y, float z, float waves, float keep, int seed, int kind] int [
+    if [not slopes_ready] [ make_slopes [] ]
+    int i = 0
+    while [i lt n] [
+        out[i] = 0.0
+        i = i add 1
+    ]
+    float size = 1.0
+    float part = 1.15
+    cloud_sum = 0.0
+    int o = 0
+    while [waves gt 0.001 and o lt 16] [
+        float here = part
+        if [waves lt 1.0] [ here = part mul waves ]
+        float fine = dx mul size
+        if [fine gt 0.5] [ here = here mul high [2.0 sub [fine mul 2.0]], 0.0 ]
+        if [here gt 0.0] [
+            float off = o mul 37.31
+            noise_row out, n, [x mul size add off], fine, [y mul size add [off mul 1.7]], [z mul [o mul 0.35 add 1.0] add [o mul 5.23]], [seed add [o mul 101]], here, kind
+        ]
+        if [waves lt 1.0] [ cloud_sum = cloud_sum add [part mul waves] ] else [ cloud_sum = cloud_sum add part ]
+        part = part mul keep
+        size = size mul 1.86
+        waves = waves sub 1.0
+        o = o add 1
+    ]
+    = 0
+]
+
+# The same for one place anywhere.
+pub fn cloud [float x, float y, float z, float dx, float waves, float keep, int seed, int kind] float [
+    float all = 0.0
+    float size = 1.0
+    float part = 1.0
+    cloud_sum = 0.0
+    int o = 0
+    while [waves gt 0.001 and o lt 16] [
+        float here = part
+        if [waves lt 1.0] [ here = part mul waves ]
+        cloud_sum = cloud_sum add [here mul 1.15]
+        float fine = dx mul size
+        if [fine gt 0.5] [ here = here mul high [2.0 sub [fine mul 2.0]], 0.0 ]
+        if [here gt 0.0] [
+            float off = o mul 37.31
+            float v = noise [x mul size add off], [y mul size add [off mul 1.7]], [z mul [o mul 0.35 add 1.0] add [o mul 5.23]], [seed add [o mul 101]]
+            if [kind eq 1] [ v = fabs v ]
+            if [kind eq 2] [ v = 1.15 sub [fabs v] ]
+            all = all add [v mul here]
+        ]
+        part = part mul keep
+        size = size mul 1.86
+        waves = waves sub 1.0
+        o = o add 1
+    ]
+    = all
+]
+
+# Colours. Hue, saturation and lightness, all 0 to 1, of a colour and back.
+
+pub float hue = 0.0
+pub float sat = 0.0
+pub float light = 0.0
+
+pub fn to_hsl [float r, float g, float b] int [
+    float most = r
+    float least = r
+    if [g gt most] [ most = g ]
+    if [b gt most] [ most = b ]
+    if [g lt least] [ least = g ]
+    if [b lt least] [ least = b ]
+    light = [most add least] mul 0.5
+    float gap = most sub least
+    hue = 0.0
+    sat = 0.0
+    if [gap le 0.000001] [ = 0 ]
+    float edge = 1.0 sub [fabs [most add least sub 1.0]]
+    if [edge lt 0.000001] [ sat = 1.0 ] else [ sat = gap div edge ]
+    if [most eq r] [ hue = [g sub b] div gap ]
+    else [
+        if [most eq g] [ hue = [b sub r] div gap add 2.0 ]
+        else [ hue = [r sub g] div gap add 4.0 ]
+    ]
+    hue = hue div 6.0
+    if [hue lt 0.0] [ hue = hue add 1.0 ]
+    = 0
+]
+
+fn hue_part [float h] float [
+    h = h sub [floor h]
+    = clamp [[fabs [h mul 6.0 sub 3.0]] sub 1.0], 0.0, 1.0
+]
+
+# Leaves the colour in cr, cg and cb.
+pub fn from_hsl [float h, float s, float l] int [
+    float reach = [1.0 sub [fabs [2.0 mul l sub 1.0]]] mul s
+    if [l gt 1.0] [ reach = 0.0 ]
+    cr = l add [reach mul [[hue_part h] sub 0.5]]
+    cg = l add [reach mul [[hue_part [h sub [1.0 div 3.0]]] sub 0.5]]
+    cb = l add [reach mul [[hue_part [h sub [2.0 div 3.0]]] sub 0.5]]
+    = 0
+]

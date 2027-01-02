@@ -1,0 +1,1129 @@
+# Effects that move pixels. Most of them say for every pixel where it comes
+# from and leave the rest to `warp_` in fx_base.zn.
+use './pix.zn' as pix
+use './model.zn' as m
+use './fx_base.zn' as b
+use './fx_blur.zn' as blur
+use './fx_make.zn' as make
+
+# An empty picture for the part from (x0, y0) to (x1, y1), as far as it is
+# needed and never more than two layers away. If that is still too much it
+# keeps to what lies around `img`.
+fn frame [int img, float x0, float y0, float x1, float y1] int [
+    int ax = b.round_down [b.high x0, [b.lx sub [b.lw mul 2.0]]]
+    int ay = b.round_down [b.high y0, [b.ly sub [b.lh mul 2.0]]]
+    int bx = b.round_down [b.low x1, [b.lx add [b.lw mul 3.0]]] add 1
+    int by = b.round_down [b.low y1, [b.ly add [b.lh mul 3.0]]] add 1
+    if [b.limited] [
+        ax = m.high ax, b.need_x0
+        ay = m.high ay, b.need_y0
+        bx = m.low bx, b.need_x1
+        by = m.low by, b.need_y1
+    ]
+    bx = m.high bx, [ax add 1]
+    by = m.high by, [ay add 1]
+    int cx = pix.imgs[img].x
+    int cy = pix.imgs[img].y
+    int dx = cx add pix.imgs[img].w
+    int dy = cy add pix.imgs[img].h
+    int round = 0
+    while [round lt 40 and [bx sub ax] mul 1.0 mul [by sub ay] gt b.most] [
+        # Integers end a step too early, so the last ones go all the way.
+        int part = 4
+        if [round gt 24] [ part = 1 ]
+        if [ax lt cx] [ ax = ax add [[cx sub ax add part sub 1] div part] ]
+        if [ay lt cy] [ ay = ay add [[cy sub ay add part sub 1] div part] ]
+        if [bx gt dx] [ bx = bx sub [[bx sub dx add part sub 1] div part] ]
+        if [by gt dy] [ by = by sub [[by sub dy add part sub 1] div part] ]
+        round = round add 1
+    ]
+    bx = m.high bx, [ax add 1]
+    by = m.high by, [ay add 1]
+    = pix.take ax, ay, [bx sub ax], [by sub ay]
+]
+
+float ax0 = 0.0
+float ay0 = 0.0
+float ax1 = 0.0
+float ay1 = 0.0
+
+fn reach [float x, float y] int [
+    ax0 = b.low ax0, x
+    ay0 = b.low ay0, y
+    ax1 = b.high ax1, x
+    ay1 = b.high ay1, y
+    = 0
+]
+
+pub fn transform [int img] int [
+    b.point 'anchor'
+    float ax = b.px
+    float ay = b.py
+    b.point 'position'
+    float px = b.px
+    float py = b.py
+    b.pair 'scale'
+    float sx = b.px mul 0.01
+    float sy = b.py mul 0.01
+    float skew = b.tan [b.clamp [b.turn 'skew'], [0.0 sub 1.55], 1.55]
+    float axis = b.turn 'axis'
+    float turn = b.turn 'rotation'
+    float part = b.part_of 'opacity'
+    if [b.fabs sx lt 0.0001 or b.fabs sy lt 0.0001] [ = pix.wipe img ]
+    # scale, lean along the axis, turn
+    float ca = b.cos axis
+    float sa = b.sin axis
+    float k00 = 1.0 sub [skew mul ca mul sa]
+    float k01 = skew mul [0.0 sub [ca mul ca]]
+    float k10 = skew mul sa mul sa
+    float k11 = 1.0 add [skew mul ca mul sa]
+    float c = b.cos turn
+    float s = b.sin turn
+    float m00 = [c mul k00 sub [s mul k10]] mul sx
+    float m01 = [c mul k01 sub [s mul k11]] mul sy
+    float m10 = [s mul k00 add [c mul k10]] mul sx
+    float m11 = [s mul k01 add [c mul k11]] mul sy
+    float det = 1.0 div [m00 mul m11 sub [m01 mul m10]]
+    ax0 = 1000000.0
+    ay0 = ax0
+    ax1 = 0.0 sub ax0
+    ay1 = ax1
+    int i = 0
+    while [i lt 4] [
+        float x = pix.imgs[img].x add [pix.imgs[img].w mul [i band 1]] sub ax
+        float y = pix.imgs[img].y add [pix.imgs[img].h mul [i shr 1]] sub ay
+        reach [px add [x mul m00] add [y mul m01]], [py add [x mul m10] add [y mul m11]]
+        i = i add 1
+    ]
+    int to = b.warp_into img, [frame img, [ax0 sub 1.0], [ay0 sub 1.0], [ax1 add 1.0], [ay1 add 1.0]], 0
+    int w = pix.imgs[to].w
+    int y = 0
+    while [y lt pix.imgs[to].h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        float qy = pix.imgs[to].y add y add 0.5 sub py
+        int x = 0
+        while [x lt w] [
+            float qx = pix.imgs[to].x add x add 0.5 sub px
+            u[x] = ax add [[qx mul m11 sub [qy mul m01]] mul det]
+            v[x] = ay add [[qy mul m00 sub [qx mul m10]] mul det]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    img = b.warp_end []
+    if [part lt 0.9999] [
+        i = 0
+        while [i lt pix.imgs[img].w mul pix.imgs[img].h mul 4] [
+            pix.imgs[img].d[i] = [pix.imgs[img].d[i] mul part add 0.5] as int
+            i = i add 1
+        ]
+    ]
+    = img
+]
+
+pub fn corner_pin [int img] int [
+    b.point 'top_left'
+    float x0 = b.px
+    float y0 = b.py
+    b.point 'top_right'
+    float x1 = b.px
+    float y1 = b.py
+    b.point 'bottom_left'
+    float x3 = b.px
+    float y3 = b.py
+    b.point 'bottom_right'
+    float x2 = b.px
+    float y2 = b.py
+    # the matrix that takes a unit square to the four corners
+    float dx1 = x1 sub x2
+    float dx2 = x3 sub x2
+    float dx3 = x0 sub x1 add x2 sub x3
+    float dy1 = y1 sub y2
+    float dy2 = y3 sub y2
+    float dy3 = y0 sub y1 add y2 sub y3
+    float all = dx1 mul dy2 sub [dx2 mul dy1]
+    if [b.fabs all lt 0.0001] [ = pix.wipe img ]
+    float g = [dx3 mul dy2 sub [dx2 mul dy3]] div all
+    float h = [dx1 mul dy3 sub [dx3 mul dy1]] div all
+    float a = x1 sub x0 add [g mul x1]
+    float c = x3 sub x0 add [h mul x3]
+    float d = y1 sub y0 add [g mul y1]
+    float e = y3 sub y0 add [h mul y3]
+    # and its inverse
+    float i00 = e sub [y0 mul h]
+    float i01 = x0 mul h sub c
+    float i02 = c mul y0 sub [x0 mul e]
+    float i10 = y0 mul g sub d
+    float i11 = a sub [x0 mul g]
+    float i12 = x0 mul d sub [a mul y0]
+    float i20 = d mul h sub [e mul g]
+    float i21 = c mul g sub [a mul h]
+    float i22 = a mul e sub [c mul d]
+    # the middle of the four corners tells which side is in front
+    float mx = [x0 add x1 add x2 add x3] div 4.0
+    float my = [y0 add y1 add y2 add y3] div 4.0
+    bool front = i20 mul mx add [i21 mul my] add i22 gt 0.0
+    ax0 = b.low x0, x1
+    ay0 = b.low y0, y1
+    ax1 = b.high x0, x1
+    ay1 = b.high y0, y1
+    reach x2, y2
+    reach x3, y3
+    int to = b.warp_into img, [frame img, [ax0 sub 1.0], [ay0 sub 1.0], [ax1 add 1.0], [ay1 add 1.0]], 0
+    int w = pix.imgs[to].w
+    int y = 0
+    while [y lt pix.imgs[to].h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        float qy = pix.imgs[to].y add y add 0.5
+        int x = 0
+        while [x lt w] [
+            float qx = pix.imgs[to].x add x add 0.5
+            float z = i20 mul qx add [i21 mul qy] add i22
+            u[x] = 0.0 sub 1000000.0
+            v[x] = u[x]
+            if [z gt 0.0 eq front and b.fabs z gt 0.000001] [
+                u[x] = b.lx add [b.lw mul [i00 mul qx add [i01 mul qy] add i02] div z]
+                v[x] = b.ly add [b.lh mul [i10 mul qx add [i11 mul qy] add i12] div z]
+            ]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    = b.warp_end []
+]
+
+fn channel_at [ptr int d, int i, int which] float [
+    float al = d[i add 3]
+    if [al le 0.0] [ = 0.5 ]
+    if [which eq 3] [ = al div 8192.0 ]
+    if [which eq 4] [ = b.luma d[i], d[i add 1], d[i add 2] div al ]
+    = d[i add which] div al
+]
+
+pub fn displacement [int img] int [
+    int across = b.pick 'across'
+    float mx = b.long 'max_x' mul 2.0
+    int down = b.pick 'down'
+    float my = b.long 'max_y' mul 2.0
+    int edges = b.pick 'edges'
+    float gx = b.fabs mx mul 0.5 add 1.0
+    float gy = b.fabs my mul 0.5 add 1.0
+    if [edges eq 0] [ img = b.spread img, gx, gy, gx, gy ]
+    int map = b.input
+    if [map lt 0] [ map = img ]
+    int to = b.warp_begin img, edges
+    int w = pix.imgs[to].w
+    int mw = pix.imgs[map].w
+    int mh = pix.imgs[map].h
+    ptr int d = pix.imgs[map].d
+    int ox = pix.imgs[to].x sub pix.imgs[map].x
+    int oy = pix.imgs[to].y sub pix.imgs[map].y
+    int y = 0
+    while [y lt pix.imgs[to].h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        int j = y add oy
+        int x = 0
+        while [x lt w] [
+            float px = pix.imgs[to].x add x add 0.5
+            float py = pix.imgs[to].y add y add 0.5
+            int i = x add ox
+            if [i ge 0 and j ge 0 and i lt mw and j lt mh] [
+                int p = [j mul mw add i] mul 4
+                float seen = d[p add 3] div 8192.0
+                float ka = seen
+                float kd = seen
+                # alpha says something even where nothing is seen
+                if [across eq 3] [ ka = 1.0 ]
+                if [down eq 3] [ kd = 1.0 ]
+                px = px sub [[b.low [channel_at d, p, across], 4.0 sub 0.5] mul mx mul ka]
+                py = py sub [[b.low [channel_at d, p, down], 4.0 sub 0.5] mul my mul kd]
+            ]
+            u[x] = px
+            v[x] = py
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    = b.warp_end []
+]
+
+pub fn turbulent [int img] int [
+    int kind = b.pick 'kind'
+    float amount = b.long 'amount'
+    float size = b.high [b.long 'size'], 0.05
+    float waves = b.num 'complexity'
+    b.point 'offset'
+    float ox = b.px
+    float oy = b.py
+    float z = b.num 'evolution' div 360.0 add [b.num 'speed' mul b.seconds []]
+    int seed = b.pick 'seed'
+    bool pin = b.on 'pin'
+    if [b.fabs amount lt 0.01] [ = img ]
+    float far = b.fabs amount mul 1.2 add 1.0
+    if [not pin] [ img = b.spread img, far, far, far, far ]
+    int to = b.warp_begin img, 0
+    int w = pix.imgs[to].w
+    ptr float n1 = b.k
+    ptr float n2 = b.k2
+    float back = 1.0 div size
+    float push = amount mul 1.2
+    int y = 0
+    while [y lt pix.imgs[to].h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        float py = pix.imgs[to].y add y add 0.5
+        float nx = [pix.imgs[to].x add 0.5 sub ox] mul back
+        float ny = [py sub oy] mul back
+        if [kind eq 1 or kind eq 2] [
+            # the slope of the noise, or straight across it
+            b.clouds n1, w, [nx add 0.1], back, ny, z, waves, 0.5, seed, 0
+            b.clouds n2, w, [nx sub 0.1], back, ny, z, waves, 0.5, seed, 0
+            int i = 0
+            while [i lt w] [
+                n1[i] = [n1[i] sub n2[i]] mul 2.2
+                i = i add 1
+            ]
+            ptr float n3 = b.k3
+            b.clouds n2, w, nx, back, [ny add 0.1], z, waves, 0.5, seed, 0
+            b.clouds n3, w, nx, back, [ny sub 0.1], z, waves, 0.5, seed, 0
+            i = 0
+            while [i lt w] [
+                float gy = [n2[i] sub n3[i]] mul 2.2
+                float gx = n1[i]
+                if [kind eq 1] [
+                    n1[i] = 0.0 sub gy
+                    n2[i] = gx
+                ] else [ n2[i] = gy ]
+                i = i add 1
+            ]
+        ] else [
+            b.clouds n1, w, nx, back, ny, z, waves, 0.5, seed, 0
+            b.clouds n2, w, nx, back, ny, [z add 31.7], waves, 0.5, [seed add 57], 0
+        ]
+        int x = 0
+        while [x lt w] [
+            float px = pix.imgs[to].x add x add 0.5
+            float k = push
+            if [pin] [
+                float in = b.low [b.low [px sub b.lx], [b.lx add b.lw sub px]], [b.low [py sub b.ly], [b.ly add b.lh sub py]]
+                k = push mul b.step 0.0, [far mul 2.0], in
+            ]
+            u[x] = px
+            v[x] = py
+            if [kind ne 3] [ u[x] = px add [n1[x] mul k] ]
+            if [kind ne 4] [ v[x] = py add [n2[x] mul k] ]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    = b.warp_end []
+]
+
+# One wave from -1 to 1 for each whole step of x.
+fn wave [int kind, float x] float [
+    float f = x sub b.floor x
+    if [kind eq 0] [ = b.sin [f mul b.tau] ]
+    if [kind eq 1] [
+        if [f lt 0.5] [ = 1.0 ]
+        = 0.0 sub 1.0
+    ]
+    if [kind eq 2] [ = 1.0 sub [4.0 mul b.fabs [f sub 0.5]] ]
+    if [kind eq 3] [ = 2.0 mul f sub 1.0 ]
+    if [kind eq 4] [
+        float g = f mul 4.0
+        if [g ge 2.0] [ g = g sub 2.0 ]
+        float h = b.sqrt [b.high [1.0 sub [[g sub 1.0] mul [g sub 1.0]]], 0.0]
+        if [f lt 0.5] [ = h ]
+        = 0.0 sub h
+    ]
+    = b.noise [x mul 2.0], 0.37, 0.71, 5 mul 1.5
+]
+
+pub fn wave_warp [int img] int [
+    int kind = b.pick 'kind'
+    float height = b.long 'height'
+    float width = b.high [b.long 'width'], 0.05
+    float angle = b.turn 'angle'
+    float start = b.num 'phase' div 360.0 sub [b.num 'speed' mul b.seconds []]
+    int pin = b.pick 'pin'
+    float dx = b.sin angle
+    float dy = 0.0 sub b.cos angle
+    if [b.fabs height lt 0.01] [ = img ]
+    float gx = b.fabs [dy mul height] add 1.0
+    float gy = b.fabs [dx mul height] add 1.0
+    img = b.spread img, gx, gy, gx, gy
+    int to = b.warp_begin img, 0
+    int w = pix.imgs[to].w
+    float far = b.high [b.fabs height mul 3.0], [width mul 0.5]
+    int y = 0
+    while [y lt pix.imgs[to].h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        float py = pix.imgs[to].y add y add 0.5
+        int x = 0
+        while [x lt w] [
+            float px = pix.imgs[to].x add x add 0.5
+            float k = height mul wave kind, [[px mul dx add [py mul dy]] div width add start]
+            if [pin gt 0] [
+                float in = 1000000.0
+                if [pin eq 1 or pin eq 2] [ in = b.low in, [px sub b.lx] ]
+                if [pin eq 1 or pin eq 3] [ in = b.low in, [b.lx add b.lw sub px] ]
+                if [pin eq 1 or pin eq 4] [ in = b.low in, [py sub b.ly] ]
+                if [pin eq 1 or pin eq 5] [ in = b.low in, [b.ly add b.lh sub py] ]
+                k = k mul b.step 0.0, far, in
+            ]
+            u[x] = px sub [dy mul k]
+            v[x] = py add [dx mul k]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    = b.warp_end []
+]
+
+# What twirl, bulge, ripple and the others have in common: a middle, a radius.
+fn sized [str key] float [ = b.high [b.part_of key mul b.high b.lw, b.lh mul 0.5], 0.01 ]
+
+pub fn ripple [int img] int [
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    float height = b.long 'height'
+    float width = b.high [b.long 'width'], 0.05
+    float radius = sized 'radius'
+    float start = b.num 'phase' div 360.0 sub [b.num 'speed' mul b.seconds []]
+    bool shiny = b.on 'light'
+    if [b.fabs height lt 0.01] [ = img ]
+    float far = b.fabs height add 1.0
+    if [not b.bounded] [ img = b.spread img, far, far, far, far ]
+    int edges = 0
+    if [b.bounded and [covers img]] [ edges = 1 ]
+    int to = b.warp_begin img, edges
+    int w = pix.imgs[to].w
+    int h = pix.imgs[to].h
+    int x = 0
+    int y = 0
+    while [y lt h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        float dy = pix.imgs[to].y add y add 0.5 sub cy
+        x = 0
+        while [x lt w] [
+            float dx = pix.imgs[to].x add x add 0.5 sub cx
+            float q = b.sqrt [dx mul dx add [dy mul dy]]
+            float fade = b.clamp [1.0 sub [q div radius]], 0.0, 1.0
+            float k = height mul fade mul b.sin [[q div width add start] mul b.tau] div b.high q, [width mul 0.15]
+            u[x] = cx add [dx mul [1.0 add k]]
+            v[x] = cy add [dy mul [1.0 add k]]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    img = b.warp_end []
+    if [not shiny] [ = img ]
+    b.rows w
+    y = 0
+    while [y lt h] [
+        float dy = pix.imgs[img].y add y add 0.5 sub cy
+        x = 0
+        while [x lt w] [
+            float dx = pix.imgs[img].x add x add 0.5 sub cx
+            float q = b.sqrt [dx mul dx add [dy mul dy]]
+            float fade = b.clamp [1.0 sub [q div radius]], 0.0, 1.0
+            float k = height mul fade mul b.cos [[q div width add start] mul b.tau] div width mul b.tau
+            # light from the top left
+            float lit = [dx add dy] div b.high q, 1.0 mul k mul 0.22
+            float tone = 1.0
+            if [lit lt 0.0] [ tone = 0.0 ]
+            b.r[x] = tone
+            b.g[x] = tone
+            b.b[x] = tone
+            b.k[x] = b.low [b.fabs lit], 0.7
+            x = x add 1
+        ]
+        make.paint img, y, 0, false
+        y = y add 1
+    ]
+    = img
+]
+
+# Does the picture reach the edges of its layer? Then the layer can be drawn
+# as if it went on outside.
+fn covers [int img] bool [
+    int x = pix.imgs[img].x
+    int y = pix.imgs[img].y
+    = x le b.lx add 1.0 and y le b.ly add 1.0 and x add pix.imgs[img].w ge b.lx add b.lw sub 1.0 and y add pix.imgs[img].h ge b.ly add b.lh sub 1.0
+]
+
+pub fn twirl [int img] int [
+    float angle = b.turn 'angle'
+    float radius = sized 'radius'
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    if [not b.bounded] [ img = b.cover img ]
+    int to = b.warp_begin img, 0
+    int w = pix.imgs[to].w
+    int y = 0
+    while [y lt pix.imgs[to].h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        float dy = pix.imgs[to].y add y add 0.5 sub cy
+        int x = 0
+        while [x lt w] [
+            float dx = pix.imgs[to].x add x add 0.5 sub cx
+            float q = b.sqrt [dx mul dx add [dy mul dy]] div radius
+            u[x] = cx add dx
+            v[x] = cy add dy
+            if [q lt 1.0] [
+                float k = 1.0 sub q
+                float turn = 0.0 sub [angle mul k mul k mul [3.0 sub [2.0 mul k]]]
+                float c = b.cos turn
+                float s = b.sin turn
+                u[x] = cx add [dx mul c] sub [dy mul s]
+                v[x] = cy add [dx mul s] add [dy mul c]
+            ]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    = b.warp_end []
+]
+
+pub fn bulge [int img] int [
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    float rx = sized 'radius_x'
+    float ry = sized 'radius_y'
+    float height = b.part_of 'height' mul 0.95
+    if [not b.bounded] [ img = b.cover img ]
+    int to = b.warp_begin img, 0
+    int w = pix.imgs[to].w
+    int y = 0
+    while [y lt pix.imgs[to].h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        float dy = pix.imgs[to].y add y add 0.5 sub cy
+        int x = 0
+        while [x lt w] [
+            float dx = pix.imgs[to].x add x add 0.5 sub cx
+            float q = dx mul dx div [rx mul rx] add [dy mul dy div [ry mul ry]]
+            float k = b.high [1.0 sub q], 0.0
+            k = 1.0 sub [height mul k mul k]
+            u[x] = cx add [dx mul k]
+            v[x] = cy add [dy mul k]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    = b.warp_end []
+]
+
+# The layer wrapped around a ball.
+pub fn sphere [int img] int [
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    float radius = b.high [b.part_of 'radius' mul b.low b.lw, b.lh mul 0.5], 0.5
+    float turn = b.turn 'turn'
+    float tilt = b.turn 'tilt'
+    float roll = b.turn 'roll'
+    float shading = b.part_of 'shading'
+    float angle = b.turn 'light'
+    float cr = b.cos roll
+    float sr = b.sin roll
+    float ct = b.cos tilt
+    float st = b.sin tilt
+    int to = b.warp_into img, [frame img, [cx sub radius sub 1.0], [cy sub radius sub 1.0], [cx add radius add 1.0], [cy add radius add 1.0]], 2
+    int w = pix.imgs[to].w
+    int h = pix.imgs[to].h
+    int x = 0
+    int y = 0
+    while [y lt h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        x = 0
+        while [x lt w] [
+            float dx = [pix.imgs[to].x add x add 0.5 sub cx] div radius
+            float dy = [pix.imgs[to].y add y add 0.5 sub cy] div radius
+            float q = dx mul dx add [dy mul dy]
+            if [q gt 0.998] [
+                float in = b.sqrt [0.998 div q]
+                dx = dx mul in
+                dy = dy mul in
+                q = 0.998
+            ]
+            float z = b.sqrt [1.0 sub q]
+            float ax = dx mul cr add [dy mul sr]
+            float ay = dy mul cr sub [dx mul sr]
+            float by = ay mul ct sub [z mul st]
+            float bz = ay mul st add [z mul ct]
+            float round = [b.atan2 ax, bz sub turn] div b.tau add 0.5
+            u[x] = b.lx add [[round sub b.floor round] mul b.lw]
+            v[x] = b.ly add [b.clamp [b.asin [b.clamp by, [0.0 sub 1.0], 1.0] div b.pi add 0.5], 0.001, 0.999 mul b.lh]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    img = b.warp_end []
+    b.rows w
+    float lx = b.sin angle mul 0.62
+    float ly = 0.0 sub [b.cos angle mul 0.62]
+    y = 0
+    while [y lt h] [
+        x = 0
+        while [x lt w] [
+            float dx = pix.imgs[img].x add x add 0.5 sub cx
+            float dy = pix.imgs[img].y add y add 0.5 sub cy
+            float q = b.sqrt [dx mul dx add [dy mul dy]]
+            b.k2[x] = b.clamp [radius add 0.5 sub q], 0.0, 1.0
+            dx = dx div radius
+            dy = dy div radius
+            float z = b.sqrt [b.high [1.0 sub [dx mul dx] sub [dy mul dy]], 0.0]
+            float lit = dx mul lx add [dy mul ly] add [z mul 0.78]
+            b.r[x] = 0.0
+            b.g[x] = 0.0
+            b.b[x] = 0.0
+            b.k[x] = shading mul b.clamp [0.92 sub lit], 0.0, 0.95
+            x = x add 1
+        ]
+        make.paint img, y, 0, false
+        x = 0
+        while [x lt w] [
+            b.k[x] = b.k2[x]
+            x = x add 1
+        ]
+        b.fade_row img, y
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn polar [int img] int [
+    int kind = b.pick 'kind'
+    float amount = b.part_of 'amount'
+    if [amount lt 0.0001] [ = img ]
+    img = b.cover img
+    float cx = b.lx add [b.lw mul 0.5]
+    float cy = b.ly add [b.lh mul 0.5]
+    float radius = b.low b.lw, b.lh mul 0.5
+    int to = b.warp_begin img, 2
+    int w = pix.imgs[to].w
+    int y = 0
+    while [y lt pix.imgs[to].h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        float py = pix.imgs[to].y add y add 0.5
+        int x = 0
+        while [x lt w] [
+            float px = pix.imgs[to].x add x add 0.5
+            float tx = 0.0
+            float ty = 0.0
+            if [kind eq 0] [
+                float dx = px sub cx
+                float dy = py sub cy
+                float round = b.atan2 dx, [0.0 sub dy] div b.tau
+                if [round lt 0.0] [ round = round add 1.0 ]
+                tx = b.lx add [round mul b.lw]
+                ty = b.ly add [b.sqrt [dx mul dx add [dy mul dy]] div radius mul b.lh]
+            ] else [
+                float round = [px sub b.lx] div b.lw mul b.tau
+                float far = [py sub b.ly] div b.lh mul radius
+                tx = cx add [far mul b.sin round]
+                ty = cy sub [far mul b.cos round]
+            ]
+            u[x] = b.mix px, tx, amount
+            v[x] = b.clamp [b.mix py, ty, amount], [b.ly add 0.5], [b.ly add b.lh sub 0.5]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    = b.warp_end []
+]
+
+pub fn mirror [int img] int [
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    float angle = b.turn 'angle'
+    float nx = b.sin angle
+    float ny = 0.0 sub b.cos angle
+    img = b.cover img
+    int to = b.warp_begin img, 0
+    int w = pix.imgs[to].w
+    int y = 0
+    while [y lt pix.imgs[to].h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        float py = pix.imgs[to].y add y add 0.5
+        int x = 0
+        while [x lt w] [
+            float px = pix.imgs[to].x add x add 0.5
+            float d = b.high [[px sub cx] mul nx add [[py sub cy] mul ny]], 0.0 mul 2.0
+            u[x] = px sub [d mul nx]
+            v[x] = py sub [d mul ny]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    = b.warp_end []
+]
+
+# Mixes two pictures of the same size; the second goes.
+fn mixed [int img, int other, float part] int [
+    int n = pix.imgs[img].w mul pix.imgs[img].h mul 4
+    ptr int d = pix.imgs[img].d
+    ptr int o = pix.imgs[other].d
+    int i = 0
+    while [i lt n] [
+        d[i] = [d[i] add [[o[i] sub d[i]] mul part] add 0.5] as int
+        i = i add 1
+    ]
+    pix.drop other
+    = img
+]
+
+pub fn offset [int img] int [
+    b.point 'center'
+    float dx = b.px sub b.lx sub [b.lw mul 0.5]
+    float dy = b.py sub b.ly sub [b.lh mul 0.5]
+    float keep = b.part_of 'blend'
+    img = b.cover img
+    int old = 0 sub 1
+    if [keep gt 0.0] [ old = pix.copy img ]
+    int to = b.warp_begin img, 2
+    int w = pix.imgs[to].w
+    int y = 0
+    while [y lt pix.imgs[to].h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        int x = 0
+        while [x lt w] [
+            u[x] = pix.imgs[to].x add x add 0.5 sub dx
+            v[x] = pix.imgs[to].y add y add 0.5 sub dy
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    img = b.warp_end []
+    if [keep gt 0.0] [ = mixed img, old, keep ]
+    = img
+]
+
+pub fn motion_tile [int img] int [
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    float tw = b.part_of 'tile_w'
+    float th = b.part_of 'tile_h'
+    float ow = b.lw mul b.part_of 'out_w'
+    float oh = b.lh mul b.part_of 'out_h'
+    int edges = 2
+    if [b.on 'mirror'] [ edges = 3 ]
+    float phase = b.num 'phase' div 360.0
+    bool shift_rows = b.on 'rows'
+    float mx = b.lx add [b.lw mul 0.5]
+    float my = b.ly add [b.lh mul 0.5]
+    float x0 = mx sub [ow mul 0.5]
+    float y0 = my sub [oh mul 0.5]
+    int to = b.warp_into img, [frame img, x0, y0, [x0 add ow sub 0.01], [y0 add oh sub 0.01]], edges
+    int w = pix.imgs[to].w
+    int h = pix.imgs[to].h
+    int y = 0
+    while [y lt h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        int x = 0
+        while [x lt w] [
+            float gx = [pix.imgs[to].x add x add 0.5 sub cx] div [b.lw mul tw] add 0.5
+            float gy = [pix.imgs[to].y add y add 0.5 sub cy] div [b.lh mul th] add 0.5
+            if [phase ne 0.0] [
+                # every other column or row moves
+                if [shift_rows] [ if [b.round_down gy band 1 eq 1] [ gx = gx add phase ] ]
+                else [ if [b.round_down gx band 1 eq 1] [ gy = gy add phase ] ]
+            ]
+            u[x] = b.lx add [gx mul b.lw]
+            v[x] = b.ly add [gy mul b.lh]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    = b.warp_end []
+]
+
+pub fn kaleidoscope [int img] int [
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    float sides = b.high [b.num 'sides'], 1.0
+    float angle = b.turn 'angle'
+    b.point 'source'
+    float sx = b.px
+    float sy = b.py
+    float turn = b.turn 'turn'
+    float zoom = 1.0 div b.high [b.part_of 'zoom'], 0.01
+    img = b.cover img
+    int to = b.warp_begin img, 3
+    int w = pix.imgs[to].w
+    float wedge = b.tau div sides
+    int y = 0
+    while [y lt pix.imgs[to].h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        float dy = pix.imgs[to].y add y add 0.5 sub cy
+        int x = 0
+        while [x lt w] [
+            float dx = pix.imgs[to].x add x add 0.5 sub cx
+            float a = [b.atan2 dx, [0.0 sub dy] sub angle] div wedge
+            a = b.fabs [a sub b.floor a sub 0.5] mul wedge add turn
+            float q = b.sqrt [dx mul dx add [dy mul dy]] mul zoom
+            u[x] = sx add [q mul b.sin a]
+            v[x] = sy sub [q mul b.cos a]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    = b.warp_end []
+]
+
+fn bend_lens [int img, float cx, float cy, float k, float size] int [
+    float half2 = [b.lw mul b.lw add [b.lh mul b.lh]] mul 0.25
+    int to = b.warp_begin img, 0
+    int w = pix.imgs[to].w
+    int y = 0
+    while [y lt pix.imgs[to].h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        float dy = pix.imgs[to].y add y add 0.5 sub cy
+        int x = 0
+        while [x lt w] [
+            float dx = pix.imgs[to].x add x add 0.5 sub cx
+            float q = [dx mul dx add [dy mul dy]] div half2
+            float f = 0.0
+            if [k ge 0.0] [ f = [1.0 add [k mul q]] mul size ] else [ f = size div [1.0 sub [k mul q]] ]
+            u[x] = cx add [dx mul f]
+            v[x] = cy add [dy mul f]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    = b.warp_end []
+]
+
+# Takes the red of one picture and the blue of another; both go.
+fn split [int img, int red, int blue] int [
+    ptr int d = pix.imgs[img].d
+    ptr int p = pix.imgs[red].d
+    ptr int q = pix.imgs[blue].d
+    int n = pix.imgs[img].w mul pix.imgs[img].h mul 4
+    int i = 0
+    while [i lt n] [
+        d[i] = p[i]
+        d[i add 2] = q[i add 2]
+        d[i add 3] = m.high d[i add 3], [m.high p[i add 3], q[i add 3]]
+        i = i add 4
+    ]
+    pix.drop red
+    pix.drop blue
+    = img
+]
+
+pub fn lens_distortion [int img] int [
+    float k = b.part_of 'amount' mul 0.6
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    bool fit = b.on 'fit'
+    float fringe = b.part_of 'fringe' mul 0.12
+    img = b.cover img
+    float size = 1.0
+    if [fit] [
+        # the farthest place that is shown must still be on the layer
+        if [k ge 0.0] [ size = 1.0 div [1.0 add k] ]
+        else [
+            float side = b.low b.lw, b.lh
+            float q = side mul side div [b.lw mul b.lw add [b.lh mul b.lh]]
+            size = 1.0 sub [k mul q]
+        ]
+    ]
+    if [fringe lt 0.0001] [ = bend_lens img, cx, cy, k, size ]
+    int red = bend_lens [pix.copy img], cx, cy, [k sub fringe], size
+    int blue = bend_lens [pix.copy img], cx, cy, [k add fringe], size
+    = split [bend_lens img, cx, cy, k, size], red, blue
+]
+
+# Rows slip, colours come apart and blocks land in the wrong place. All of it
+# changes in jumps, a number of times a second.
+pub fn glitch [int img] int [
+    float amount = b.part_of 'amount'
+    float size = b.high [b.num 'size'], 1.0
+    float apart = b.long 'split'
+    float damage = b.part_of 'noise'
+    int turn = b.round_down [b.num 'speed' mul b.seconds []]
+    float chance = b.part_of 'chance'
+    int seed = b.pick 'seed'
+    if [b.random turn, 3, 1, seed ge chance or amount lt 0.001] [ = img ]
+    float most = amount mul 130.0 mul b.s
+    float far = b.fabs apart add most add 1.0
+    if [not b.bounded] [ img = b.spread img, far, 0.0, far, 0.0 ]
+    int to = pix.take_raw pix.imgs[img].x, pix.imgs[img].y, pix.imgs[img].w, pix.imgs[img].h
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    ptr int d = pix.imgs[img].d
+    ptr int o = pix.imgs[to].d
+    float burst = 0.4 add [0.6 mul b.random turn, 4, 1, seed]
+    int y = 0
+    while [y lt h] [
+        float ly = [pix.imgs[img].y add y add 0.5] div b.s
+        int thick = b.round_down [ly div size]
+        # some rows are cut into thin slices
+        int thin = 0
+        if [b.random thick, turn, 5, seed lt 0.35] [ thin = b.round_down [ly div [size mul 0.18]] ]
+        float move = 0.0
+        if [b.random thick, turn, thin, [seed add 9] lt 0.45] [
+            float v = b.random thick, turn, thin, [seed add 10] mul 2.0 sub 1.0
+            move = v mul v mul v mul most mul burst
+        ]
+        float gap = apart mul burst mul [0.6 add b.random thick, turn, 6, seed]
+        int row = y mul w mul 4
+        int c = 0
+        while [c lt 4] [
+            float off = move
+            if [c eq 0] [ off = off sub gap ]
+            if [c eq 2] [ off = off add gap ]
+            int base = b.round_down off
+            float f = off sub base
+            int x = 0
+            while [x lt w] [
+                int x0 = x sub base
+                int x1 = x0 sub 1
+                float v = 0.0
+                if [x0 ge 0 and x0 lt w] [ v = d[row add [x0 mul 4] add c] mul [1.0 sub f] ]
+                if [x1 ge 0 and x1 lt w] [ v = v add [d[row add [x1 mul 4] add c] mul f] ]
+                o[row add [x mul 4] add c] = [v add 0.5] as int
+                x = x add 1
+            ]
+            c = c add 1
+        ]
+        # light needs alpha to stand on
+        int x = 0
+        while [x lt w] [
+            int p = row add [x mul 4]
+            int light = m.low [m.high [m.high o[p], o[p add 1]], o[p add 2]], 8192
+            if [o[p add 3] lt light] [ o[p add 3] = light ]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    pix.drop img
+    int n = [damage mul amount mul 34.0 mul burst] as int
+    int i = 0
+    while [i lt n] [
+        float bw = b.lw mul [0.03 add [0.22 mul b.random i, turn, 11, seed]]
+        float bh = size mul b.s mul [0.15 add [0.7 mul b.random i, turn, 12, seed]]
+        int x0 = b.round_down [b.lx add [b.random i, turn, 13, seed mul b.lw]] sub pix.imgs[to].x
+        int y0 = b.round_down [b.ly add [b.random i, turn, 14, seed mul b.lh]] sub pix.imgs[to].y
+        int x1 = m.low [x0 add bw as int], w
+        int y1 = m.low [y0 add b.round_up bh], h
+        x0 = m.high x0, 0
+        y0 = m.high y0, 0
+        int how = [b.random i, turn, 15, seed mul 4.0] as int
+        y = y0
+        while [y lt y1] [
+            int x = x0
+            while [x lt x1] [
+                int p = [y mul w add x] mul 4
+                int r = o[p]
+                int g = o[p add 1]
+                int u = o[p add 2]
+                int a = o[p add 3]
+                if [how eq 0] [
+                    o[p] = u
+                    o[p add 2] = g
+                    o[p add 1] = r
+                ]
+                if [how eq 1] [
+                    o[p] = m.high [a sub r], 0
+                    o[p add 1] = m.high [a sub g], 0
+                    o[p add 2] = m.high [a sub u], 0
+                ]
+                if [how eq 2] [
+                    o[p] = r div 4
+                    o[p add 1] = [g add a] div 2
+                    o[p add 2] = [u add a] div 2
+                ]
+                if [how eq 3] [
+                    o[p] = [r add a] div 2
+                    o[p add 1] = g div 4
+                    o[p add 2] = [u add a] div 2
+                ]
+                x = x add 1
+            ]
+            y = y add 1
+        ]
+        i = i add 1
+    ]
+    = to
+]
+
+pub fn chromatic [int img] int [
+    float amount = b.long 'amount'
+    int kind = b.pick 'kind'
+    float angle = b.turn 'angle'
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    bool smooth = b.on 'smooth'
+    if [b.fabs amount lt 0.01] [ = img ]
+    float far = b.fabs amount add 1.0
+    if [not b.bounded] [ img = b.spread img, far, far, far, far ]
+    float dx = b.sin angle mul amount
+    float dy = 0.0 sub [b.cos angle mul amount]
+    float half = b.sqrt [b.lw mul b.lw add [b.lh mul b.lh]] mul 0.5
+    float grow = amount div half
+    int edges = 0
+    if [b.bounded and [covers img]] [ edges = 1 ]
+    # each step has its own place and its own share of red, green and blue
+    int count = 3
+    if [smooth] [ count = m.low [b.round_up [b.fabs amount mul 0.7] mul 2 add 1], 7 ]
+    if [count lt 3] [ count = 3 ]
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int n = w mul h mul 4
+    int sum = pix.take pix.imgs[img].x, pix.imgs[img].y, w, h
+    ptr int o = pix.imgs[sum].d
+    float ar = 0.0
+    float ag = 0.0
+    int i = 0
+    while [i lt count] [
+        float t = i mul 2.0 div [count sub 1] sub 1.0
+        ar = ar add b.high [0.0 sub t], 0.0
+        ag = ag add b.high [1.0 sub [b.fabs t mul 1.2]], 0.0
+        i = i add 1
+    ]
+    i = 0
+    while [i lt count] [
+        float t = i mul 2.0 div [count sub 1] sub 1.0
+        int one = pix.copy img
+        int to = b.warp_begin one, edges
+        int y = 0
+        while [y lt h] [
+            ptr float u = b.warp_u y
+            ptr float v = b.warp_v y
+            float py = pix.imgs[to].y add y add 0.5
+            int x = 0
+            while [x lt w] [
+                float px = pix.imgs[to].x add x add 0.5
+                if [kind eq 0] [
+                    u[x] = px add [[px sub cx] mul grow mul t]
+                    v[x] = py add [[py sub cy] mul grow mul t]
+                ] else [
+                    u[x] = px add [dx mul t]
+                    v[x] = py add [dy mul t]
+                ]
+                x = x add 1
+            ]
+            b.warp_row y
+            y = y add 1
+        ]
+        one = b.warp_end []
+        ptr int d = pix.imgs[one].d
+        float kr = b.high [0.0 sub t], 0.0 div ar
+        float kg = b.high [1.0 sub [b.fabs t mul 1.2]], 0.0 div ag
+        float ku = b.high t, 0.0 div ar
+        int p = 0
+        while [p lt n] [
+            o[p] = o[p] add [d[p] mul kr add 0.5] as int
+            o[p add 1] = o[p add 1] add [d[p add 1] mul kg add 0.5] as int
+            o[p add 2] = o[p add 2] add [d[p add 2] mul ku add 0.5] as int
+            if [d[p add 3] gt o[p add 3]] [ o[p add 3] = d[p add 3] ]
+            p = p add 4
+        ]
+        pix.drop one
+        i = i add 1
+    ]
+    pix.drop img
+    = sum
+]
+
+pub fn magnify [int img] int [
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    float radius = b.long 'radius'
+    float zoom = 1.0 div b.high [b.part_of 'zoom'], 0.01
+    int shape = b.pick 'shape'
+    float soft = b.high [b.long 'feather'], 1.0
+    float line = b.long 'line'
+    b.color 'color'
+    float cr = b.cr
+    float cg = b.cg
+    float cu = b.cb
+    if [radius lt 0.1] [ = img ]
+    int big = pix.copy img
+    int to = b.warp_begin big, 0
+    int w = pix.imgs[to].w
+    int h = pix.imgs[to].h
+    int y = 0
+    while [y lt h] [
+        ptr float u = b.warp_u y
+        ptr float v = b.warp_v y
+        int x = 0
+        while [x lt w] [
+            u[x] = cx add [[pix.imgs[to].x add x add 0.5 sub cx] mul zoom]
+            v[x] = cy add [[pix.imgs[to].y add y add 0.5 sub cy] mul zoom]
+            x = x add 1
+        ]
+        b.warp_row y
+        y = y add 1
+    ]
+    big = b.warp_end []
+    ptr int d = pix.imgs[img].d
+    ptr int e = pix.imgs[big].d
+    y = 0
+    while [y lt h] [
+        float dy = b.fabs [pix.imgs[img].y add y add 0.5 sub cy]
+        int x = 0
+        while [x lt w] [
+            float dx = b.fabs [pix.imgs[img].x add x add 0.5 sub cx]
+            float q = b.high dx, dy
+            if [shape eq 0] [ q = b.sqrt [dx mul dx add [dy mul dy]] ]
+            q = q sub radius
+            float k = b.clamp [0.5 sub [q div soft]], 0.0, 1.0
+            float edge = 0.0
+            if [line gt 0.01] [ edge = b.clamp [line mul 0.5 add 0.5 sub b.fabs q], 0.0, 1.0 ]
+            if [k gt 0.0 or edge gt 0.0] [
+                int p = [y mul w add x] mul 4
+                float a = edge mul 8192.0
+                float rest = 1.0 sub edge
+                d[p] = [b.mix d[p], e[p], k mul rest add [cr mul a] add 0.5] as int
+                d[p add 1] = [b.mix d[p add 1], e[p add 1], k mul rest add [cg mul a] add 0.5] as int
+                d[p add 2] = [b.mix d[p add 2], e[p add 2], k mul rest add [cu mul a] add 0.5] as int
+                d[p add 3] = [b.mix d[p add 3], e[p add 3], k mul rest add a add 0.5] as int
+            ]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    pix.drop big
+    = img
+]

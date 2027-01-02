@@ -1,0 +1,1167 @@
+# Commands that need to know how large layers are and where they stand:
+# aligning, fitting, centring, and what stretches or freezes their time.
+# Those without a layer in their name work on all selected layers.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './value.zn' as value
+use './space.zn' as space
+use './vector.zn' as vector
+use './type.zn' as type
+use './session.zn' as s
+use './expr_run.zn' as run
+extern fn floor [float x] float
+extern fn sqrt [float x] float
+extern fn asin [float x] float
+extern fn atan2 [float a, float b] float
+
+
+fn nobody [] int [ = 0 sub 1 ]
+
+# What a layer shows, in its own pixels, at the playhead.
+pub float x0 = 0.0
+pub float y0 = 0.0
+pub float x1 = 0.0
+pub float y1 = 0.0
+
+pub fn content [int l] bool [
+    float t = s.now l
+    if [m.layers[l].kind eq m.l_shape] [
+        if [not vector.box l, t] [ = false ]
+        x0 = vector.bx0
+        y0 = vector.by0
+        x1 = vector.bx1
+        y1 = vector.by1
+        = x1 gt x0 or y1 gt y0
+    ]
+    if [m.layers[l].kind eq m.l_text] [
+        if [not type.box l, t] [ = false ]
+        x0 = type.bx0
+        y0 = type.by0
+        x1 = type.bx1
+        y1 = type.by1
+        = x1 gt x0 or y1 gt y0
+    ]
+    if [m.layers[l].kind eq m.l_audio or [m.looks_on m.layers[l].kind]] [ = false ]
+    if [m.layers[l].kind eq m.l_null] [
+        x0 = 0.0
+        y0 = 0.0
+        x1 = 0.0
+        y1 = 0.0
+        = true
+    ]
+    space.box l
+    x0 = space.bx0
+    y0 = space.by0
+    x1 = space.bx1
+    y1 = space.by1
+    = true
+]
+
+# The same in the pixels of the composition.
+pub fn bounds [int l] bool [
+    if [not content l] [ = false ]
+    if [not space.layer_matrix l, s.playhead] [ = false ]
+    float ax = x0
+    float ay = y0
+    float bx = x1
+    float by = y1
+    space.map ax, ay
+    x0 = space.px
+    x1 = space.px
+    y0 = space.py
+    y1 = space.py
+    wider bx, ay
+    wider ax, by
+    wider bx, by
+    = true
+]
+
+fn wider [float x, float y] int [
+    space.map x, y
+    if [space.px lt x0] [ x0 = space.px ]
+    if [space.px gt x1] [ x1 = space.px ]
+    if [space.py lt y0] [ y0 = space.py ]
+    if [space.py gt y1] [ y1 = space.py ]
+    = 0
+]
+
+# Moves a layer by this much in the picture, whatever it follows.
+pub fn move [int l, float dx, float dy] int [
+    float t = s.now l
+    float mx = dx
+    float my = dy
+    if [m.layers[l].parent ge 0] [
+        if [space.parent_matrix l, s.playhead] [
+            if [space.inverse []] [
+                space.unmap 0.0, 0.0
+                float ox = space.px
+                float oy = space.py
+                space.unmap dx, dy
+                mx = space.px sub ox
+                my = space.py sub oy
+            ]
+        ]
+    ]
+    if [m.layers[l].separate] [
+        int px = m.prop l, [nobody []], 'position_x'
+        m.sample px, t
+        m.set_one px, t, [m.r0 add mx]
+        int py = m.prop l, [nobody []], 'position_y'
+        m.sample py, t
+        m.set_one py, t, [m.r0 add my]
+        = 1
+    ]
+    int p = m.prop l, [nobody []], 'position'
+    if [p lt 0] [ = 0 ]
+    m.sample p, t
+    float a = m.r0 add mx
+    float b = m.r1 add my
+    float c = m.r2
+    m.set p, t, a, b, c, 0.0
+    = 1
+]
+
+# way: 0 left, 1 middle, 2 right, 3 top, 4 centre, 5 bottom. To the whole
+# composition, or to what all selected layers cover together.
+pub fn align [int way, bool to_selection] int [
+    if [not s.has_comp []] [ = 0 ]
+    float ax = 0.0
+    float ay = 0.0
+    float bx = m.comps[s.comp].w
+    float by = m.comps[s.comp].h
+    int i = 0
+    if [to_selection] [
+        bool any = false
+        while [s.picked_layer i ge 0] [
+            if [bounds [s.picked_layer i]] [
+                if [not any or x0 lt ax] [ ax = x0 ]
+                if [not any or y0 lt ay] [ ay = y0 ]
+                if [not any or x1 gt bx] [ bx = x1 ]
+                if [not any or y1 gt by] [ by = y1 ]
+                any = true
+            ]
+            i = i add 1
+        ]
+    ]
+    i = 0
+    int n = 0
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        i = i add 1
+        if [m.layers[l].locked] [ continue ]
+        if [not bounds l] [ continue ]
+        float dx = 0.0
+        float dy = 0.0
+        if [way eq 0] [ dx = ax sub x0 ]
+        if [way eq 1] [ dx = [ax add bx sub x0 sub x1] div 2.0 ]
+        if [way eq 2] [ dx = bx sub x1 ]
+        if [way eq 3] [ dy = ay sub y0 ]
+        if [way eq 4] [ dy = [ay add by sub y0 sub y1] div 2.0 ]
+        if [way eq 5] [ dy = by sub y1 ]
+        n = n add move l, dx, dy
+    ]
+    if [n eq 0] [ = 0 ]
+    s.done 'Align', 0
+    = n
+]
+
+# The same room between all selected layers: across, or down.
+pub fn distribute [bool down] int [
+    int n = 0
+    int i = 0
+    ptr int list = sys.alloc 256
+    ptr float from = sys.alloc 256
+    ptr float size = sys.alloc 256
+    while [s.picked_layer i ge 0 and n lt 256] [
+        int l = s.picked_layer i
+        i = i add 1
+        if [m.layers[l].locked] [ continue ]
+        if [not bounds l] [ continue ]
+        float a = x0
+        float b = x1
+        if [down] [
+            a = y0
+            b = y1
+        ]
+        int k = n
+        while [k gt 0] [
+            if [from[k sub 1] le a] [ break ]
+            list[k] = list[k sub 1]
+            from[k] = from[k sub 1]
+            size[k] = size[k sub 1]
+            k = k sub 1
+        ]
+        list[k] = l
+        from[k] = a
+        size[k] = b sub a
+        n = n add 1
+    ]
+    if [n gt 2] [
+        float room = from[n sub 1] add size[n sub 1] sub from[0]
+        i = 0
+        while [i lt n] [
+            room = room sub size[i]
+            i = i add 1
+        ]
+        room = room div [n sub 1]
+        float at = from[0]
+        i = 0
+        while [i lt n] [
+            float by = at sub from[i]
+            if [down] [ move list[i], 0.0, by ] else [ move list[i], by, 0.0 ]
+            at = at add size[i] add room
+            i = i add 1
+        ]
+        s.done 'Distribute', 0
+    ]
+    sys.free list
+    sys.free from
+    sys.free size
+    = n
+]
+
+# Both middles at once, Ctrl+Home.
+pub fn center [] int [
+    int i = 0
+    int n = 0
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        i = i add 1
+        if [m.layers[l].locked] [ continue ]
+        if [not bounds l] [ continue ]
+        float w = m.comps[s.comp].w
+        float h = m.comps[s.comp].h
+        n = n add move l, [[w sub x0 sub x1] div 2.0], [[h sub y0 sub y1] div 2.0]
+    ]
+    if [n eq 0] [ = 0 ]
+    = s.done 'Center', 0
+]
+
+# The anchor point goes to the middle of what the layer shows; the picture
+# stays where it is.
+pub fn center_anchor [] int [
+    int i = 0
+    int n = 0
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        i = i add 1
+        if [m.layers[l].locked] [ continue ]
+        if [not content l] [ continue ]
+        n = n add put_anchor l, [[x0 add x1] div 2.0], [[y0 add y1] div 2.0]
+    ]
+    if [n eq 0] [ = 0 ]
+    = s.done 'Center anchor point', 0
+]
+
+# The anchor point at a place on the layer, without moving the picture.
+pub fn put_anchor [int l, float x, float y] int [
+    int p = m.prop l, [nobody []], 'anchor'
+    if [p lt 0] [ = 0 ]
+    float t = s.now l
+    value.at p, t
+    float ax = value.r0
+    float ay = value.r1
+    float az = value.r2
+    if [not space.layer_matrix l, s.playhead] [ = 0 ]
+    space.map ax, ay
+    float px = space.px
+    float py = space.py
+    space.map x, y
+    float dx = space.px sub px
+    float dy = space.py sub py
+    m.set p, t, x, y, az, 0.0
+    move l, dx, dy
+    = 1
+]
+
+# how: 0 inside the composition, 1 covering it, 2 stretched to it.
+pub fn fit [int how] int [
+    int i = 0
+    int n = 0
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        i = i add 1
+        if [m.layers[l].locked] [ continue ]
+        if [not bounds l] [ continue ]
+        if [x1 le x0 or y1 le y0] [ continue ]
+        float w = m.comps[s.comp].w
+        float h = m.comps[s.comp].h
+        float gx = w div [x1 sub x0]
+        float gy = h div [y1 sub y0]
+        if [how eq 0] [
+            if [gx gt gy] [ gx = gy ]
+            gy = gx
+        ]
+        if [how eq 1] [
+            if [gx lt gy] [ gx = gy ]
+            gy = gx
+        ]
+        int p = m.prop l, [nobody []], 'scale'
+        float t = s.now l
+        m.sample p, t
+        float a = m.r0 mul gx
+        float b = m.r1 mul gy
+        float c = m.r2
+        if [how ne 2] [ c = c mul gx ]
+        m.set p, t, a, b, c, 0.0
+        if [bounds l] [ move l, [[w sub x0 sub x1] div 2.0], [[h sub y0 sub y1] div 2.0] ]
+        n = n add 1
+    ]
+    if [n eq 0] [ = 0 ]
+    = s.done 'Fit to composition', 0
+]
+
+# Mirrors the picture around its middle by turning the scale around.
+pub fn flip [bool down] int [
+    int i = 0
+    int n = 0
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        i = i add 1
+        int p = m.prop l, [nobody []], 'scale'
+        if [p lt 0 or m.layers[l].locked] [ continue ]
+        bool known = bounds l
+        float cx = [x0 add x1] div 2.0
+        float cy = [y0 add y1] div 2.0
+        float t = s.now l
+        m.sample p, t
+        float a = m.r0
+        float b = m.r1
+        float c = m.r2
+        if [down] [ b = 0.0 sub b ] else [ a = 0.0 sub a ]
+        m.set p, t, a, b, c, 0.0
+        if [known] [
+            if [bounds l] [ move l, [cx sub [[x0 add x1] div 2.0]], [cy sub [[y0 add y1] div 2.0]] ]
+        ]
+        n = n add 1
+    ]
+    if [n eq 0] [ = 0 ]
+    = s.done 'Flip', 0
+]
+
+# What a property starts with, as `model.new_layer` and `new_part` set it.
+pub arr float 4 first = [0.0, 0.0, 0.0, 0.0]
+pub fn start_of [int p] int [
+    int param = m.props[p].param
+    int l = m.props[p].layer
+    first[0] = cat.params[param].d0
+    first[1] = cat.params[param].d1
+    first[2] = cat.params[param].d2
+    first[3] = cat.params[param].d3
+    str key = cat.params[param].key
+    float w = m.comps[m.layers[l].comp].w
+    float h = m.comps[m.layers[l].comp].h
+    if [m.props[p].part ge 0] [
+        if [m.part_space m.props[p].part ne cat.in_effect] [ = 0 ]
+        if [cat.params[param].kind ne cat.t_point] [ = 0 ]
+        first[0] = first[0] div 100.0
+        first[1] = first[1] div 100.0
+        if [m.centered l] [
+            first[0] = first[0] sub 0.5
+            first[1] = first[1] sub 0.5
+        ]
+        first[0] = first[0] mul m.layer_w l
+        first[1] = first[1] mul m.layer_h l
+        = 0
+    ]
+    if [str.eq key, 'anchor' and not m.centered l] [
+        first[0] = [m.layer_w l] div 2.0
+        first[1] = [m.layer_h l] div 2.0
+    ]
+    if [str.starts key, 'position'] [
+        first[0] = w div 2.0
+        first[1] = h div 2.0
+        if [str.eq key, 'position_y'] [ first[0] = first[1] ]
+        if [str.eq key, 'position_z'] [ first[0] = 0.0 ]
+        if [[m.looks_on m.layers[l].kind]] [
+            first[2] = 0.0 sub w
+            if [str.eq key, 'position_z'] [ first[0] = 0.0 sub w ]
+        ]
+    ]
+    if [m.layers[l].kind eq m.l_light] [
+        m.light_start m.layers[l].comp
+        if [str.eq key, 'position'] [
+            first[0] = w div 2.0 add m.from_x
+            first[1] = h div 2.0 add m.from_y
+            first[2] = m.from_z
+        ]
+        if [str.eq key, 'position_x'] [ first[0] = w div 2.0 add m.from_x ]
+        if [str.eq key, 'position_y'] [ first[0] = h div 2.0 add m.from_y ]
+        if [str.eq key, 'position_z'] [ first[0] = m.from_z ]
+        if [str.eq key, 'rotation_x'] [ first[0] = m.aim_x ]
+        if [str.eq key, 'rotation_y'] [ first[0] = m.aim_y ]
+    ]
+    if [m.layers[l].kind eq m.l_camera] [
+        if [str.eq key, 'zoom' or str.eq key, 'focus'] [ first[0] = w ]
+    ]
+    if [m.layers[l].kind eq m.l_solid] [
+        if [str.eq key, 'width'] [ first[0] = w ]
+        if [str.eq key, 'height'] [ first[0] = h ]
+    ]
+    = 0
+]
+
+# Back to the start, without keyframes and expression. The caller says `done`.
+pub fn reset [int p] int [
+    if [m.kind_of p eq cat.t_path] [ = 0 ]
+    float t = s.now m.props[p].layer
+    m.clear_keys p, t
+    m.set_expr p, null, false
+    if [m.props[p].words] [
+        m.set_words p, t, cat.params[m.props[p].param].words
+        = 0
+    ]
+    start_of p
+    m.set p, t, first[0], first[1], first[2], first[3]
+    = 0
+]
+
+pub fn reset_part [int part] int [
+    int i = 0
+    while [i lt m.parts[part].count] [
+        reset m.parts[part].props[i]
+        i = i add 1
+    ]
+    str label = str.concat 'Reset ', m.parts[part].name
+    s.done label, 0
+    sys.free label
+    = 0
+]
+
+pub fn reset_transform [] int [
+    int entry = cat.find_entry cat.in_layer, 'transform'
+    int i = 0
+    int n = 0
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        i = i add 1
+        if [m.layers[l].locked] [ continue ]
+        int k = 0
+        while [k lt m.layers[l].count] [
+            int p = m.layers[l].props[k]
+            if [cat.params[m.props[p].param].entry eq entry] [ reset p ]
+            k = k add 1
+        ]
+        n = n add 1
+    ]
+    if [n eq 0] [ = 0 ]
+    = s.done 'Reset transform', 0
+]
+
+# Time.
+
+# The speed of a layer in percent. What it shows first stays where it is and
+# its length changes with the speed.
+pub fn stretch [int l, float percent] int [
+    if [percent lt 1.0] [ percent = 1.0 ]
+    if [percent gt 10000.0] [ percent = 10000.0 ]
+    float by = percent div m.layers[l].stretch
+    float from = m.layers[l].first
+    float long = [m.layers[l].last sub m.layers[l].first] mul by
+    if [long lt 1.0] [ long = 1.0 ]
+    if [long gt 1000000.0] [ long = 1000000.0 ]
+    m.layers[l].start = from sub [[from sub m.layers[l].start] mul by]
+    m.layers[l].last = m.layers[l].first add [floor [long add 0.5]] as int
+    m.layers[l].stretch = percent
+    = 0
+]
+
+# How many of its own frames the layer has to show, counted in the frames of
+# the composition it is in.
+fn length_of [int l] float [
+    int a = m.layers[l].asset
+    float fps = m.comps[m.layers[l].comp].fps
+    if [a lt 0] [ = m.layers[l].last sub m.layers[l].first ]
+    if [m.layers[l].kind eq m.l_comp] [ = m.comps[a].frames mul fps div m.comps[a].fps ]
+    if [m.assets[a].fps le 0.0] [ = m.layers[l].last sub m.layers[l].first ]
+    = m.assets[a].frames mul fps div m.assets[a].fps
+]
+
+pub fn can_remap [int l] bool [
+    int kind = m.layers[l].kind
+    = kind eq m.l_video or kind eq m.l_audio or kind eq m.l_comp
+]
+
+# Time remapping starts with two keyframes that change nothing.
+pub fn remap [int l, bool on] int [
+    if [not can_remap l] [ = 0 ]
+    int p = m.prop l, [nobody []], 'remap'
+    m.layers[l].remap = on
+    if [on and m.props[p].count eq 0] [
+        float fps = m.comps[m.layers[l].comp].fps
+        float long = length_of l
+        int k = m.add_key p, 0.0
+        m.props[p].keys[k].v[0] = 0.0
+        k = m.add_key p, long
+        m.props[p].keys[k].v[0] = long div fps
+    ]
+    = 1
+]
+
+pub fn remap_picked [] int [
+    int i = 0
+    int n = 0
+    bool on = true
+    while [s.picked_layer i ge 0] [
+        if [i eq 0] [ on = not m.layers[s.picked_layer i].remap ]
+        n = n add remap [s.picked_layer i], on
+        i = i add 1
+    ]
+    if [n eq 0] [
+        s.say 'Select a video, a sound or a composition first.', true
+        = 0
+    ]
+    = s.done 'Time remap', 0
+]
+
+# The frame under the playhead for the whole length of the layer.
+pub fn freeze [] int [
+    int i = 0
+    int n = 0
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        i = i add 1
+        if [m.layers[l].locked or not can_remap l or m.layers[l].kind eq m.l_audio] [ continue ]
+        float t = s.now l
+        float fps = m.comps[s.comp].fps
+        int p = m.prop l, [nobody []], 'remap'
+        float at = t div fps
+        if [m.layers[l].remap] [
+            value.at p, t
+            at = value.r0
+        ]
+        m.clear_keys p, t
+        m.set_expr p, null, false
+        m.layers[l].remap = true
+        int k = m.add_key p, t
+        m.props[p].keys[k].v[0] = at
+        m.props[p].keys[k].in_kind = m.k_hold
+        m.props[p].keys[k].out_kind = m.k_hold
+        n = n add 1
+    ]
+    if [n eq 0] [
+        s.say 'Select a video or a composition first.', true
+        = 0
+    ]
+    = s.done 'Freeze frame', 0
+]
+
+# The selected layers run backwards: their keyframes, and through time
+# remapping what a video, a sound or a composition shows.
+pub fn play_backwards [] int [
+    int i = 0
+    int n = 0
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        i = i add 1
+        if [m.layers[l].locked] [ continue ]
+        if [can_remap l and not m.layers[l].remap] [ remap l, true ]
+        # The first frame changes places with the last one.
+        m.mirror_layer l, [[m.to_layer l, m.layers[l].first] add [m.to_layer l, [m.layers[l].last sub 1]]]
+        n = n add 1
+    ]
+    if [n eq 0] [ = s.say 'Select a layer first.', true ]
+    = s.done 'Play backwards', 0
+]
+
+# A copy of a composition with all of its layers. Returns it.
+pub fn copy_comp [int c] int [
+    m.write_start []
+    int i = 0
+    while [i lt m.comps[c].count] [
+        m.write_layer m.comps[c].order[i]
+        i = i add 1
+    ]
+    str text = m.write_text []
+    str name = str.concat m.comps[c].name, ' copy'
+    int n = m.new_comp name, m.comps[c].w, m.comps[c].h, m.comps[c].fps, m.comps[c].frames
+    sys.free name
+    m.comps[n].background = m.comps[c].background
+    m.comps[n].work_first = m.comps[c].work_first
+    m.comps[n].work_last = m.comps[c].work_last
+    m.comps[n].blur = m.comps[c].blur
+    m.comps[n].shutter = m.comps[c].shutter
+    m.comps[n].phase = m.comps[c].phase
+    m.comps[n].samples = m.comps[c].samples
+    if [m.comps[c].count gt 0] [ m.paste_text text, n, 0 ]
+    sys.free text
+    i = 0
+    int guides = m.guide_count
+    while [i lt guides] [
+        if [m.guide_list[i mul 3] eq c] [ m.new_guide n, [m.guide_list[i mul 3 add 1] ne 0.0], m.guide_list[i mul 3 add 2] ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt [m.count_markers c, [nobody []]]] [
+        int from = m.nth_marker c, [nobody []], i
+        m.new_marker n, [nobody []], m.markers[from].t, m.markers[from].long, m.markers[from].tint, m.markers[from].words
+        i = i add 1
+    ]
+    i = 0
+    while [i lt m.comps[n].count] [
+        m.layers[m.comps[n].order[i]].picked = false
+        i = i add 1
+    ]
+    s.done 'Duplicate composition', 0
+    = n
+]
+
+# Compositions that change after there is something in them.
+
+# Keeps the picture in the middle: what is not tied to a parent moves by half
+# of the difference.
+pub fn resize_comp [int c, int w, int h] int [
+    if [w lt 4] [ w = 4 ]
+    if [h lt 4] [ h = 4 ]
+    if [w gt 16384] [ w = 16384 ]
+    if [h gt 16384] [ h = 16384 ]
+    float dx = [w sub m.comps[c].w] div 2.0
+    float dy = [h sub m.comps[c].h] div 2.0
+    m.comps[c].w = w
+    m.comps[c].h = h
+    if [dx eq 0.0 and dy eq 0.0] [ = 0 ]
+    int i = 0
+    while [i lt m.comps[c].count] [
+        int l = m.comps[c].order[i]
+        i = i add 1
+        if [m.layers[l].parent ge 0 or m.layers[l].kind eq m.l_audio] [ continue ]
+        shift_values [m.prop l, [nobody []], 'position'], dx, dy
+        shift_values [m.prop l, [nobody []], 'position_x'], dx, 0.0
+        shift_values [m.prop l, [nobody []], 'position_y'], dy, 0.0
+    ]
+    = 1
+]
+
+fn shift_values [int p, float dx, float dy] int [
+    if [p lt 0] [ = 0 ]
+    m.props[p].v[0] = m.props[p].v[0] add dx
+    m.props[p].v[1] = m.props[p].v[1] add dy
+    int k = 0
+    while [k lt m.props[p].count] [
+        m.props[p].keys[k].v[0] = m.props[p].keys[k].v[0] add dx
+        m.props[p].keys[k].v[1] = m.props[p].keys[k].v[1] add dy
+        k = k add 1
+    ]
+    = 0
+]
+
+# Another length. Layers that lasted to the end still do, unless their file
+# is shorter.
+pub fn set_length [int c, int frames] int [
+    if [frames lt 1] [ frames = 1 ]
+    if [frames gt 1000000] [ frames = 1000000 ]
+    int old = m.comps[c].frames
+    if [old eq frames] [ = 0 ]
+    m.comps[c].frames = frames
+    if [m.comps[c].work_last eq old or m.comps[c].work_last gt frames] [ m.comps[c].work_last = frames ]
+    if [m.comps[c].work_first ge frames] [ m.comps[c].work_first = 0 ]
+    int i = 0
+    while [i lt m.comps[c].count] [
+        int l = m.comps[c].order[i]
+        i = i add 1
+        if [m.layers[l].last ne old] [ continue ]
+        if [can_remap l and not m.layers[l].remap] [
+            float end = m.layers[l].start add [[length_of l] mul m.layers[l].stretch div 100.0]
+            if [frames gt old] [ m.layers[l].last = m.high old, [m.low frames, [end as int]] ]
+            continue
+        ]
+        if [frames gt m.layers[l].first] [ m.layers[l].last = frames ]
+    ]
+    if [c eq s.comp] [ s.go s.playhead ]
+    = 1
+]
+
+fn whole [float x] int [ = [floor [x add 0.5]] as int ]
+
+# Another frame rate. Everything keeps its place in seconds.
+pub fn set_fps [int c, float fps] int [
+    if [fps lt 1.0] [ fps = 1.0 ]
+    if [fps gt 240.0] [ fps = 240.0 ]
+    float by = fps div m.comps[c].fps
+    if [by eq 1.0] [ = 0 ]
+    m.comps[c].fps = fps
+    m.comps[c].frames = m.high 1, [whole [m.comps[c].frames mul by]]
+    m.comps[c].work_first = whole [m.comps[c].work_first mul by]
+    m.comps[c].work_last = m.high [m.comps[c].work_first add 1], [whole [m.comps[c].work_last mul by]]
+    if [m.comps[c].work_last gt m.comps[c].frames] [ m.comps[c].work_last = m.comps[c].frames ]
+    int i = 0
+    while [i lt m.marker_count] [
+        bool here = m.markers[i].comp eq c
+        if [m.markers[i].layer ge 0] [ here = m.layers[m.markers[i].layer].comp eq c ]
+        if [here] [
+            m.markers[i].t = whole [m.markers[i].t mul by]
+            m.markers[i].long = whole [m.markers[i].long mul by]
+        ]
+        i = i add 1
+    ]
+    m.sort_markers []
+    i = 0
+    while [i lt m.comps[c].count] [
+        int l = m.comps[c].order[i]
+        i = i add 1
+        m.layers[l].start = m.layers[l].start mul by
+        m.layers[l].first = whole [m.layers[l].first mul by]
+        m.layers[l].last = m.high [m.layers[l].first add 1], [whole [m.layers[l].last mul by]]
+        int k = 0
+        while [k lt m.layers[l].count] [
+            retime m.layers[l].props[k], by
+            k = k add 1
+        ]
+        k = 0
+        while [k lt m.layers[l].parts] [
+            int part = m.layers[l].part[k]
+            int j = 0
+            while [j lt m.parts[part].count] [
+                retime m.parts[part].props[j], by
+                j = j add 1
+            ]
+            k = k add 1
+        ]
+    ]
+    if [c eq s.comp] [ s.go [whole [s.playhead mul by]] ]
+    = 1
+]
+
+fn retime [int p, float by] int [
+    int k = 0
+    float before = 0.0 sub 1000000000.0
+    while [k lt m.props[p].count] [
+        float exact = m.props[p].keys[k].t mul by
+        # On a whole frame where there is room for it.
+        float t = whole exact
+        if [t le before] [ t = exact ]
+        before = t
+        m.props[p].keys[k].t = t
+        int d = 0
+        while [d lt 4] [
+            m.props[p].keys[k].in_speed[d] = m.props[p].keys[k].in_speed[d] div by
+            m.props[p].keys[k].out_speed[d] = m.props[p].keys[k].out_speed[d] div by
+            d = d add 1
+        ]
+        k = k add 1
+    ]
+    = 0
+]
+
+# A position as one property, or as one for each direction.
+pub fn split_position [int l, bool apart] int [
+    int p = m.prop l, [nobody []], 'position'
+    if [p lt 0 or m.layers[l].separate eq apart] [ = 0 ]
+    arr int 3 each = [0, 0, 0]
+    each[0] = m.prop l, [nobody []], 'position_x'
+    each[1] = m.prop l, [nobody []], 'position_y'
+    each[2] = m.prop l, [nobody []], 'position_z'
+    float t = s.now l
+    int d = 0
+    if [apart] [
+        while [d lt 3] [
+            int q = each[d]
+            m.clear_keys q, t
+            m.props[q].v[0] = m.props[p].v[d]
+            int k = 0
+            while [k lt m.props[p].count] [
+                int j = m.add_key q, m.props[p].keys[k].t
+                m.props[q].keys[j].v[0] = m.props[p].keys[k].v[d]
+                m.props[q].keys[j].in_kind = m.props[p].keys[k].in_kind
+                m.props[q].keys[j].out_kind = m.props[p].keys[k].out_kind
+                m.props[q].keys[j].in_ease = m.props[p].keys[k].in_ease
+                m.props[q].keys[j].out_ease = m.props[p].keys[k].out_ease
+                m.props[q].keys[j].in_speed[0] = m.props[p].keys[k].in_speed[d]
+                m.props[q].keys[j].out_speed[0] = m.props[p].keys[k].out_speed[d]
+                k = k add 1
+            ]
+            d = d add 1
+        ]
+        m.layers[l].separate = true
+        = 1
+    ]
+    m.clear_keys p, t
+    m.set_expr p, null, false
+    arr float 3 v = [0.0, 0.0, 0.0]
+    while [d lt 3] [
+        m.sample each[d], t
+        m.props[p].v[d] = m.r0
+        d = d add 1
+    ]
+    d = 0
+    while [d lt 3] [
+        int k = 0
+        while [k lt m.props[each[d]].count] [
+            float when = m.props[each[d]].keys[k].t
+            if [m.key_at p, when lt 0] [
+                int e = 0
+                while [e lt 3] [
+                    m.sample each[e], when
+                    v[e] = m.r0
+                    e = e add 1
+                ]
+                int j = m.add_key p, when
+                m.props[p].keys[j].v[0] = v[0]
+                m.props[p].keys[j].v[1] = v[1]
+                m.props[p].keys[j].v[2] = v[2]
+                if [m.props[each[d]].keys[k].in_kind eq m.k_bezier] [ m.ease_key p, j, true, false ]
+                if [m.props[each[d]].keys[k].out_kind eq m.k_bezier] [ m.ease_key p, j, false, true ]
+            ]
+            k = k add 1
+        ]
+        d = d add 1
+    ]
+    m.layers[l].separate = false
+    = 1
+]
+
+# A mask over what the layer shows, or an ellipse inside of it. The caller
+# says `done`.
+pub fn add_mask [int l, bool round] int [
+    if [not content l] [
+        x0 = 0.0
+        y0 = 0.0
+        x1 = m.layer_w l
+        y1 = m.layer_h l
+    ]
+    if [x1 le x0] [ x1 = x0 add 200.0 ]
+    if [y1 le y0] [ y1 = y0 add 200.0 ]
+    int part = m.new_part l, [cat.find_entry cat.in_mask, 'mask']
+    int path = m.props[m.prop l, part, 'path'].path
+    m.size_path path, 4
+    m.paths[path].closed = true
+    if [not round] [
+        m.set_point path, 0, x0, y0, 0.0, 0.0, 0.0, 0.0
+        m.set_point path, 1, x1, y0, 0.0, 0.0, 0.0, 0.0
+        m.set_point path, 2, x1, y1, 0.0, 0.0, 0.0, 0.0
+        m.set_point path, 3, x0, y1, 0.0, 0.0, 0.0, 0.0
+        = part
+    ]
+    float cx = [x0 add x1] div 2.0
+    float cy = [y0 add y1] div 2.0
+    float a = [x1 sub x0] div 2.0 mul 0.5522847
+    float b = [y1 sub y0] div 2.0 mul 0.5522847
+    m.set_point path, 0, cx, y0, [0.0 sub a], 0.0, a, 0.0
+    m.set_point path, 1, x1, cy, 0.0, [0.0 sub b], 0.0, b
+    m.set_point path, 2, cx, y1, a, 0.0, [0.0 sub a], 0.0
+    m.set_point path, 3, x0, cy, 0.0, b, 0.0, [0.0 sub b]
+    = part
+]
+
+# A mask that text follows is only its path: it no longer hides what is outside.
+pub fn stop_cutting [int l, int number] int [
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        i = i add 1
+        if [[m.part_space part] ne cat.in_mask] [ continue ]
+        number = number sub 1
+        if [number ne 0] [ continue ]
+        int p = m.prop l, part, 'mode'
+        if [m.props[p].count eq 0 and m.props[p].v[0] eq 1.0] [ m.set_one p, 0.0, 0.0 ]
+        = 1
+    ]
+    = 0
+]
+# The picked text on a path: that of its first mask, or a new arc under it.
+pub fn text_on_path [] int [
+    int l = s.picked_layer 0
+    if [l lt 0] [ = 0 ]
+    if [m.layers[l].kind ne m.l_text] [
+        s.say 'Select a text first.', true
+        = 0
+    ]
+    int part = 0 sub 1
+    int i = 0
+    while [i lt m.layers[l].parts and part lt 0] [
+        if [[m.part_space m.layers[l].part[i]] eq cat.in_mask] [ part = m.layers[l].part[i] ]
+        i = i add 1
+    ]
+    if [part lt 0] [
+        if [not content l] [ = 0 ]
+        # As wide as the words, and a fourth of that high.
+        float room = [x1 sub x0] div 20.0
+        float a = x0 sub room
+        float b = x1 add room
+        float rise = [b sub a] div 4.0
+        part = m.new_part l, [cat.find_entry cat.in_mask, 'mask']
+        int path = m.props[m.prop l, part, 'path'].path
+        m.size_path path, 3
+        m.paths[path].closed = false
+        float reach = [b sub a] div 5.0
+        float mid = [a add b] div 2.0
+        m.set_point path, 0, a, rise, 0.0, 0.0, [reach div 2.0], [0.0 sub [reach mul 0.8]]
+        m.set_point path, 1, mid, 0.0, [0.0 sub reach], 0.0, reach, 0.0
+        m.set_point path, 2, b, rise, [0.0 sub [reach div 2.0]], [0.0 sub [reach mul 0.8]], 0.0, 0.0
+    ]
+    m.set_one [m.prop l, [0 sub 1], 'along'], 0.0, 1.0
+    stop_cutting l, 1
+    s.clear_rows []
+    m.parts[part].picked = true
+    = s.done 'Text on a path', 0
+]
+
+# Gives a layer another parent (-1 for none) and changes its own place, turn
+# and size so that it stays where it is at the current time. The caller makes
+# the step to undo.
+pub fn give_parent [int l, int parent] int [
+    if [m.layers[l].parent eq parent] [ = 0 ]
+    if [parent ge 0] [
+        if [not m.parent_allowed l, parent] [
+            s.say 'That layer already follows this one.', true
+            = 0
+        ]
+    ]
+    = stay_with l, parent
+]
+
+# The way from the old parent's space to the new one's.
+arr float 12 way = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+
+fn stay_with [int l, int parent] int [
+    float t = s.playhead mul 1.0
+    run.place l, t
+    arr float 12 world = run.world_m
+    run.above l, t
+    arr float 12 old = run.world_m
+    m.layers[l].parent = parent
+    run.above l, t
+    # A parent without size leaves nothing to work with.
+    if [not run.turn_back []] [ = 0 ]
+    arr float 12 back = run.world_m
+    bool deep = m.layers[l].three
+    arr float 12 own = way
+    int row = 0
+    while [row lt 12] [
+        int k = 0
+        while [k lt 4] [
+            way[row add k] = [back[row] mul old[k]] add [back[row add 1] mul old[k add 4]] add [back[row add 2] mul old[k add 8]]
+            own[row add k] = [back[row] mul world[k]] add [back[row add 1] mul world[k add 4]] add [back[row add 2] mul world[k add 8]]
+            k = k add 1
+        ]
+        way[row add 3] = way[row add 3] add back[row add 3]
+        row = row add 4
+    ]
+    if [m.layers[l].separate] [ move_apart l, deep ]
+    else [ carry_over [m.prop l, nobody [], 'position'], deep ]
+
+    # The turn and the size it needs now.
+    int scale = m.prop l, nobody [], 'scale'
+    float time = s.now l
+    if [not deep] [
+        own[2] = 0.0
+        own[6] = 0.0
+        own[8] = 0.0
+        own[9] = 0.0
+        own[10] = 1.0
+    ]
+    if [deep] [
+        # The orientation stays, the rotations do the rest.
+        run.world_m = own
+        run.face l, [m.to_layer l, s.playhead], -1.0
+        own = run.world_m
+    ]
+    value.at scale, time
+    float wx = value.r0 div 100.0
+    float wy = value.r1 div 100.0
+    float wz = value.r2 div 100.0
+    float sx = sqrt [[own[0] mul own[0]] add [own[4] mul own[4]] add [own[8] mul own[8]]]
+    float sy = sqrt [[own[1] mul own[1]] add [own[5] mul own[5]] add [own[9] mul own[9]]]
+    float sz = sqrt [[own[2] mul own[2]] add [own[6] mul own[6]] add [own[10] mul own[10]]]
+    float least = 0.000000001
+    if [sx lt least or sy lt least or sz lt least] [ = 0 ]
+    # Mirrored stays mirrored, and a mirrored parent turns it over once more.
+    float side = [own[0] mul [[own[5] mul own[10]] sub [own[6] mul own[9]]]] sub [own[1] mul [[own[4] mul own[10]] sub [own[6] mul own[8]]]] add [own[2] mul [[own[4] mul own[9]] sub [own[5] mul own[8]]]]
+    if [wx lt 0.0] [
+        sx = 0.0 sub sx
+        side = 0.0 sub side
+    ]
+    if [wy lt 0.0] [
+        sy = 0.0 sub sy
+        side = 0.0 sub side
+    ]
+    if [deep and wz lt 0.0] [
+        sz = 0.0 sub sz
+        side = 0.0 sub side
+    ]
+    if [side lt 0.0] [ sx = 0.0 sub sx ]
+    float degree = 57.29577951308232
+    if [deep] [
+        float lean = own[2] div sz
+        if [lean gt 1.0] [ lean = 1.0 ]
+        if [lean lt [0.0 sub 1.0]] [ lean = 0.0 sub 1.0 ]
+        turn_to l, 'rotation_y', [degree mul [asin lean]]
+        turn_to l, 'rotation_x', [degree mul [atan2 [0.0 sub [own[6] div sz]], [own[10] div sz]]]
+        turn_to l, 'rotation', [degree mul [atan2 [0.0 sub [own[1] div sy]], [own[0] div sx]]]
+    ] else [ turn_to l, 'rotation', [degree mul [atan2 [own[4] div sx], [own[0] div sx]]] ]
+    if [[m.looks_on m.layers[l].kind]] [ = 0 ]
+    float kx = 1.0
+    float ky = 1.0
+    float kz = 1.0
+    if [wx ne 0.0] [ kx = clean [sx div wx] ]
+    if [wy ne 0.0] [ ky = clean [sy div wy] ]
+    if [deep and wz ne 0.0] [ kz = clean [sz div wz] ]
+    if [kx eq 1.0 and ky eq 1.0 and kz eq 1.0] [ = 0 ]
+    = grow_all scale, kx, ky, kz
+]
+
+# Without the dust that calculating leaves.
+fn clean [float x] float [ = [floor [[x mul 100000000.0] add 0.5]] div 100000000.0 ]
+
+float gone_x = 0.0
+float gone_y = 0.0
+float gone_z = 0.0
+fn through [float x, float y, float z, float one] int [
+    gone_x = clean [[way[0] mul x] add [way[1] mul y] add [way[2] mul z] add [way[3] mul one]]
+    gone_y = clean [[way[4] mul x] add [way[5] mul y] add [way[6] mul z] add [way[7] mul one]]
+    gone_z = clean [[way[8] mul x] add [way[9] mul y] add [way[10] mul z] add [way[11] mul one]]
+    = 0
+]
+
+# A position with all its keyframes goes into the other space.
+fn carry_over [int p, bool deep] int [
+    float z = m.props[p].v[2]
+    through m.props[p].v[0], m.props[p].v[1], z, 1.0
+    m.props[p].v[0] = gone_x
+    m.props[p].v[1] = gone_y
+    if [deep] [ m.props[p].v[2] = gone_z ]
+    int i = 0
+    while [i lt m.props[p].count] [
+        z = m.props[p].keys[i].v[2]
+        through m.props[p].keys[i].v[0], m.props[p].keys[i].v[1], z, 1.0
+        m.props[p].keys[i].v[0] = gone_x
+        m.props[p].keys[i].v[1] = gone_y
+        if [deep] [ m.props[p].keys[i].v[2] = gone_z ]
+        through m.props[p].keys[i].tan_in[0], m.props[p].keys[i].tan_in[1], m.props[p].keys[i].tan_in[2], 0.0
+        m.props[p].keys[i].tan_in[0] = gone_x
+        m.props[p].keys[i].tan_in[1] = gone_y
+        if [deep] [ m.props[p].keys[i].tan_in[2] = gone_z ]
+        through m.props[p].keys[i].tan_out[0], m.props[p].keys[i].tan_out[1], m.props[p].keys[i].tan_out[2], 0.0
+        m.props[p].keys[i].tan_out[0] = gone_x
+        m.props[p].keys[i].tan_out[1] = gone_y
+        if [deep] [ m.props[p].keys[i].tan_out[2] = gone_z ]
+        through m.props[p].keys[i].in_speed[0], m.props[p].keys[i].in_speed[1], m.props[p].keys[i].in_speed[2], 0.0
+        m.props[p].keys[i].in_speed[0] = gone_x
+        m.props[p].keys[i].in_speed[1] = gone_y
+        if [deep] [ m.props[p].keys[i].in_speed[2] = gone_z ]
+        through m.props[p].keys[i].out_speed[0], m.props[p].keys[i].out_speed[1], m.props[p].keys[i].out_speed[2], 0.0
+        m.props[p].keys[i].out_speed[0] = gone_x
+        m.props[p].keys[i].out_speed[1] = gone_y
+        if [deep] [ m.props[p].keys[i].out_speed[2] = gone_z ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# X and Y with keyframes of their own can only be moved along.
+fn move_apart [int l, bool deep] int [
+    float t = s.now l
+    int px = m.prop l, nobody [], 'position_x'
+    int py = m.prop l, nobody [], 'position_y'
+    int pz = m.prop l, nobody [], 'position_z'
+    float x = value.num px, t
+    float y = value.num py, t
+    float z = value.num pz, t
+    through x, y, z, 1.0
+    shift_values px, [gone_x sub x], 0.0
+    shift_values py, [gone_y sub y], 0.0
+    if [deep] [ shift_values pz, [gone_z sub z], 0.0 ]
+    = 0
+]
+
+# Turns the shorter way round, and a layer that has turned often stays so.
+fn turn_to [int l, str key, float want] int [
+    int p = m.prop l, nobody [], key
+    float by = want sub [value.num p, [s.now l]]
+    by = clean [by sub [360.0 mul [floor [[by div 360.0] add 0.5]]]]
+    if [by eq 0.0] [ = 0 ]
+    = shift_values p, by, 0.0
+]
+
+fn grow_all [int p, float x, float y, float z] int [
+    arr float 3 by = [x, y, z]
+    int d = 0
+    while [d lt 3] [
+        m.props[p].v[d] = m.props[p].v[d] mul by[d]
+        int i = 0
+        while [i lt m.props[p].count] [
+            m.props[p].keys[i].v[d] = m.props[p].keys[i].v[d] mul by[d]
+            m.props[p].keys[i].in_speed[d] = m.props[p].keys[i].in_speed[d] mul by[d]
+            m.props[p].keys[i].out_speed[d] = m.props[p].keys[i].out_speed[d] mul by[d]
+            i = i add 1
+        ]
+        d = d add 1
+    ]
+    = 0
+]
+
+# Styles of a text, which are counted in letters.
+
+# The style for the letters from `from` up to before `to`, a new one when no
+# style has just these.
+pub fn style_letters [int l, int from, int to] int [
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        i = i add 1
+        if [[m.part_space part] ne cat.in_style] [ continue ]
+        if [m.props[m.prop l, part, 'from'].v[0] eq from add 1.0 and m.props[m.prop l, part, 'to'].v[0] eq to mul 1.0] [ = part ]
+    ]
+    int part = m.new_part l, [cat.find_entry cat.in_style, 'style']
+    m.set_one [m.prop l, part, 'from'], 0.0, [from add 1.0]
+    m.set_one [m.prop l, part, 'to'], 0.0, [to mul 1.0]
+    = part
+]
+
+# When letters come or go, styles stay with theirs. New letters look like the
+# one before them, or like the first of those they are put in place of.
+pub fn move_styles [int l, str before, str after] int [
+    bool any = false
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        if [[m.part_space m.layers[l].part[i]] eq cat.in_style] [ any = true ]
+        i = i add 1
+    ]
+    if [not any or [str.eq before, after]] [ = 0 ]
+    int n = str.len before
+    int k = str.len after
+    int same = 0
+    while [same lt n and same lt k] [
+        if [[str.at before, same] ne [str.at after, same]] [ break ]
+        same = same add 1
+    ]
+    while [same gt 0 and same lt n] [
+        if [[[str.at before, same] band 192] ne 128] [ break ]
+        same = same sub 1
+    ]
+    int rest = 0
+    while [rest lt n sub same and rest lt k sub same] [
+        if [[str.at before, [n sub rest sub 1]] ne [str.at after, [k sub rest sub 1]]] [ break ]
+        rest = rest add 1
+    ]
+    while [rest gt 0] [
+        if [[[str.at before, [n sub rest]] band 192] ne 128] [ break ]
+        rest = rest sub 1
+    ]
+    int at = type.letters_before before, same
+    int gone = type.letters_before before, [n sub rest] sub at
+    int came = type.letters_before after, [k sub rest] sub at
+    i = m.layers[l].parts sub 1
+    while [i ge 0] [
+        int part = m.layers[l].part[i]
+        i = i sub 1
+        if [[m.part_space part] ne cat.in_style] [ continue ]
+        int p = m.prop l, part, 'from'
+        int q = m.prop l, part, 'to'
+        if [m.props[p].count gt 0 or m.props[q].count gt 0 or m.props[p].expr_on or m.props[q].expr_on] [ continue ]
+        int from = m.high 0, [[m.props[p].v[0] sub 1.0] as int]
+        int to = m.props[q].v[0] as int
+        int a = from
+        int b = to
+        if [from ge at add gone and [from gt 0 or gone gt 0] and not [from eq at and gone gt 0]] [ a = from add came sub gone ]
+        else [ if [from gt at] [ a = at add came ] ]
+        if [to ge at add gone and to gt 0] [ b = to add came sub gone ]
+        else [ if [to gt at] [ b = at add came ] ]
+        if [b le a] [ m.free_part part ]
+        else [
+            m.set_one p, 0.0, [a add 1.0]
+            m.set_one q, 0.0, [b mul 1.0]
+        ]
+    ]
+    = 1
+]

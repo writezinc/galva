@@ -1,0 +1,460 @@
+# The value of a property as controls in a row of the timeline, and the small
+# windows that open from there: a keyframe, a text.
+use 'rve' as rve
+use './catalog.zn' as cat
+use './model.zn' as m
+use './value.zn' as value
+use './session.zn' as s
+use './kit.zn' as kit
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './timeline_view.zn' as tv
+use './timeline_rows.zn' as rows
+
+int panel_id = 52
+
+# 'Blur radius' as 'blur radius', to go after another word.
+pub fn small [str words] str [
+    if [[str.len words] lt 2] [ = words ]
+    int c = str.at words, 0
+    int next = str.at words, 1
+    if [c lt 65 or c gt 90 or next lt 97] [ = words ]
+    str first = kit.temp [str.chr [c add 32]]
+    str rest = kit.temp [str.slice words, 1, [str.len words]]
+    = kit.join first, rest
+]
+
+# The numbers a control shows, and after it what they are now.
+pub float v0 = 0.0
+pub float v1 = 0.0
+pub float v2 = 0.0
+pub float v3 = 0.0
+bool touched = false
+bool is_over = false
+
+fn note [] int [
+    if [kit.changed] [ touched = true ]
+    if [kit.settled] [ is_over = true ]
+    = 0
+]
+
+# Scales whose numbers change by themselves; all others keep their proportion.
+ptr int loose = null
+int loose_count = 0
+fn is_loose [int p] int [
+    int i = 0
+    while [i lt loose_count] [
+        if [loose[i] eq p] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+fn set_loose [int p] int [
+    if [not loose] [ loose = sys.alloc 256 ]
+    int i = is_loose p
+    if [i ge 0] [
+        loose_count = loose_count sub 1
+        loose[i] = loose[loose_count]
+        = 0
+    ]
+    if [loose_count eq 256] [ loose_count = 0 ]
+    loose[loose_count] = p
+    loose_count = loose_count add 1
+    = 1
+]
+# The proportion when the drag began, so it survives a zero on the way.
+float side1 = 1.0
+float side2 = 1.0
+
+fn one_number [int id, int param, float x, float y, float w, float now, str unit] float [
+    float next = kit.number id, x, y, w, now, cat.params[param].lo, cat.params[param].hi, cat.params[param].step, unit
+    note []
+    = next
+]
+
+fn scale_numbers [int p, int id, float x, float y, float w, int dims] int [
+    int param = m.props[p].param
+    bool tied = is_loose p lt 0
+    str chain = icons.link
+    str hint = 'Keeps its proportions'
+    if [not tied] [
+        chain = icons.unlink
+        hint = 'Each side by itself'
+    ]
+    if [kit.switch_icon [kit.id id, 9], x, [y add 2.0], 18.0, chain, tied, hint] [ set_loose p ]
+    float each = tv.least 66.0, [[w sub 20.0] div dims]
+    x = x add 20.0
+    float a = v0
+    float b = v1
+    float c = v2
+    float na = one_number [kit.id id, 0], param, x, y, each, a, '%'
+    if [kit.began] [ start_sides a, b, c ]
+    if [na ne a and tied] [
+        b = na mul side1
+        c = na mul side2
+    ]
+    float nb = one_number [kit.id id, 1], param, [x add each], y, each, b, '%'
+    if [kit.began] [ start_sides b, a, c ]
+    if [nb ne b and tied] [
+        na = nb mul side1
+        c = nb mul side2
+    ]
+    if [dims gt 2] [
+        float nc = one_number [kit.id id, 2], param, [x add each add each], y, each, c, '%'
+        if [kit.began] [ start_sides c, a, b ]
+        if [nc ne c and tied] [
+            na = nc mul side1
+            nb = nc mul side2
+        ]
+        c = nc
+    ]
+    v0 = na
+    v1 = nb
+    v2 = c
+    = 0
+]
+fn start_sides [float of, float one, float two] int [
+    side1 = 1.0
+    side2 = 1.0
+    if [of ne 0.0] [
+        side1 = one div of
+        side2 = two div of
+    ]
+    = 0
+]
+
+# The names of all other layers of the composition, 'None' first, and which one
+# of them is `now`.
+str names = ''
+bool names_owned = false
+int names_revision = 0
+int names_comp = 0
+int names_for = 0
+fn layer_names [int l] str [
+    if [names_owned and names_revision eq m.revision and names_comp eq m.layers[l].comp and names_for eq l] [ = names ]
+    int c = m.layers[l].comp
+    str text = m.own 'None'
+    int i = 0
+    while [i lt m.comps[c].count] [
+        int other = m.comps[c].order[i]
+        if [other ne l] [
+            str line = str.concat '
+', m.layers[other].name
+            str next = str.concat text, line
+            sys.free line
+            sys.free text
+            text = next
+        ]
+        i = i add 1
+    ]
+    if [names_owned] [ sys.free names ]
+    names = text
+    names_owned = true
+    names_revision = m.revision
+    names_comp = c
+    names_for = l
+    = names
+]
+
+# The controls for v0 to v3. True while they change something.
+pub fn controls [int p, int id, float x, float y, float w] bool [
+    touched = false
+    is_over = false
+    int param = m.props[p].param
+    int kind = m.kind_of p
+    int dims = m.dims_of p
+    int l = m.props[p].layer
+    str unit = cat.params[param].list
+    if [str.eq unit, 'px'] [ unit = '' ]
+    if [kind eq cat.t_scale] [
+        if [dims eq 3 and not m.layers[l].three] [ dims = 2 ]
+        scale_numbers p, id, x, y, w, dims
+    ]
+    if [kind eq cat.t_point] [
+        if [dims eq 3 and not m.layers[l].three] [ dims = 2 ]
+        float each = tv.least 72.0, [w div dims]
+        v0 = one_number [kit.id id, 0], param, x, y, each, v0, ''
+        v1 = one_number [kit.id id, 1], param, [x add each], y, each, v1, ''
+        if [dims eq 3] [ v2 = one_number [kit.id id, 2], param, [x add each add each], y, each, v2, '' ]
+    ]
+    if [kind eq cat.t_number or kind eq cat.t_percent or kind eq cat.t_angle] [
+        v0 = one_number [kit.id id, 0], param, x, y, [tv.least 84.0, w], v0, unit
+    ]
+    if [kind eq cat.t_toggle] [
+        bool on = kit.switch [kit.id id, 0], [x add 6.0], y, [v0 ne 0.0]
+        note []
+        v0 = on as int
+    ]
+    if [kind eq cat.t_choice] [
+        v0 = kit.choice [kit.id id, 0], x, y, [tv.least 148.0, w], [v0 as int], cat.params[param].list
+        note []
+    ]
+    if [kind eq cat.t_color] [
+        if [kit.color [kit.id id, 0], x, y, [tv.least 104.0, w], v0, v1, v2, v3] [
+            v0 = kit.red
+            v1 = kit.green
+            v2 = kit.blue
+            v3 = kit.alpha
+        ]
+        note []
+    ]
+    if [kind eq cat.t_layer] [
+        int c = m.layers[l].comp
+        int now = 0
+        int n = 0
+        int i = 0
+        while [i lt m.comps[c].count] [
+            if [m.comps[c].order[i] ne l] [
+                n = n add 1
+                if [m.comps[c].order[i] eq [v0 as int]] [ now = n ]
+            ]
+            i = i add 1
+        ]
+        int next = kit.choice [kit.id id, 0], x, y, [tv.least 148.0, w], now, [layer_names l]
+        note []
+        if [touched] [
+            v0 = 0.0 sub 1.0
+            n = 0
+            i = 0
+            while [i lt m.comps[c].count] [
+                if [m.comps[c].order[i] ne l] [
+                    n = n add 1
+                    if [n eq next] [ v0 = m.comps[c].order[i] ]
+                ]
+                i = i add 1
+            ]
+        ]
+    ]
+    = touched
+]
+
+fn first_line [str words] str [
+    if [not words] [ = '' ]
+    int i = 0
+    int n = str.len words
+    while [i lt n and i lt 60] [
+        if [[str.at words, i] eq 10] [ break ]
+        i = i add 1
+    ]
+    # Not in the middle of a letter of several bytes.
+    while [i gt 0 and i lt n] [
+        if [[[str.at words, i] band 192] ne 128] [ break ]
+        i = i sub 1
+    ]
+    = kit.temp [str.slice words, 0, i]
+]
+
+fn count_points [int path] int [
+    if [path lt 0 or path ge m.path_count] [ = 0 ]
+    = m.paths[path].n
+]
+
+# A property at the playhead, in a row of the timeline.
+pub fn row [int p, float x, float y, float w, float h] int [
+    int l = m.props[p].layer
+    int kind = m.kind_of p
+    float tall = kit.tall
+    kit.tall = 22.0
+    kit.bare = true
+    bool was_off = kit.off
+    if [m.layers[l].locked] [ kit.off = true ]
+    if [m.props[p].expr_on] [ kit.off = true ]
+    y = y add [[h sub 22.0] div 2.0]
+    value.at p, [s.now l]
+    int id = 100000 add p
+    if [kind eq cat.t_text or kind eq cat.t_font or kind eq cat.t_path] [
+        str shown = ''
+        if [kind eq cat.t_path] [
+            shown = kit.join [kit.temp [int.str [count_points value.path_slot]]], ' points'
+        ] else [ shown = first_line value.words ]
+        float wide = tv.least w, [[kit.width shown, theme.small, 400] add 14.0]
+        bool hot = kit.over x, y, wide, 22.0
+        if [hot and not kit.off] [ kit.box x, y, wide, 22.0, [theme.round 22.0], theme.s3 ]
+        kit.words [x add 6.0], y, [wide sub 8.0], 22.0, shown, theme.small, 400, theme.tx, 0
+        if [kit.click [kit.id id, 0], x, y, wide, 22.0 and not kit.off] [
+            s.focus = p
+            if [kind eq cat.t_text] [ open_text p, x, y, wide, 22.0 ]
+        ]
+    ] else [
+        v0 = value.r0
+        v1 = value.r1
+        v2 = value.r2
+        v3 = value.r3
+        controls p, id, x, y, w
+        if [kit.off] [
+            touched = false
+            is_over = false
+        ]
+        if [touched] [
+            s.focus = p
+            s.edit p, v0, v1, v2, v3
+        ]
+        if [is_over] [ s.done [kit.join 'Change ', [small [m.label_of p]]], [p add 1] ]
+    ]
+    kit.off = was_off
+    kit.bare = false
+    kit.tall = tall
+    = 0
+]
+
+# Small windows. They are painted by `windows`, after everything else.
+
+int text_prop = 0
+int key_prop = 0
+float key_time = 0.0
+int which = 0
+
+pub fn open_text [int p, float x, float y, float w, float h] int [
+    text_prop = p
+    which = 1
+    kit.focus_on [kit.id panel_id, 11]
+    = kit.popover_open [kit.id panel_id, 10], x, y, w, h
+]
+pub fn open_key [int p, int k, float x, float y] int [
+    key_prop = p
+    key_time = m.props[p].keys[k].t
+    which = 2
+    = kit.popover_open [kit.id panel_id, 20], [x sub 6.0], [y sub 6.0], 12.0, 12.0
+]
+
+fn text_window [] int [
+    if [not kit.popover [kit.id panel_id, 10], 320.0, 170.0] [ = 0 ]
+    int p = text_prop
+    if [p ge m.prop_count] [ = kit.popover_end [] ]
+    if [not m.props[p].used] [ = kit.popover_end [] ]
+    value.at p, [s.now m.props[p].layer]
+    if [kit.area [kit.id panel_id, 11], kit.in_x, kit.in_y, kit.in_w, kit.in_h, value.words, 'Text'] [ s.edit_words p, kit.text ]
+    if [kit.settled] [ s.done 'Change text', [p add 1] ]
+    = kit.popover_end []
+]
+
+fn line [float y, str name] int [
+    kit.label kit.in_x, y, 78.0, name
+    = 0
+]
+
+fn key_window [] int [
+    int p = key_prop
+    bool there = p lt m.prop_count
+    if [there] [ there = m.props[p].used ]
+    int k = 0 sub 1
+    if [there] [ k = m.key_at p, key_time ]
+    if [k lt 0] [ = kit.popover_close [kit.id panel_id, 20] ]
+    int l = m.props[p].layer
+    int kind = m.kind_of p
+    bool blends = cat.blends kind
+    bool in_bent = m.props[p].keys[k].in_kind eq m.k_bezier and k gt 0
+    bool out_bent = m.props[p].keys[k].out_kind eq m.k_bezier and k lt [m.props[p].count sub 1]
+    float high = 30.0 add 32.0
+    if [kind ne cat.t_path] [ high = high add 32.0 ]
+    if [blends and in_bent] [ high = high add 32.0 ]
+    if [blends and out_bent] [ high = high add 32.0 ]
+    if [not kit.popover [kit.id panel_id, 20], 324.0, high] [ = 0 ]
+    float x = kit.in_x add 82.0
+    float y = kit.in_y
+    float w = kit.in_w sub 82.0
+    kit.words kit.in_x, y, kit.in_w, 22.0, [m.label_of p], theme.text, 600, theme.tx, 0
+    y = y add 30.0
+    line y, 'Time'
+    float now = m.to_comp l, m.props[p].keys[k].t
+    float to = kit.time_field [kit.id panel_id, 21], x, y, 104.0, now, [tv.fps []]
+    if [kit.changed and to ge 0.0] [
+        k = m.move_key p, k, [m.to_layer l, [tv.round to]]
+        key_time = m.props[p].keys[k].t
+        s.live []
+    ]
+    if [kit.settled] [ s.done 'Move keyframe', [p add 1] ]
+    y = y add 32.0
+    if [kind eq cat.t_text or kind eq cat.t_font] [
+        line y, 'Text'
+        if [kit.field [kit.id panel_id, 22], x, y, w, m.props[p].keys[k].words, ''] [
+            m.set_words p, key_time, kit.text
+            s.live []
+        ]
+        if [kit.settled] [ s.done 'Change keyframe', [p add 1] ]
+        y = y add 32.0
+    ] else [
+        if [kind ne cat.t_path] [
+            line y, 'Value'
+            v0 = m.props[p].keys[k].v[0]
+            v1 = m.props[p].keys[k].v[1]
+            v2 = m.props[p].keys[k].v[2]
+            v3 = m.props[p].keys[k].v[3]
+            controls p, [kit.id panel_id, 23], x, y, w
+            if [touched] [
+                m.props[p].keys[k].v[0] = v0
+                m.props[p].keys[k].v[1] = v1
+                m.props[p].keys[k].v[2] = v2
+                m.props[p].keys[k].v[3] = v3
+                s.live []
+            ]
+            if [is_over] [ s.done 'Change keyframe', [p add 1] ]
+            y = y add 32.0
+        ]
+    ]
+    if [blends and in_bent] [
+        line y, 'Ease in'
+        float e = kit.number [kit.id panel_id, 24], x, y, 76.0, [m.props[p].keys[k].in_ease mul 100.0], 0.1, 100.0, 0.5, '%'
+        if [kit.changed] [
+            m.props[p].keys[k].in_ease = e div 100.0
+            s.live []
+        ]
+        if [kit.settled] [ s.done 'Change easing', [p add 1] ]
+        speed_field p, k, true, [x add 84.0], y
+        y = y add 32.0
+    ]
+    if [blends and out_bent] [
+        line y, 'Ease out'
+        float e = kit.number [kit.id panel_id, 25], x, y, 76.0, [m.props[p].keys[k].out_ease mul 100.0], 0.1, 100.0, 0.5, '%'
+        if [kit.changed] [
+            m.props[p].keys[k].out_ease = e div 100.0
+            s.live []
+        ]
+        if [kit.settled] [ s.done 'Change easing', [p add 1] ]
+        speed_field p, k, false, [x add 84.0], y
+    ]
+    = kit.popover_end []
+]
+
+# Speeds are kept for one frame and shown for one second.
+fn speed_field [int p, int k, bool arriving, float x, float y] int [
+    float fps = tv.fps []
+    float now = m.props[p].keys[k].out_speed[0]
+    int id = 27
+    if [arriving] [
+        now = m.props[p].keys[k].in_speed[0]
+        id = 26
+    ]
+    float next = kit.number [kit.id panel_id, id], x, y, 100.0, [now mul fps], [0.0 sub 1000000.0], 1000000.0, 1.0, ' /s'
+    if [kit.changed] [
+        int d = 0
+        while [d lt 4] [
+            float change = [next div fps] sub now
+            if [d eq 0 or now ne 0.0] [
+                float part = 1.0
+                if [d gt 0] [
+                    part = m.props[p].keys[k].out_speed[d] div now
+                    if [arriving] [ part = m.props[p].keys[k].in_speed[d] div now ]
+                ]
+                if [arriving] [ m.props[p].keys[k].in_speed[d] = m.props[p].keys[k].in_speed[d] add [change mul part] ]
+                else [ m.props[p].keys[k].out_speed[d] = m.props[p].keys[k].out_speed[d] add [change mul part] ]
+            ]
+            d = d add 1
+        ]
+        s.live []
+    ]
+    if [kit.settled] [ s.done 'Change easing', [p add 1] ]
+    = 0
+]
+
+pub fn windows [] int [
+    if [which eq 1] [
+        text_window []
+        if [not kit.popover_shown [kit.id panel_id, 10]] [ which = 0 ]
+    ]
+    if [which eq 2] [
+        key_window []
+        if [not kit.popover_shown [kit.id panel_id, 20]] [ which = 0 ]
+    ]
+    = 0
+]

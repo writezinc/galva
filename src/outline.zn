@@ -1,0 +1,2520 @@
+# Outlines: paths made of bezier curves, the shapes they start as, everything
+# that can distort them, and joining several into one. No pixels here.
+#
+# A matrix is six numbers a, b, c, d, e, f in the order Cairo has them:
+# X = a x + c y + e and Y = b x + d y + f.
+link 'm'
+extern fn sqrt [float x] float
+extern fn floor [float x] float
+extern fn sin [float x] float
+extern fn cos [float x] float
+extern fn atan2 [float y, float x] float
+
+pub float pi = 3.141592653589793
+# Where the handles of a quarter circle end.
+float quarter = 0.5522847498
+
+# Contours one after another. Points have six numbers, like in the model: x, y,
+# then the incoming and the outgoing handle relative to the point.
+pub struct Shape [
+    pub int n
+    pub int room
+    pub ptr float d
+    pub int count
+    pub int parts
+    pub ptr int first
+    pub ptr bool closed
+]
+
+pub fn least [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+pub fn most [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+pub fn size_of [float x] float [
+    if [x lt 0.0] [ = 0.0 sub x ]
+    = x
+]
+pub fn within [float x, float lo, float hi] float [
+    if [not [x gt lo]] [ = lo ]
+    if [x gt hi] [ = hi ]
+    = x
+]
+pub fn length [float x, float y] float [ = sqrt [x mul x add [y mul y]] ]
+fn radians [float degrees] float [ = degrees mul pi div 180.0 ]
+
+pub fn make [] ptr Shape [
+    ptr Shape s = sys.alloc 1
+    s.n = 0
+    s.room = 64
+    s.d = sys.alloc 384
+    s.count = 0
+    s.parts = 8
+    s.first = sys.alloc 9
+    s.closed = sys.alloc 9
+    s.first[0] = 0
+    = s
+]
+
+pub fn clear [ptr Shape s] int [
+    s.n = 0
+    s.count = 0
+    s.first[0] = 0
+    = 0
+]
+
+# Starts a contour; `point` adds to it.
+pub fn begin [ptr Shape s, bool closed] int [
+    if [s.count eq s.parts] [
+        s.parts = s.parts mul 2
+        s.first = sys.realloc s.first, [s.parts add 1]
+        s.closed = sys.realloc s.closed, [s.parts add 1]
+    ]
+    s.first[s.count] = s.n
+    s.closed[s.count] = closed
+    s.count = s.count add 1
+    s.first[s.count] = s.n
+    = 0
+]
+
+pub fn point [ptr Shape s, float x, float y, float ix, float iy, float ox, float oy] int [
+    if [s.n eq s.room] [
+        s.room = s.room mul 2
+        s.d = sys.realloc s.d, [s.room mul 6]
+    ]
+    ptr float d = s.d
+    int at = s.n mul 6
+    d[at] = x
+    d[at add 1] = y
+    d[at add 2] = ix
+    d[at add 3] = iy
+    d[at add 4] = ox
+    d[at add 5] = oy
+    s.n = s.n add 1
+    s.first[s.count] = s.n
+    = 0
+]
+fn corner [ptr Shape s, float x, float y] int [ = point s, x, y, 0.0, 0.0, 0.0, 0.0 ]
+
+# Adds the contours of another shape, moved by a matrix or as they are.
+pub fn append [ptr Shape s, ptr Shape from, ptr float m] int [ = append_part s, from, m, 0, from.count ]
+
+# The same for contours c to last (without last).
+pub fn append_part [ptr Shape s, ptr Shape from, ptr float m, int c, int last] int [
+    ptr float d = from.d
+    while [c lt last] [
+        begin s, from.closed[c]
+        int i = from.first[c] mul 6
+        int end = from.first[c add 1] mul 6
+        while [i lt end] [
+            if [m] [
+                float x = d[i]
+                float y = d[i add 1]
+                float ix = d[i add 2]
+                float iy = d[i add 3]
+                float ox = d[i add 4]
+                float oy = d[i add 5]
+                point s, [m[0] mul x add [m[2] mul y] add m[4]], [m[1] mul x add [m[3] mul y] add m[5]], [m[0] mul ix add [m[2] mul iy]], [m[1] mul ix add [m[3] mul iy]], [m[0] mul ox add [m[2] mul oy]], [m[1] mul ox add [m[3] mul oy]]
+            ] else [
+                point s, d[i], d[i add 1], d[i add 2], d[i add 3], d[i add 4], d[i add 5]
+            ]
+            i = i add 6
+        ]
+        c = c add 1
+    ]
+    = 0
+]
+
+pub fn copy [ptr Shape s, ptr Shape from] int [
+    clear s
+    = append s, from, null
+]
+
+# One path as the model stores it: n points of six numbers.
+pub fn load [ptr Shape s, ptr float d, int n, bool closed] int [
+    clear s
+    if [n lt 1] [ = 0 ]
+    begin s, closed
+    int i = 0
+    while [i lt n] [
+        int k = i mul 6
+        point s, d[k], d[k add 1], d[k add 2], d[k add 3], d[k add 4], d[k add 5]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Matrices.
+
+pub fn identity [ptr float m] int [
+    m[0] = 1.0
+    m[1] = 0.0
+    m[2] = 0.0
+    m[3] = 1.0
+    m[4] = 0.0
+    m[5] = 0.0
+    = 0
+]
+
+# to = b after a.
+pub fn multiply [ptr float to, ptr float a, ptr float b] int [
+    float m0 = a[0] mul b[0] add [a[1] mul b[2]]
+    float m1 = a[0] mul b[1] add [a[1] mul b[3]]
+    float m2 = a[2] mul b[0] add [a[3] mul b[2]]
+    float m3 = a[2] mul b[1] add [a[3] mul b[3]]
+    float m4 = a[4] mul b[0] add [a[5] mul b[2]] add b[4]
+    float m5 = a[4] mul b[1] add [a[5] mul b[3]] add b[5]
+    to[0] = m0
+    to[1] = m1
+    to[2] = m2
+    to[3] = m3
+    to[4] = m4
+    to[5] = m5
+    = 0
+]
+
+pub fn invert [ptr float to, ptr float m] bool [
+    float det = m[0] mul m[3] sub [m[1] mul m[2]]
+    if [not [size_of det gt 0.000000000001]] [ = false ]
+    float a = m[3] div det
+    float b = [0.0 sub m[1]] div det
+    float c = [0.0 sub m[2]] div det
+    float d = m[0] div det
+    float e = m[4]
+    float f = m[5]
+    to[0] = a
+    to[1] = b
+    to[2] = c
+    to[3] = d
+    to[4] = 0.0 sub [a mul e] sub [c mul f]
+    to[5] = 0.0 sub [b mul e] sub [d mul f]
+    = true
+]
+
+# Moves `anchor` to the origin, scales, skews, rotates and moves to `position`.
+# Angles in degrees.
+pub fn place [ptr float m, float ax, float ay, float px, float py, float sx, float sy, float skew, float angle] int [
+    float c = cos [radians angle]
+    float s = sin [radians angle]
+    float k = 0.0
+    if [skew ne 0.0] [
+        float held = within skew, [0.0 sub 89.0], 89.0
+        k = [sin [radians held]] div [cos [radians held]]
+    ]
+    # A skew leans the top to the right.
+    m[0] = c mul sx
+    m[1] = s mul sx
+    m[2] = [0.0 sub [c mul k] sub s] mul sy
+    m[3] = [c sub [s mul k]] mul sy
+    m[4] = px sub [m[0] mul ax] sub [m[2] mul ay]
+    m[5] = py sub [m[1] mul ax] sub [m[3] mul ay]
+    = 0
+]
+
+# The largest factor of a matrix.
+pub fn stretch [ptr float m] float [
+    = most [length m[0], m[1]], [length m[2], m[3]]
+]
+
+# Shapes to start from. All go clockwise from the top.
+
+pub fn rectangle [ptr Shape s, float w, float h, float round] int [
+    clear s
+    begin s, true
+    float x = [size_of w] div 2.0
+    float y = [size_of h] div 2.0
+    float r = least round, [least x, y]
+    if [not [r gt 0.0]] [
+        corner s, x, [0.0 sub y]
+        corner s, x, y
+        corner s, [0.0 sub x], y
+        corner s, [0.0 sub x], [0.0 sub y]
+        = 0
+    ]
+    float k = r mul quarter
+    float n = 0.0 sub k
+    float left = 0.0 sub x
+    float top = 0.0 sub y
+    point s, x, [top add r], 0.0, n, 0.0, 0.0
+    point s, x, [y sub r], 0.0, 0.0, 0.0, k
+    point s, [x sub r], y, k, 0.0, 0.0, 0.0
+    point s, [left add r], y, 0.0, 0.0, n, 0.0
+    point s, left, [y sub r], 0.0, k, 0.0, 0.0
+    point s, left, [top add r], 0.0, 0.0, 0.0, n
+    point s, [left add r], top, n, 0.0, 0.0, 0.0
+    point s, [x sub r], top, 0.0, 0.0, k, 0.0
+    = 0
+]
+
+pub fn ellipse [ptr Shape s, float w, float h] int [
+    clear s
+    begin s, true
+    float x = [size_of w] div 2.0
+    float y = [size_of h] div 2.0
+    float kx = x mul quarter
+    float ky = y mul quarter
+    point s, 0.0, [0.0 sub y], [0.0 sub kx], 0.0, kx, 0.0
+    point s, x, 0.0, 0.0, [0.0 sub ky], 0.0, ky
+    point s, 0.0, y, kx, 0.0, [0.0 sub kx], 0.0
+    point s, [0.0 sub x], 0.0, 0.0, ky, 0.0, [0.0 sub ky]
+    = 0
+]
+
+# A point on a circle whose handles follow the circle, for stars.
+fn spoke [ptr Shape s, float angle, float r, float before, float after] int [
+    float c = cos angle
+    float n = sin angle
+    = point s, [c mul r], [n mul r], [n mul before], [0.0 sub [c mul before]], [0.0 sub [n mul after]], [c mul after]
+]
+
+# With a part of a point left over, the last one is still growing: it is
+# narrower and lower, so the number can be animated without a jump.
+pub fn star [ptr Shape s, float points, float outer, float inner, float outer_round, float inner_round, float spin] int [
+    clear s
+    begin s, true
+    points = within points, 1.0, 1000.0
+    int n = [floor [points add 0.0001]] as int
+    float extra = points sub n
+    if [extra lt 0.0001] [ extra = 0.0 ]
+    float step = 2.0 mul pi div points
+    float half = step div 2.0
+    float start = [radians spin] sub [pi div 2.0]
+    float far = outer mul pi div points mul outer_round div 100.0
+    float near = inner mul pi div points mul inner_round div 100.0
+    int i = 0
+    while [i lt n] [
+        float a = start add [step mul i]
+        spoke s, a, outer, far, far
+        if [i eq n sub 1 and extra gt 0.0] [ spoke s, [a add half], inner, near, [near mul extra] ]
+        else [ spoke s, [a add half], inner, near, near ]
+        i = i add 1
+    ]
+    if [extra gt 0.0] [
+        float a = start sub half sub [step mul extra div 2.0]
+        float r = inner add [[outer sub inner] mul extra]
+        spoke s, a, r, [far mul extra], [far mul extra]
+        spoke s, [start sub half], inner, [near mul extra], near
+    ]
+    = 0
+]
+
+pub fn polygon [ptr Shape s, float points, float outer, float round, float spin] int [
+    clear s
+    begin s, true
+    points = within points, 1.0, 1000.0
+    int n = [floor [points add 0.0001]] as int
+    float extra = points sub n
+    if [extra lt 0.0001] [ extra = 0.0 ]
+    float step = 2.0 mul pi div points
+    float start = [radians spin] sub [pi div 2.0]
+    float h = outer mul pi div points div 2.0 mul round div 100.0
+    if [extra gt 0.0] [ n = n add 1 ]
+    int i = 0
+    while [i lt n] [
+        float before = h
+        float after = h
+        if [extra gt 0.0] [
+            if [i eq 0] [ before = h mul extra ]
+            if [i eq n sub 1] [ after = h mul extra ]
+        ]
+        spoke s, [start add [step mul i]], outer, before, after
+        i = i add 1
+    ]
+    = 0
+]
+
+# One curve at a time: q0 .. q7 are its four points in space.
+float q0 = 0.0
+float q1 = 0.0
+float q2 = 0.0
+float q3 = 0.0
+float q4 = 0.0
+float q5 = 0.0
+float q6 = 0.0
+float q7 = 0.0
+bool straight = false
+
+# How many curves a contour has.
+fn curves [ptr Shape s, int c] int [
+    int n = s.first[c add 1] sub s.first[c]
+    if [n lt 2] [ = 0 ]
+    if [s.closed[c]] [ = n ]
+    = n sub 1
+]
+
+fn curve [ptr Shape s, int c, int i] int [
+    int first = s.first[c]
+    int n = s.first[c add 1] sub first
+    int a = [first add i] mul 6
+    int b = [first add [[i add 1] mod n]] mul 6
+    ptr float d = s.d
+    q0 = d[a]
+    q1 = d[a add 1]
+    q2 = q0 add d[a add 4]
+    q3 = q1 add d[a add 5]
+    q6 = d[b]
+    q7 = d[b add 1]
+    q4 = q6 add d[b add 2]
+    q5 = q7 add d[b add 3]
+    straight = d[a add 4] eq 0.0 and d[a add 5] eq 0.0 and d[b add 2] eq 0.0 and d[b add 3] eq 0.0
+    = 0
+]
+
+# The point and the direction (not of length one) at u.
+float px = 0.0
+float py = 0.0
+float dx = 0.0
+float dy = 0.0
+
+fn on_curve [float u] int [
+    if [straight] [
+        dx = q6 sub q0
+        dy = q7 sub q1
+        px = q0 add [dx mul u]
+        py = q1 add [dy mul u]
+        = 0
+    ]
+    float v = 1.0 sub u
+    float a = v mul v mul v
+    float b = 3.0 mul v mul v mul u
+    float c = 3.0 mul v mul u mul u
+    float d = u mul u mul u
+    px = a mul q0 add [b mul q2] add [c mul q4] add [d mul q6]
+    py = a mul q1 add [b mul q3] add [c mul q5] add [d mul q7]
+    a = v mul v
+    b = 2.0 mul v mul u
+    c = u mul u
+    dx = [a mul [q2 sub q0] add [b mul [q4 sub q2]] add [c mul [q6 sub q4]]] mul 3.0
+    dy = [a mul [q3 sub q1] add [b mul [q5 sub q3]] add [c mul [q7 sub q5]]] mul 3.0
+    = 0
+]
+
+# The direction at an end, also when its handle is missing.
+fn leaving [] int [
+    dx = q2 sub q0
+    dy = q3 sub q1
+    if [size_of dx add size_of dy lt 0.000001] [
+        dx = q4 sub q0
+        dy = q5 sub q1
+    ]
+    if [size_of dx add size_of dy lt 0.000001] [
+        dx = q6 sub q0
+        dy = q7 sub q1
+    ]
+    = unit []
+]
+fn arriving [] int [
+    dx = q6 sub q4
+    dy = q7 sub q5
+    if [size_of dx add size_of dy lt 0.000001] [
+        dx = q6 sub q2
+        dy = q7 sub q3
+    ]
+    if [size_of dx add size_of dy lt 0.000001] [
+        dx = q6 sub q0
+        dy = q7 sub q1
+    ]
+    = unit []
+]
+fn unit [] int [
+    float n = length dx, dy
+    if [n gt 0.0000001] [
+        dx = dx div n
+        dy = dy div n
+    ] else [
+        dx = 0.0
+        dy = 0.0
+    ]
+    = 0
+]
+
+# Keeps only the part of the curve from u to v.
+fn cut_curve [float u, float v] int [
+    if [straight] [
+        float ax = q0
+        float ay = q1
+        float wx = q6 sub q0
+        float wy = q7 sub q1
+        q0 = ax add [wx mul u]
+        q1 = ay add [wy mul u]
+        q6 = ax add [wx mul v]
+        q7 = ay add [wy mul v]
+        q2 = q0
+        q3 = q1
+        q4 = q6
+        q5 = q7
+        = 0
+    ]
+    float third = [v sub u] div 3.0
+    on_curve u
+    float ax = px
+    float ay = py
+    float ux = dx mul third
+    float uy = dy mul third
+    on_curve v
+    q0 = ax
+    q1 = ay
+    q2 = ax add ux
+    q3 = ay add uy
+    q4 = px sub [dx mul third]
+    q5 = py sub [dy mul third]
+    q6 = px
+    q7 = py
+    = 0
+]
+
+# Adds the curve to a contour that ends where it begins, or that is empty.
+fn put_curve [ptr Shape s] int [
+    int at = [s.n sub 1] mul 6
+    if [s.first[s.count] eq s.first[s.count sub 1]] [ point s, q0, q1, 0.0, 0.0, [q2 sub q0], [q3 sub q1] ]
+    else [
+        s.d[at add 4] = q2 sub q0
+        s.d[at add 5] = q3 sub q1
+    ]
+    = point s, q6, q7, [q4 sub q6], [q5 sub q7], 0.0, 0.0
+]
+
+# A closed contour was built with its first point again at the end: joins them.
+fn close_up [ptr Shape s] int [
+    int first = s.first[s.count sub 1] mul 6
+    int last = [s.n sub 1] mul 6
+    if [last le first] [ = 0 ]
+    s.d[first add 2] = s.d[last add 2]
+    s.d[first add 3] = s.d[last add 3]
+    s.n = s.n sub 1
+    s.first[s.count] = s.n
+    = 0
+]
+
+# Length of a curve between two places on it (Gauss-Legendre, five samples).
+fn stride [float u, float v] float [
+    float mid = [u add v] div 2.0
+    float half = [v sub u] div 2.0
+    on_curve mid
+    float sum = [length dx, dy] mul 0.5688888888888889
+    on_curve [mid sub [half mul 0.5384693101056831]]
+    sum = sum add [[length dx, dy] mul 0.4786286704993665]
+    on_curve [mid add [half mul 0.5384693101056831]]
+    sum = sum add [[length dx, dy] mul 0.4786286704993665]
+    on_curve [mid sub [half mul 0.9061798459386640]]
+    sum = sum add [[length dx, dy] mul 0.2369268850561891]
+    on_curve [mid add [half mul 0.9061798459386640]]
+    sum = sum add [[length dx, dy] mul 0.2369268850561891]
+    = sum mul half
+]
+
+int pieces = 8
+
+fn curve_length [] float [
+    if [straight] [ = length [q6 sub q0], [q7 sub q1] ]
+    float sum = 0.0
+    int i = 0
+    while [i lt pieces] [
+        float u = i
+        sum = sum add stride [u div pieces], [[u add 1.0] div pieces]
+        i = i add 1
+    ]
+    = sum
+]
+
+# Where on the curve this much of its length has passed.
+fn curve_place [float want, float whole] float [
+    if [want le 0.0] [ = 0.0 ]
+    if [want ge whole] [ = 1.0 ]
+    if [straight] [ = want div whole ]
+    int i = 0
+    float u = 0.0
+    float passed = 0.0
+    float long = 0.0
+    while [i lt pieces] [
+        u = i
+        u = u div pieces
+        long = stride u, [u add [1.0 div pieces]]
+        if [passed add long ge want] [ break ]
+        passed = passed add long
+        i = i add 1
+    ]
+    if [i eq pieces] [ = 1.0 ]
+    float lo = u
+    float hi = u add [1.0 div pieces]
+    float at = lo
+    if [long gt 0.0] [ at = lo add [[want sub passed] div long div pieces] ]
+    int k = 0
+    while [k lt 12] [
+        float miss = passed add [stride u, at] sub want
+        if [size_of miss lt whole mul 0.0000001] [ break ]
+        if [miss gt 0.0] [ hi = at ] else [ lo = at ]
+        on_curve at
+        float speed = length dx, dy
+        float next = [lo add hi] div 2.0
+        if [speed gt 0.000001] [
+            float guess = at sub [miss div speed]
+            if [guess gt lo and guess lt hi] [ next = guess ]
+        ]
+        at = next
+        k = k add 1
+    ]
+    = at
+]
+
+# The length of every contour together.
+pub fn total [ptr Shape s] float [
+    float sum = 0.0
+    int c = 0
+    while [c lt s.count] [
+        int n = curves s, c
+        int i = 0
+        while [i lt n] [
+            curve s, c, i
+            sum = sum add curve_length []
+            i = i add 1
+        ]
+        c = c add 1
+    ]
+    = sum
+]
+
+# Walking along the first contour of a shape: `walk` measures it, `walk_to` puts
+# the place and direction at a length into `way_x` to `way_v`.
+ptr float way = null
+int way_room = 0
+int way_count = 0
+bool way_round = false
+pub float way_long = 0.0
+pub float way_x = 0.0
+pub float way_y = 0.0
+pub float way_u = 1.0
+pub float way_v = 0.0
+int way_steps = 24
+pub fn walk [ptr Shape s] float [
+    if [s.count eq 0] [
+        way_count = 0
+        way_long = 0.0
+        = 0.0
+    ]
+    = walk_one s, 0
+]
+fn walk_one [ptr Shape s, int c] float [
+    way_count = 0
+    way_long = 0.0
+    int n = curves s, c
+    way_round = s.closed[c]
+    int need = n mul [way_steps add 1] mul 5
+    if [need gt way_room] [
+        if [way] [ sys.free way ]
+        way = sys.alloc [need mul 2]
+        way_room = need mul 2
+    ]
+    int i = 0
+    while [i lt n] [
+        curve s, c, i
+        i = i add 1
+        if [curve_length [] lt 0.000001] [ continue ]
+        float before = 0.0
+        int k = 0
+        while [k le way_steps] [
+            float u = k
+            u = u div way_steps
+            if [k gt 0] [ way_long = way_long add stride before, u ]
+            before = u
+            on_curve u
+            float x = px
+            float y = py
+            if [k eq 0] [ leaving [] ] else [ if [k eq way_steps] [ arriving [] ] else [ unit [] ] ]
+            int at = way_count mul 5
+            way[at] = way_long
+            way[at add 1] = x
+            way[at add 2] = y
+            way[at add 3] = dx
+            way[at add 4] = dy
+            way_count = way_count add 1
+            k = k add 1
+        ]
+    ]
+    = way_long
+]
+# Before the start and after the end it goes on straight, or around again.
+pub fn walk_to [float d] int [
+    if [way_count lt 2] [ = 0 ]
+    float over = 0.0
+    if [way_round] [ d = d sub [way_long mul [floor [d div way_long]]] ]
+    if [d lt 0.0] [
+        over = d
+        d = 0.0
+    ]
+    if [d gt way_long] [
+        over = d sub way_long
+        d = way_long
+    ]
+    int lo = 0
+    int hi = way_count sub 1
+    while [hi sub lo gt 1] [
+        int mid = [lo add hi] div 2
+        if [way[mid mul 5] le d] [ lo = mid ] else [ hi = mid ]
+    ]
+    int a = lo mul 5
+    int b = hi mul 5
+    float part = 0.0
+    if [way[b] gt way[a]] [ part = [d sub way[a]] div [way[b] sub way[a]] ]
+    way_x = way[a add 1] add [[way[b add 1] sub way[a add 1]] mul part]
+    way_y = way[a add 2] add [[way[b add 2] sub way[a add 2]] mul part]
+    dx = way[a add 3] add [[way[b add 3] sub way[a add 3]] mul part]
+    dy = way[a add 4] add [[way[b add 4] sub way[a add 4]] mul part]
+    unit []
+    way_u = dx
+    way_v = dy
+    way_x = way_x add [over mul dx]
+    way_y = way_y add [over mul dy]
+    = 1
+]
+# The length at which it comes closest to a point.
+pub fn walk_near [float x, float y] float [
+    float best = 0.0
+    float far = 1000000000000000000.0
+    int i = 1
+    while [i lt way_count] [
+        int a = [i sub 1] mul 5
+        int b = i mul 5
+        float ux = way[b add 1] sub way[a add 1]
+        float uy = way[b add 2] sub way[a add 2]
+        float long = ux mul ux add [uy mul uy]
+        float part = 0.0
+        if [long gt 0.0] [ part = [[x sub way[a add 1]] mul ux add [[y sub way[a add 2]] mul uy]] div long ]
+        if [part lt 0.0 and [i gt 1 or way_round]] [ part = 0.0 ]
+        if [part gt 1.0 and [i lt way_count sub 1 or way_round]] [ part = 1.0 ]
+        float away = length [x sub way[a add 1] sub [ux mul part]], [y sub way[a add 2] sub [uy mul part]]
+        if [away lt far] [
+            far = away
+            best = way[a] add [[way[b] sub way[a]] mul part]
+        ]
+        i = i add 1
+    ]
+    # The directions turn between two places, so this is only close by.
+    float step = way_long div 64.0
+    float lo = best sub step
+    float hi = best add step
+    if [ahead lo, x, y gt 0.0 and ahead hi, x, y lt 0.0] [
+        i = 0
+        while [i lt 40] [
+            float mid = [lo add hi] div 2.0
+            if [ahead mid, x, y gt 0.0] [ lo = mid ] else [ hi = mid ]
+            i = i add 1
+        ]
+        = lo
+    ]
+    = best
+]
+fn ahead [float d, float x, float y] float [
+    walk_to d
+    = [x sub way_x] mul way_u add [[y sub way_y] mul way_v]
+]
+
+# A stroke whose width changes on its way: the outline of it, to be filled. Its
+# pieces all turn the same way, so that they add up where they overlap.
+pub struct Brush [
+    pub float width
+    pub int cap
+    pub int join
+    pub float dash
+    pub float gap
+    pub float dash_offset
+    # Shares of the whole length, and of the width.
+    pub float start
+    pub float start_width
+    pub float start_ease
+    pub float end
+    pub float end_width
+    pub float end_ease
+    pub float wave
+    pub float wave_length
+    # In turns.
+    pub float phase
+    # The tapers are lengths, and `wave_length` is how many waves there are.
+    pub bool by_length
+    pub bool by_count
+]
+# The tapers as shares, and how long a wave is, on the path that is brushed.
+float taper_in = 0.0
+float taper_out = 0.0
+float wave_each = 1.0
+fn measure_brush [ptr Brush b] int [
+    float whole = most way_long, 0.000001
+    taper_in = b.start
+    taper_out = b.end
+    if [b.by_length] [
+        taper_in = b.start div whole
+        taper_out = b.end div whole
+    ]
+    wave_each = b.wave_length
+    if [b.by_count] [ wave_each = whole div [most b.wave_length, 0.01] ]
+    = 0
+]
+fn eased [float u, float ease] float [
+    float soft = u mul u mul [3.0 sub [2.0 mul u]]
+    = u add [[soft sub u] mul ease]
+]
+# Half the width at a length.
+fn half_at [ptr Brush b, float d] float [
+    float k = 1.0
+    float u = d div way_long
+    if [taper_in gt 0.0 and u lt taper_in] [ k = b.start_width add [[1.0 sub b.start_width] mul [eased [u div taper_in], b.start_ease]] ]
+    float v = 1.0 sub u
+    if [taper_out gt 0.0 and v lt taper_out] [ k = k mul [b.end_width add [[1.0 sub b.end_width] mul [eased [v div taper_out], b.end_ease]]] ]
+    if [b.wave gt 0.0] [ k = k mul [1.0 sub [b.wave mul [0.5 sub [0.5 mul cos [[d div wave_each add b.phase] mul 2.0 mul pi]]]]] ]
+    = [most k, 0.0] mul b.width div 2.0
+]
+fn dab [ptr Shape to, float x, float y, float r] int [
+    if [r le 0.000001] [ = 0 ]
+    float k = r mul 0.5522847498307936
+    begin to, true
+    point to, [x add r], y, 0.0, k, 0.0, [0.0 sub k]
+    point to, x, [y sub r], k, 0.0, [0.0 sub k], 0.0
+    point to, [x sub r], y, 0.0, [0.0 sub k], 0.0, k
+    = point to, x, [y add r], [0.0 sub k], 0.0, k, 0.0
+]
+fn wedge [ptr Shape to, float ax, float ay, float bx, float by, float cx, float cy] int [
+    float turn = [bx sub ax] mul [cy sub ay] sub [[by sub ay] mul [cx sub ax]]
+    begin to, true
+    corner to, ax, ay
+    if [turn gt 0.0] [
+        corner to, cx, cy
+        = corner to, bx, by
+    ]
+    corner to, bx, by
+    = corner to, cx, cy
+]
+# Between two directions at one place.
+fn elbow [ptr Shape to, float x, float y, float r, float u0, float v0, float u1, float v1, int join_kind] int [
+    float turn = u0 mul v1 sub [v0 mul u1]
+    float same = u0 mul u1 add [v0 mul v1]
+    if [r le 0.000001 or [size_of turn lt 0.001 and same gt 0.0]] [ = 0 ]
+    if [join_kind eq 1] [ = dab to, x, y, r ]
+    # The side that opens lies against the turn.
+    float side = r
+    if [turn gt 0.0] [ side = 0.0 sub r ]
+    float ax = x sub [v0 mul side]
+    float ay = y add [u0 mul side]
+    float bx = x sub [v1 mul side]
+    float by = y add [u1 mul side]
+    wedge to, x, y, ax, ay, bx, by
+    if [join_kind ne 0] [ = 0 ]
+    # Sharp up to ten times the width, as everywhere.
+    if [[1.0 add same] div 2.0 lt 0.01] [ = 0 ]
+    float reach_out = side div [1.0 add same]
+    float tx = x sub [[v0 add v1] mul reach_out]
+    float ty = y add [[u0 add u1] mul reach_out]
+    = wedge to, tx, ty, ax, ay, bx, by
+]
+ptr float back = null
+int back_room = 0
+# From one length to another as one piece.
+fn band [ptr Shape to, ptr Brush b, float from, float until, bool capped] int [
+    int first = 0
+    while [first lt way_count sub 1] [
+        if [way[first mul 5] gt from] [ break ]
+        first = first add 1
+    ]
+    float long = until sub from
+    # Fine enough for the taper and the wave on straight lines too.
+    float step = way_long div 64.0
+    if [taper_in gt 0.0] [ step = least step, [way_long mul taper_in div 16.0] ]
+    if [taper_out gt 0.0] [ step = least step, [way_long mul taper_out div 16.0] ]
+    if [b.wave gt 0.0] [ step = least step, [wave_each div 16.0] ]
+    step = most step, [way_long div 8192.0]
+    int need = [[long div step] as int] add way_count add 8
+    if [need gt back_room] [
+        if [back] [ sys.free back ]
+        back = sys.alloc [need mul 2]
+        back_room = need
+    ]
+    int n = 0
+    float d = from
+    int at = first
+    float lu = 0.0
+    float lv = 0.0
+    bool had = false
+    begin to, true
+    int elbows = 0
+    while [true] [
+        float h = half_at b, d
+        float x = 0.0
+        float y = 0.0
+        float u = 0.0
+        float v = 0.0
+        # A point of the table keeps its own direction: there are two at a corner.
+        bool own = false
+        if [at lt way_count] [ own = way[at mul 5] eq d and d gt from ]
+        if [own] [
+            int a = at mul 5
+            x = way[a add 1]
+            y = way[a add 2]
+            u = way[a add 3]
+            v = way[a add 4]
+            at = at add 1
+        ] else [
+            walk_to d
+            x = way_x
+            y = way_y
+            u = way_u
+            v = way_v
+        ]
+        corner to, [x sub [v mul h]], [y add [u mul h]]
+        back[n mul 2] = x add [v mul h]
+        back[n mul 2 add 1] = y sub [u mul h]
+        n = n add 1
+        if [n ge need] [ break ]
+        lu = u
+        lv = v
+        had = true
+        if [d ge until] [
+            if [at ge way_count] [ break ]
+            if [way[at mul 5] gt until] [ break ]
+            # The end of the table may lie here more than once.
+            if [d ge way_long] [ break ]
+            continue
+        ]
+        float next = d add step
+        if [at lt way_count] [ if [way[at mul 5] lt next] [ next = way[at mul 5] ] ]
+        if [next gt until] [ next = until ]
+        d = next
+    ]
+    while [n gt 0] [
+        n = n sub 1
+        corner to, back[n mul 2], back[n mul 2 add 1]
+    ]
+    if [not capped or b.cap eq 0] [ = 0 ]
+    int end = 0
+    while [end lt 2] [
+        float place_at = from
+        float way_out = 0.0 sub 1.0
+        if [end eq 1] [
+            place_at = until
+            way_out = 1.0
+        ]
+        end = end add 1
+        walk_to place_at
+        float h = half_at b, place_at
+        if [h le 0.000001] [ continue ]
+        if [b.cap eq 1] [
+            dab to, way_x, way_y, h
+            continue
+        ]
+        float ex = way_u mul h mul way_out
+        float ey = way_v mul h mul way_out
+        float sx = way_v mul h
+        float sy = 0.0 sub [way_u mul h]
+        wedge to, [way_x add sx], [way_y add sy], [way_x sub sx], [way_y sub sy], [way_x sub sx add ex], [way_y sub sy add ey]
+        wedge to, [way_x add sx], [way_y add sy], [way_x sub sx add ex], [way_y sub sy add ey], [way_x add sx add ex], [way_y add sy add ey]
+    ]
+    = 0
+]
+pub fn brush [ptr Shape to, ptr Shape s, ptr Brush b] int [
+    clear to
+    int c = 0
+    while [c lt s.count] [
+        if [walk_one s, c gt 0.000001] [ brush_one to, b ]
+        c = c add 1
+    ]
+    = 0
+]
+fn brush_one [ptr Shape to, ptr Brush b] int [
+    measure_brush b
+    float gap = b.gap
+    if [b.dash gt 0.0 and gap le 0.0] [ gap = b.dash ]
+    if [b.cap eq 0 and b.dash le 0.0] [ gap = 0.0 ]
+    float round = b.dash add gap
+    bool broken = gap gt 0.0 and round gt 0.0
+    if [broken] [ broken = way_long div round lt 4000.0 ]
+    if [broken] [
+        float turn = b.dash_offset div round
+        float d = 0.0 sub [[turn sub floor turn] mul round]
+        while [d lt way_long] [
+            float from = most d, 0.0
+            float until = least [d add [most b.dash, 0.001]], way_long
+            if [until gt from] [ band to, b, from, until, true ]
+            d = d add round
+        ]
+    ] else [ band to, b, 0.0, way_long, [not way_round] ]
+    # Corners, where two pieces of the table meet in different directions.
+    int i = 1
+    while [i le way_count] [
+        int a = [i sub 1] mul 5
+        int e = [i mod way_count] mul 5
+        i = i add 1
+        bool meets = way[a] eq way[e]
+        if [e eq 0] [ meets = way_round ]
+        if [not meets] [ continue ]
+        float d = way[a]
+        if [broken] [
+            float inside_of = [d add [[b.dash_offset div round sub floor [b.dash_offset div round]] mul round]] div round
+            inside_of = [inside_of sub floor inside_of] mul round
+            if [inside_of gt b.dash] [ continue ]
+        ]
+        elbow to, way[a add 1], way[a add 2], [half_at b, d], way[a add 3], way[a add 4], way[e add 3], way[e add 4], b.join
+    ]
+    = 0
+]
+
+# Adds what lies between two lengths. `on` continues the contour before.
+fn take_between [ptr Shape to, ptr Shape s, float a, float b, bool on] int [
+    float passed = 0.0
+    int c = 0
+    while [c lt s.count] [
+        int n = curves s, c
+        bool started = on
+        int i = 0
+        while [i lt n] [
+            curve s, c, i
+            float long = curve_length []
+            float from = a sub passed
+            float until = b sub passed
+            if [until gt 0.0 and from lt long and long gt 0.0] [
+                if [not started] [ begin to, false ]
+                started = true
+                float u = curve_place from, long
+                float v = curve_place until, long
+                if [u gt 0.0 or v lt 1.0] [ cut_curve u, v ]
+                put_curve to
+            ]
+            passed = passed add long
+            i = i add 1
+        ]
+        c = c add 1
+    ]
+    = 0
+]
+
+# Start and end from 0 to 1, offset in turns. Works across all contours.
+pub fn trim [ptr Shape to, ptr Shape s, float start, float end, float offset] int [
+    if [start gt end] [
+        float swap = start
+        start = end
+        end = swap
+    ]
+    float span = end sub start
+    if [span ge 0.9999999] [ = copy to, s ]
+    clear to
+    if [not [span gt 0.0000001]] [ = 0 ]
+    float whole = total s
+    float a = start add offset
+    a = a sub floor a
+    float b = a add span
+    if [b le 1.0] [ = take_between to, s, [a mul whole], [b mul whole], false ]
+    take_between to, s, [a mul whole], [whole add 1.0], false
+    bool joined = false
+    if [s.count eq 1 and to.count eq 1] [ joined = s.closed[0] ]
+    = take_between to, s, [0.0 sub 1.0], [[b sub 1.0] mul whole], joined
+]
+
+# Rounds corners between two straight lines. The cut is as long as the radius
+# on both sides, but never more than half a line.
+pub fn round_corners [ptr Shape to, ptr Shape s, float r] int [
+    clear to
+    int c = 0
+    while [c lt s.count] [
+        int first = s.first[c]
+        int n = s.first[c add 1] sub first
+        ptr float d = s.d
+        begin to, s.closed[c]
+        int i = 0
+        while [i lt n] [
+            int at = [first add i] mul 6
+            int before = [first add [[i add n sub 1] mod n]] mul 6
+            int after = [first add [[i add 1] mod n]] mul 6
+            bool sharp = d[at add 2] eq 0.0 and d[at add 3] eq 0.0 and d[at add 4] eq 0.0 and d[at add 5] eq 0.0
+            if [not s.closed[c] and [i eq 0 or i eq n sub 1]] [ sharp = false ]
+            if [n lt 3] [ sharp = false ]
+            if [sharp] [
+                float x = d[at]
+                float y = d[at add 1]
+                float ax = d[before] sub x
+                float ay = d[before add 1] sub y
+                float bx = d[after] sub x
+                float by = d[after add 1] sub y
+                float la = length ax, ay
+                float lb = length bx, by
+                float ka = 0.0
+                float kb = 0.0
+                if [la gt 0.0] [ ka = [least r, [la div 2.0]] div la ]
+                if [lb gt 0.0] [ kb = [least r, [lb div 2.0]] div lb ]
+                float h = 0.0 sub quarter
+                point to, [x add [ax mul ka]], [y add [ay mul ka]], 0.0, 0.0, [ax mul ka mul h], [ay mul ka mul h]
+                point to, [x add [bx mul kb]], [y add [by mul kb]], [bx mul kb mul h], [by mul kb mul h], 0.0, 0.0
+            ] else [
+                point to, d[at], d[at add 1], d[at add 2], d[at add 3], d[at add 4], d[at add 5]
+            ]
+            i = i add 1
+        ]
+        c = c add 1
+    ]
+    = 0
+]
+
+# The middle of all points.
+fn middle [ptr Shape s] int [
+    px = 0.0
+    py = 0.0
+    int i = 0
+    while [i lt s.n] [
+        px = px add s.d[i mul 6]
+        py = py add s.d[i mul 6 add 1]
+        i = i add 1
+    ]
+    if [s.n gt 0] [
+        px = px div s.n
+        py = py div s.n
+    ]
+    = 0
+]
+
+# Points go to the middle while their handles go away from it. 1 is all the way.
+pub fn pucker [ptr Shape s, float amount] int [
+    middle s
+    ptr float d = s.d
+    int i = 0
+    while [i lt s.n mul 6] [
+        float wx = [px sub d[i]] mul amount
+        float wy = [py sub d[i add 1]] mul amount
+        d[i add 2] = d[i add 2] sub [[px sub d[i] sub d[i add 2]] mul amount] sub wx
+        d[i add 3] = d[i add 3] sub [[py sub d[i add 1] sub d[i add 3]] mul amount] sub wy
+        d[i add 4] = d[i add 4] sub [[px sub d[i] sub d[i add 4]] mul amount] sub wx
+        d[i add 5] = d[i add 5] sub [[py sub d[i add 1] sub d[i add 5]] mul amount] sub wy
+        d[i] = d[i] add wx
+        d[i add 1] = d[i add 1] add wy
+        i = i add 6
+    ]
+    = 0
+]
+
+# Turns the middle by the whole angle and the outermost points not at all.
+pub fn twist [ptr Shape to, ptr Shape s, float angle] int [
+    clear to
+    middle s
+    float cx = px
+    float cy = py
+    float far = 0.0
+    int i = 0
+    while [i lt s.n] [
+        far = most far, [length [s.d[i mul 6] sub cx], [s.d[i mul 6 add 1] sub cy]]
+        i = i add 1
+    ]
+    if [far lt 0.000001] [ = copy to, s ]
+    float turn = radians angle
+    int cuts = 4 add [[within [size_of angle div 45.0], 0.0, 60.0] as int]
+    int c = 0
+    while [c lt s.count] [
+        int n = curves s, c
+        begin to, s.closed[c]
+        i = 0
+        while [i lt n] [
+            int k = 0
+            while [k lt cuts] [
+                curve s, c, i
+                float u = k
+                cut_curve [u div cuts], [[u add 1.0] div cuts]
+                if [straight] [
+                    q2 = q0 add [[q6 sub q0] div 3.0]
+                    q3 = q1 add [[q7 sub q1] div 3.0]
+                    q4 = q6 sub [[q6 sub q0] div 3.0]
+                    q5 = q7 sub [[q7 sub q1] div 3.0]
+                ]
+                turn_point [q0 sub cx], [q1 sub cy], [q2 sub q0], [q3 sub q1], far, turn
+                float ax = px add cx
+                float ay = py add cy
+                float ux = dx
+                float uy = dy
+                turn_point [q6 sub cx], [q7 sub cy], [q4 sub q6], [q5 sub q7], far, turn
+                q0 = ax
+                q1 = ay
+                q2 = ax add ux
+                q3 = ay add uy
+                q6 = px add cx
+                q7 = py add cy
+                q4 = q6 add dx
+                q5 = q7 add dy
+                put_curve to
+                k = k add 1
+            ]
+            i = i add 1
+        ]
+        if [s.closed[c] and n gt 0] [ close_up to ]
+        c = c add 1
+    ]
+    = 0
+]
+
+# Where a point and a small step from it end up when twisted.
+fn turn_point [float x, float y, float hx, float hy, float far, float turn] int [
+    float r = length x, y
+    float angle = turn mul [most 0.0, [1.0 sub [r div far]]]
+    if [r gt 0.000001 and r le far mul 1.000001] [
+        float swing = 0.0 sub [turn div far mul [x mul hx add [y mul hy]] div r]
+        float nx = hx sub [swing mul y]
+        hy = hy add [swing mul x]
+        hx = nx
+    ]
+    float c = cos angle
+    float n = sin angle
+    px = x mul c sub [y mul n]
+    py = x mul n add [y mul c]
+    dx = hx mul c sub [hy mul n]
+    dy = hx mul n add [hy mul c]
+    = 0
+]
+
+# The outside direction at point i of a contour: between its two neighbours.
+float nx = 0.0
+float ny = 0.0
+fn outside [ptr Shape s, int c, int i] int [
+    int n = curves s, c
+    float ax = 0.0
+    float ay = 0.0
+    if [i gt 0 or s.closed[c]] [
+        curve s, c, [[i add n sub 1] mod n]
+        arriving []
+        ax = dx
+        ay = dy
+    ]
+    dx = 0.0
+    dy = 0.0
+    if [i lt n] [
+        curve s, c, i
+        leaving []
+    ]
+    if [size_of [ax add dx] add size_of [ay add dy] lt 0.0001] [
+        ax = 0.0
+        ay = 0.0
+    ]
+    dx = dx add ax
+    dy = dy add ay
+    unit []
+    nx = dy
+    ny = 0.0 sub dx
+    = 0
+]
+
+# Corners that stick out and in by turns, `ridges` new ones on every curve.
+pub fn zigzag [ptr Shape to, ptr Shape s, float size, float ridges] int [
+    clear to
+    int cuts = [[floor [ridges add 0.5]] as int] add 1
+    int c = 0
+    while [c lt s.count] [
+        int n = curves s, c
+        float side = size
+        if [s.count gt 0 and area_of s, c lt 0.0] [ side = 0.0 sub size ]
+        begin to, s.closed[c]
+        int i = 0
+        while [i lt n] [
+            int k = 0
+            while [k lt cuts] [
+                float u = k
+                if [k eq 0] [ outside s, c, i ]
+                curve s, c, i
+                on_curve [u div cuts]
+                if [k gt 0] [
+                    unit []
+                    nx = dy
+                    ny = 0.0 sub dx
+                ]
+                corner to, [px add [nx mul side]], [py add [ny mul side]]
+                side = 0.0 sub side
+                k = k add 1
+            ]
+            i = i add 1
+        ]
+        if [n gt 0 and not s.closed[c]] [
+            outside s, c, n
+            int last = [s.first[c add 1] sub 1] mul 6
+            corner to, [s.d[last] add [nx mul side]], [s.d[last add 1] add [ny mul side]]
+        ]
+        c = c add 1
+    ]
+    = 0
+]
+
+# Random numbers that only depend on what is asked: -1 to 1.
+pub fn hash [int a, int b, int c] float [
+    int h = a mul 374761393 add [b mul 668265263] add [c mul 1274126177] add 144665
+    h = h bxor [h shr 15]
+    h = h mul 1103515245
+    h = h bxor [h shr 13]
+    h = h mul 1274126177
+    h = h bxor [h shr 16]
+    float x = h band 1048575
+    = x div 524287.5 sub 1.0
+]
+
+# The same, gliding from one number to the next as t passes whole numbers.
+pub fn drift [int a, int b, float t] float [
+    float whole = floor t
+    int i = [within whole, [0.0 sub 2000000000.0], 2000000000.0] as int
+    float u = t sub whole
+    float p0 = hash a, b, [i sub 1]
+    float p1 = hash a, b, i
+    float p2 = hash a, b, [i add 1]
+    float p3 = hash a, b, [i add 2]
+    float k1 = p2 sub p0
+    float k2 = 2.0 mul p0 sub [5.0 mul p1] add [4.0 mul p2] sub p3
+    float k3 = 3.0 mul [p1 sub p2] add p3 sub p0
+    float r = p1 add [0.5 mul u mul [k1 add [u mul [k2 add [u mul k3]]]]]
+    = within r, [0.0 sub 1.0], 1.0
+]
+
+# Every point, and `detail` new ones on each curve, wanders about on its own.
+# `t` is in wiggles.
+pub fn wiggle [ptr Shape to, ptr Shape s, float size, float detail, float t, int seed] int [
+    clear to
+    int cuts = [[floor [detail add 0.5]] as int] add 1
+    int c = 0
+    while [c lt s.count] [
+        int n = curves s, c
+        int i = 0
+        begin to, s.closed[c]
+        while [i lt n] [
+            int k = 0
+            while [k lt cuts] [
+                curve s, c, i
+                float u = k
+                cut_curve [u div cuts], [[u add 1.0] div cuts]
+                if [straight and cuts gt 1] [
+                    q2 = q0 add [[q6 sub q0] div 3.0]
+                    q3 = q1 add [[q7 sub q1] div 3.0]
+                    q4 = q6 sub [[q6 sub q0] div 3.0]
+                    q5 = q7 sub [[q7 sub q1] div 3.0]
+                ]
+                put_curve to
+                k = k add 1
+            ]
+            i = i add 1
+        ]
+        if [s.closed[c] and n gt 0] [ close_up to ]
+        c = c add 1
+    ]
+    ptr float d = to.d
+    int i = 0
+    while [i lt to.n] [
+        int at = i mul 6
+        d[at] = d[at] add [size mul drift [seed mul 7 add 1], i, t]
+        d[at add 1] = d[at add 1] add [size mul drift [seed mul 7 add 2], i, t]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Twice the area inside a contour as if its points were corners; positive when
+# it goes clockwise.
+fn area_of [ptr Shape s, int c] float [
+    int first = s.first[c]
+    int n = s.first[c add 1] sub first
+    ptr float d = s.d
+    float sum = 0.0
+    int i = 0
+    while [i lt n] [
+        int a = [first add i] mul 6
+        int b = [first add [[i add 1] mod n]] mul 6
+        float ox = d[a] add d[a add 4]
+        float oy = d[a add 1] add d[a add 5]
+        float ix = d[b] add d[b add 2]
+        float iy = d[b add 1] add d[b add 3]
+        sum = sum add [d[a] mul oy sub [ox mul d[a add 1]]] add [ox mul iy sub [ix mul oy]] add [ix mul d[b add 1] sub [d[b] mul iy]]
+        i = i add 1
+    ]
+    = sum
+]
+
+# Growing and shrinking. Lines stay lines and curves stay curves as long as
+# nothing collides; then the outline is worked out from pieces of the old one.
+bool tangled = false
+ptr Shape sorted_out = null
+
+pub fn offset [ptr Shape to, ptr Shape s, float by, float tolerance] int [
+    clear to
+    tangled = false
+    if [s.count eq 0] [ = 0 ]
+    if [s.closed[0]] [
+        # An outline that crosses itself is untangled before it grows.
+        region_start []
+        region_add s, null, 0, tolerance
+        if [region_crosses []] [
+            if [not sorted_out] [ sorted_out = make [] ]
+            region sorted_out, 1
+            s = sorted_out
+        ]
+    ]
+    float side = by
+    float largest = 0.0
+    int c = 0
+    while [c lt s.count] [
+        float area = area_of s, c
+        if [s.closed[c] and size_of area gt size_of largest] [ largest = area ]
+        c = c add 1
+    ]
+    if [largest lt 0.0] [ side = 0.0 sub by ]
+    c = 0
+    while [c lt s.count] [
+        offset_contour to, s, c, side, tolerance
+        c = c add 1
+    ]
+    if [largest eq 0.0] [ = 0 ]
+    region_start []
+    region_add to, null, 0, tolerance
+    if [not tangled] [ tangled = region_crosses [] ]
+    if [not tangled] [
+        c = 0
+        while [c lt to.count] [
+            if [[area_of to, c gt 0.0] ne [area_of s, c gt 0.0]] [ tangled = true ]
+            c = c add 1
+        ]
+    ]
+    if [not tangled] [ = 0 ]
+    int rule = 5
+    if [largest lt 0.0] [ rule = 6 ]
+    = region to, rule
+]
+
+fn offset_contour [ptr Shape to, ptr Shape s, int c, float by, float tolerance] int [
+    int n = curves s, c
+    begin to, s.closed[c]
+    if [n eq 0] [ = 0 ]
+    float room = tolerance
+    int i = 0
+    float lx = 0.0
+    float ly = 0.0
+    bool had = false
+    # The direction in which the first curve leaves closes the circle.
+    float sx = 0.0
+    float sy = 0.0
+    bool first_line = false
+    int first_curve = 0
+    while [i lt n] [
+        curve s, c, i
+        bool line = straight
+        leaving []
+        if [dx ne 0.0 or dy ne 0.0] [
+            if [had] [ join to, lx, ly, dx, dy, by, line ]
+            else [
+                sx = dx
+                sy = dy
+                first_line = line
+                first_curve = i
+            ]
+            had = true
+            offset_curve to, by, room, 0
+            curve s, c, i
+            arriving []
+            lx = dx
+            ly = dy
+        ]
+        i = i add 1
+    ]
+    if [not s.closed[c] or not had] [ = 0 ]
+    # Close with the corner at the first point, then drop the doubled point.
+    curve s, c, first_curve
+    join to, lx, ly, sx, sy, by, first_line
+    int first = s.first[c] mul 6
+    int start = to.first[to.count sub 1] mul 6
+    int last = [to.n sub 1] mul 6
+    if [size_of [to.d[start] sub to.d[last]] add size_of [to.d[start add 1] sub to.d[last add 1]] lt 0.000001] [ = close_up to ]
+    if [corner_met] [
+        # A single corner stands for both ends.
+        to.d[start] = to.d[last]
+        to.d[start add 1] = to.d[last add 1]
+        = close_up to
+    ]
+    = 0
+]
+
+# One curve, cut in halves until its moved ends and handles are close enough.
+fn offset_curve [ptr Shape to, float by, float tolerance, int depth] int [
+    float a0 = q0
+    float a1 = q1
+    float a2 = q2
+    float a3 = q3
+    float a4 = q4
+    float a5 = q5
+    float a6 = q6
+    float a7 = q7
+    bool line = straight
+    leaving []
+    float ux = dx
+    float uy = dy
+    arriving []
+    float vx = dx
+    float vy = dy
+    on_curve 0.5
+    unit []
+    float mx = px add [dy mul by]
+    float my = py sub [dx mul by]
+    q0 = a0 add [uy mul by]
+    q1 = a1 sub [ux mul by]
+    q6 = a6 add [vy mul by]
+    q7 = a7 sub [vx mul by]
+    if [line] [
+        q2 = q0
+        q3 = q1
+        q4 = q6
+        q5 = q7
+        = put_offset to
+    ]
+    float ox = a6 sub a0
+    float oy = a7 sub a1
+    float k = 1.0
+    float chord = ox mul ox add [oy mul oy]
+    if [chord gt 0.0000001] [ k = [[q6 sub q0] mul ox add [[q7 sub q1] mul oy]] div chord ]
+    if [k le 0.0] [ = folded to, a0, a1, a2, a3, a4, a5, a6, a7, by ]
+    q2 = q0 add [[a2 sub a0] mul k]
+    q3 = q1 add [[a3 sub a1] mul k]
+    q4 = q6 add [[a4 sub a6] mul k]
+    q5 = q7 add [[a5 sub a7] mul k]
+    on_curve 0.5
+    if [depth ge 6 or length [px sub mx], [py sub my] le tolerance] [ = put_offset to ]
+    int half = 0
+    while [half lt 2] [
+        q0 = a0
+        q1 = a1
+        q2 = a2
+        q3 = a3
+        q4 = a4
+        q5 = a5
+        q6 = a6
+        q7 = a7
+        straight = false
+        if [half eq 0] [ cut_curve 0.0, 0.5 ] else [ cut_curve 0.5, 1.0 ]
+        offset_curve to, by, tolerance, [depth add 1]
+        half = half add 1
+    ]
+    = 0
+]
+
+# A bend tighter than the distance turns inside out. Going back to the old
+# outline between short straight pieces winds that part the other way, so
+# `region` throws it out.
+fn folded [ptr Shape to, float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7, float by] int [
+    float ex = q6
+    float ey = q7
+    if [to.first[to.count] eq to.first[to.count sub 1]] [ corner to, q0, q1 ]
+    tangled = true
+    int i = 0
+    while [i lt 6] [
+        q0 = a0
+        q1 = a1
+        q2 = a2
+        q3 = a3
+        q4 = a4
+        q5 = a5
+        q6 = a6
+        q7 = a7
+        straight = false
+        float u = i
+        on_curve [u div 6.0]
+        float ax = px
+        float ay = py
+        on_curve [[u add 1.0] div 6.0]
+        dx = px sub ax
+        dy = py sub ay
+        unit []
+        corner to, ax, ay
+        corner to, [ax add [dy mul by]], [ay sub [dx mul by]]
+        corner to, [px add [dy mul by]], [py sub [dx mul by]]
+        i = i add 1
+    ]
+    corner to, a6, a7
+    = corner to, ex, ey
+]
+
+fn put_offset [ptr Shape to] int [
+    int start = to.first[to.count sub 1]
+    if [to.n gt start] [
+        int at = [to.n sub 1] mul 6
+        if [size_of [to.d[at] sub q0] add size_of [to.d[at add 1] sub q1] gt 0.000001 and not corner_met] [ corner to, q0, q1 ]
+        if [corner_met] [
+            q0 = to.d[at]
+            q1 = to.d[at add 1]
+            q2 = q0
+            q3 = q1
+        ]
+    ]
+    corner_met = false
+    = put_curve to
+]
+
+# What lies between two moved curves. (ax, ay) and (bx, by) are the directions
+# before and after. `corner_met` says that one point stands for both ends.
+bool corner_met = false
+fn join [ptr Shape to, float ax, float ay, float bx, float by, float d, bool line] int [
+    corner_met = false
+    float cross = ax mul by sub [ay mul bx]
+    float dot = ax mul bx add [ay mul by]
+    if [size_of cross lt 0.0001 and dot gt 0.0] [ = 0 ]
+    int at = [to.n sub 1] mul 6
+    float x = to.d[at]
+    float y = to.d[at add 1]
+    bool before = to.d[at add 2] eq 0.0 and to.d[at add 3] eq 0.0
+    # The point of the old outline, and where both moved lines meet.
+    float ox = x sub [ay mul d]
+    float oy = y add [ax mul d]
+    float k = 0.0
+    if [dot gt 0.0 sub 0.99] [ k = d div [1.0 add dot] ]
+    float mx = ox add [[ay add by] mul k]
+    float my = oy sub [[ax add bx] mul k]
+    bool gap = cross mul d gt 0.0
+    if [gap] [
+        # Sharp up to four times the distance, like the miter of a stroke.
+        if [dot lt 0.0 sub 0.875] [ = corner to, [ox add [by mul d]], [oy sub [bx mul d]] ]
+        if [before] [
+            to.d[at] = mx
+            to.d[at add 1] = my
+        ] else [ corner to, mx, my ]
+        if [line] [ corner_met = true ]
+        else [ corner to, [ox add [by mul d]], [oy sub [bx mul d]] ]
+        = 0
+    ]
+    if [before and line and k ne 0.0 and to.n gt 1] [
+        # Fine as long as the lines are longer than what they lose.
+        float loses = length [mx sub x], [my sub y]
+        float long = 0.0
+        if [to.n sub 1 gt to.first[to.count sub 1]] [ long = length [to.d[at sub 6] sub x], [to.d[at sub 5] sub y] ]
+        if [loses lt long mul 0.5 and loses lt [length [q6 sub q0], [q7 sub q1]] mul 0.5] [
+            to.d[at] = mx
+            to.d[at add 1] = my
+            corner_met = true
+            = 0
+        ]
+    ]
+    tangled = true
+    corner to, ox, oy
+    = corner to, [ox add [by mul d]], [oy sub [bx mul d]]
+]
+
+# Regions. Outlines are cut into straight edges on a fine grid, every edge is
+# cut where it meets another, and the edges with the inside on exactly one side
+# are strung together again.
+ptr float x0 = null
+ptr float y0 = null
+ptr float x1 = null
+ptr float y1 = null
+# How often the first and the second operand wind around, across the edge.
+ptr int wa = null
+ptr int wb = null
+int edges = 0
+int edge_room = 0
+float grid = 1.0
+bool snapped = false
+
+# Cuts found: which edge and where.
+ptr int cut_edge = null
+ptr float cut_x = null
+ptr float cut_y = null
+int cuts_found = 0
+int cut_room = 0
+
+# For sorting.
+ptr int order = null
+ptr float key = null
+int order_room = 0
+
+fn region_start [] int [
+    edges = 0
+    snapped = false
+    = 0
+]
+
+fn add_edge [float ax, float ay, float bx, float by, int a, int b] int [
+    if [edges eq edge_room] [
+        edge_room = edge_room mul 2 add 512
+        if [x0] [
+            x0 = sys.realloc x0, edge_room
+            y0 = sys.realloc y0, edge_room
+            x1 = sys.realloc x1, edge_room
+            y1 = sys.realloc y1, edge_room
+            wa = sys.realloc wa, edge_room
+            wb = sys.realloc wb, edge_room
+        ] else [
+            x0 = sys.alloc edge_room
+            y0 = sys.alloc edge_room
+            x1 = sys.alloc edge_room
+            y1 = sys.alloc edge_room
+            wa = sys.alloc edge_room
+            wb = sys.alloc edge_room
+        ]
+    ]
+    x0[edges] = ax
+    y0[edges] = ay
+    x1[edges] = bx
+    y1[edges] = by
+    wa[edges] = a
+    wb[edges] = b
+    edges = edges add 1
+    = 0
+]
+
+# How many straight pieces the current curve needs.
+fn steps [float tolerance] int [
+    if [straight] [ = 1 ]
+    float a = length [q0 sub [2.0 mul q2] add q4], [q1 sub [2.0 mul q3] add q5]
+    float b = length [q2 sub [2.0 mul q4] add q6], [q3 sub [2.0 mul q5] add q7]
+    float want = sqrt [0.75 mul [most a, b] div tolerance]
+    = [[within want, 0.0, 500.0] as int] add 1
+]
+
+fn region_add [ptr Shape s, ptr float m, int set, float tolerance] int [
+    int c = 0
+    int a = 1
+    int b = 0
+    if [set eq 1] [
+        a = 0
+        b = 1
+    ]
+    while [c lt s.count] [
+        int n = curves s, c
+        int i = 0
+        int start = edges
+        while [i lt n] [
+            curve s, c, i
+            int cuts = steps tolerance
+            int k = 1
+            float fx = q0
+            float fy = q1
+            while [k le cuts] [
+                float u = k
+                if [k eq cuts] [
+                    px = q6
+                    py = q7
+                ] else [ on_curve [u div cuts] ]
+                add_edge fx, fy, px, py, a, b
+                fx = px
+                fy = py
+                k = k add 1
+            ]
+            i = i add 1
+        ]
+        if [edges gt start and not s.closed[c]] [ add_edge x1[edges sub 1], y1[edges sub 1], x0[start], y0[start], a, b ]
+        if [m] [
+            i = start
+            while [i lt edges] [
+                float x = x0[i]
+                float y = y0[i]
+                x0[i] = m[0] mul x add [m[2] mul y] add m[4]
+                y0[i] = m[1] mul x add [m[3] mul y] add m[5]
+                x = x1[i]
+                y = y1[i]
+                x1[i] = m[0] mul x add [m[2] mul y] add m[4]
+                y1[i] = m[1] mul x add [m[3] mul y] add m[5]
+                i = i add 1
+            ]
+        ]
+        c = c add 1
+    ]
+    = 0
+]
+
+# Puts every point on a grid that divides the whole extent into 2^24 steps, so
+# products of two distances are exact.
+fn snap [] int [
+    if [snapped] [ = 0 ]
+    snapped = true
+    float far = 0.000001
+    int i = 0
+    while [i lt edges] [
+        far = most far, [most [most [size_of x0[i]], [size_of y0[i]]], [most [size_of x1[i]], [size_of y1[i]]]]
+        i = i add 1
+    ]
+    grid = 1.0
+    while [grid mul 16777216.0 lt far] [ grid = grid mul 2.0 ]
+    while [grid mul 8388608.0 gt far] [ grid = grid div 2.0 ]
+    i = 0
+    while [i lt edges] [
+        x0[i] = floor [x0[i] div grid add 0.5]
+        y0[i] = floor [y0[i] div grid add 0.5]
+        x1[i] = floor [x1[i] div grid add 0.5]
+        y1[i] = floor [y1[i] div grid add 0.5]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn order_for [int n] int [
+    if [n gt order_room] [
+        order_room = n mul 2
+        if [order] [
+            sys.free order
+            sys.free key
+        ]
+        order = sys.alloc order_room
+        key = sys.alloc order_room
+    ]
+    = 0
+]
+
+# Sorts order[0 .. n] by key (heap sort).
+fn sort [int n] int [
+    int start = n div 2
+    int end = n
+    while [end gt 1] [
+        if [start gt 0] [ start = start sub 1 ]
+        else [
+            end = end sub 1
+            int o = order[end]
+            order[end] = order[0]
+            order[0] = o
+        ]
+        int at = start
+        int value = order[at]
+        float k = key[value]
+        while [at mul 2 add 1 lt end] [
+            int child = at mul 2 add 1
+            if [child add 1 lt end] [ if [key[order[child add 1]] gt key[order[child]]] [ child = child add 1 ] ]
+            if [key[order[child]] le k] [ break ]
+            order[at] = order[child]
+            at = child
+        ]
+        order[at] = value
+    ]
+    = 0
+]
+
+fn add_cut [int e, float x, float y] int [
+    if [[x eq x0[e] and y eq y0[e]] or [x eq x1[e] and y eq y1[e]]] [ = 0 ]
+    if [cuts_found eq cut_room] [
+        cut_room = cut_room mul 2 add 256
+        if [cut_edge] [
+            cut_edge = sys.realloc cut_edge, cut_room
+            cut_x = sys.realloc cut_x, cut_room
+            cut_y = sys.realloc cut_y, cut_room
+        ] else [
+            cut_edge = sys.alloc cut_room
+            cut_x = sys.alloc cut_room
+            cut_y = sys.alloc cut_room
+        ]
+    ]
+    cut_edge[cuts_found] = e
+    cut_x[cuts_found] = x
+    cut_y[cuts_found] = y
+    cuts_found = cuts_found add 1
+    = 1
+]
+
+# Cuts edge e at a point that lies on it, or closer than the grid can tell.
+fn cut_near [int e, float x, float y] int [
+    float ex = x1[e] sub x0[e]
+    float ey = y1[e] sub y0[e]
+    float along = [x sub x0[e]] mul ex add [[y sub y0[e]] mul ey]
+    float long = ex mul ex add [ey mul ey]
+    if [along le 0.0 or along ge long] [ = 0 ]
+    float off = ex mul [y sub y0[e]] sub [ey mul [x sub x0[e]]]
+    if [off mul off gt long mul 0.51] [ = 0 ]
+    = add_cut e, x, y
+]
+
+fn meet [int a, int b] int [
+    float ax = x0[a]
+    float ay = y0[a]
+    float bx = x1[a] sub ax
+    float by = y1[a] sub ay
+    float cx = x0[b]
+    float cy = y0[b]
+    float ex = x1[b] sub cx
+    float ey = y1[b] sub cy
+    int n = cut_near a, cx, cy
+    n = n add cut_near a, x1[b], y1[b]
+    n = n add cut_near b, ax, ay
+    n = n add cut_near b, x1[a], y1[a]
+    if [n gt 0] [ = n ]
+    float s0 = bx mul [cy sub ay] sub [by mul [cx sub ax]]
+    float s1 = bx mul [y1[b] sub ay] sub [by mul [x1[b] sub ax]]
+    float s2 = ex mul [ay sub cy] sub [ey mul [ax sub cx]]
+    float s3 = ex mul [y1[a] sub cy] sub [ey mul [x1[a] sub cx]]
+    if [[s0 gt 0.0] eq [s1 gt 0.0] or [s2 gt 0.0] eq [s3 gt 0.0]] [ = 0 ]
+    if [s0 eq 0.0 or s1 eq 0.0 or s2 eq 0.0 or s3 eq 0.0] [ = 0 ]
+    float u = s2 div [s2 sub s3]
+    float x = floor [ax add [u mul bx] add 0.5]
+    float y = floor [ay add [u mul by] add 0.5]
+    = add_cut a, x, y add [add_cut b, x, y]
+]
+
+# Finds where edges meet. With `any` it stops at the first place.
+fn find_cuts [bool any] int [
+    cuts_found = 0
+    order_for edges
+    int i = 0
+    while [i lt edges] [
+        order[i] = i
+        key[i] = least x0[i], x1[i]
+        i = i add 1
+    ]
+    sort edges
+    i = 0
+    while [i lt edges] [
+        int a = order[i]
+        float right = most x0[a], x1[a]
+        float top = least y0[a], y1[a]
+        float bottom = most y0[a], y1[a]
+        int k = i add 1
+        while [k lt edges] [
+            int b = order[k]
+            if [key[b] gt right add 1.0] [ break ]
+            if [[y0[b] le bottom add 1.0 or y1[b] le bottom add 1.0] and [y0[b] ge top sub 1.0 or y1[b] ge top sub 1.0]] [
+                meet a, b
+                if [any and cuts_found gt 0] [ = cuts_found ]
+            ]
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    = cuts_found
+]
+
+fn region_crosses [] bool [
+    snap []
+    = find_cuts true gt 0
+]
+
+fn cut_all [] int [
+    # Cuts by edge, and along each edge from its start.
+    order_for cuts_found
+    int i = 0
+    while [i lt cuts_found] [
+        int e = cut_edge[i]
+        float ex = x1[e] sub x0[e]
+        float ey = y1[e] sub y0[e]
+        float along = [cut_x[i] sub x0[e]] mul ex add [[cut_y[i] sub y0[e]] mul ey]
+        order[i] = i
+        key[i] = within [along div [ex mul ex add [ey mul ey]]], 0.0, 0.999
+        key[i] = key[i] add e
+        i = i add 1
+    ]
+    sort cuts_found
+    i = 0
+    while [i lt cuts_found] [
+        int e = cut_edge[order[i]]
+        float ex = x1[e]
+        float ey = y1[e]
+        float fx = cut_x[order[i]]
+        float fy = cut_y[order[i]]
+        x1[e] = fx
+        y1[e] = fy
+        i = i add 1
+        while [i lt cuts_found] [
+            int o = order[i]
+            if [cut_edge[o] ne e] [ break ]
+            if [cut_x[o] ne fx or cut_y[o] ne fy] [
+                add_edge fx, fy, cut_x[o], cut_y[o], wa[e], wb[e]
+                fx = cut_x[o]
+                fy = cut_y[o]
+            ]
+            i = i add 1
+        ]
+        add_edge fx, fy, ex, ey, wa[e], wb[e]
+    ]
+    = 0
+]
+
+# Turns edges to go to the right (or down) and lets equal ones become one.
+fn merge [] int [
+    int n = 0
+    int i = 0
+    order_for edges
+    while [i lt edges] [
+        if [x0[i] ne x1[i] or y0[i] ne y1[i]] [
+            bool turn = x0[i] gt x1[i] or [x0[i] eq x1[i] and y0[i] gt y1[i]]
+            float ax = x0[i]
+            float ay = y0[i]
+            float bx = x1[i]
+            float by = y1[i]
+            int a = wa[i]
+            int b = wb[i]
+            if [turn] [
+                x0[n] = bx
+                y0[n] = by
+                x1[n] = ax
+                y1[n] = ay
+                wa[n] = 0 sub a
+                wb[n] = 0 sub b
+            ] else [
+                x0[n] = ax
+                y0[n] = ay
+                x1[n] = bx
+                y1[n] = by
+                wa[n] = a
+                wb[n] = b
+            ]
+            order[n] = n
+            key[n] = x0[n] mul 67108864.0 add y0[n]
+            n = n add 1
+        ]
+        i = i add 1
+    ]
+    edges = n
+    sort edges
+    # Among edges from the same point look for one with the same end.
+    i = 0
+    while [i lt edges] [
+        int e = order[i]
+        int k = i add 1
+        if [x0[e] ne x1[e] or y0[e] ne y1[e]] [
+            while [k lt edges] [
+                int o = order[k]
+                if [key[o] ne key[e]] [ break ]
+                if [x1[o] eq x1[e] and y1[o] eq y1[e]] [
+                    wa[e] = wa[e] add wa[o]
+                    wb[e] = wb[e] add wb[o]
+                    x1[o] = x0[o]
+                    y1[o] = y0[o]
+                    wa[o] = 0
+                    wb[o] = 0
+                ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Edges sorted into bands, so a ray only looks at the ones it can hit. `v` runs
+# across the bands: y for level rays, x for upright ones.
+ptr int band_first = null
+ptr int band_edge = null
+int band_room = 0
+int bands = 0
+float band_low = 0.0
+float band_size = 1.0
+int max_bands = 1024
+
+fn band_of [float v] int [ = [within [[v sub band_low] div band_size], 0.0, [bands sub 1]] as int ]
+
+fn make_bands [ptr float a, ptr float b] int [
+    if [not band_first] [ band_first = sys.alloc [max_bands add 2] ]
+    bands = [edges div 4 add 1]
+    if [bands gt max_bands] [ bands = max_bands ]
+    float hi = 0.0 sub 1000000000.0
+    band_low = 1000000000.0
+    int i = 0
+    while [i lt edges] [
+        band_low = least band_low, [least a[i], b[i]]
+        hi = most hi, [most a[i], b[i]]
+        i = i add 1
+    ]
+    band_size = [hi sub band_low] div bands
+    if [not [band_size gt 0.0]] [ band_size = 1.0 ]
+    i = 0
+    while [i le bands add 1] [
+        band_first[i] = 0
+        i = i add 1
+    ]
+    i = 0
+    while [i lt edges] [
+        int k = band_of [least a[i], b[i]]
+        int last = band_of [most a[i], b[i]]
+        while [k le last] [
+            band_first[k add 2] = band_first[k add 2] add 1
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    i = 2
+    while [i le bands add 1] [
+        band_first[i] = band_first[i] add band_first[i sub 1]
+        i = i add 1
+    ]
+    if [band_first[bands add 1] gt band_room] [
+        band_room = band_first[bands add 1] mul 2
+        if [band_edge] [ sys.free band_edge ]
+        band_edge = sys.alloc band_room
+    ]
+    i = 0
+    while [i lt edges] [
+        int k = band_of [least a[i], b[i]]
+        int last = band_of [most a[i], b[i]]
+        while [k le last] [
+            band_edge[band_first[k add 1]] = i
+            band_first[k add 1] = band_first[k add 1] add 1
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# How both operands wind around a point just before (u, v), looking along u.
+int around_a = 0
+int around_b = 0
+fn wind [ptr float au, ptr float av, ptr float bu, ptr float bv, float u, float v] int [
+    around_a = 0
+    around_b = 0
+    int band = band_of v
+    int i = band_first[band]
+    int end = band_first[band add 1]
+    int a = 0
+    int b = 0
+    while [i lt end] [
+        int e = band_edge[i]
+        float v0 = av[e]
+        float v1 = bv[e]
+        if [[v0 le v] ne [v1 le v]] [
+            float x = au[e] add [[v sub v0] div [v1 sub v0] mul [bu[e] sub au[e]]]
+            if [x lt u] [
+                if [v1 gt v0] [
+                    a = a add wa[e]
+                    b = b add wb[e]
+                ] else [
+                    a = a sub wa[e]
+                    b = b sub wb[e]
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    around_a = a
+    around_b = b
+    = 0
+]
+
+# 1 both together, 2 the first without the second, 3 where both are, 4 where
+# only one is; 5 and 6: the first alone where it winds clockwise, or the other
+# way.
+fn inside [int rule, int a, int b] bool [
+    if [rule eq 5] [ = a gt 0 ]
+    if [rule eq 6] [ = a lt 0 ]
+    bool p = a ne 0
+    bool q = b ne 0
+    if [rule eq 1] [ = p or q ]
+    if [rule eq 2] [ = p and not q ]
+    if [rule eq 3] [ = p and q ]
+    = p ne q
+]
+
+# Works the region out and writes its outline. The inside ends up on the right
+# of every edge, so outer contours go clockwise.
+fn region [ptr Shape to, int rule] int [
+    clear to
+    snap []
+    int round = 0
+    while [round lt 6] [
+        if [find_cuts false eq 0] [ break ]
+        cut_all []
+        round = round add 1
+    ]
+    merge []
+    # wa becomes the answer: 1 keep, 2 keep turned around, 0 drop. That can only
+    # happen when all are known, so it waits in cut_edge.
+    int need = edges
+    while [cut_room lt need] [
+        cuts_found = cut_room
+        add_cut_room []
+    ]
+    int pass = 0
+    while [pass lt 2] [
+        if [pass eq 0] [ make_bands y0, y1 ] else [ make_bands x0, x1 ]
+        int i = 0
+        while [i lt edges] [
+            float ex = x1[i] sub x0[i]
+            float ey = y1[i] sub y0[i]
+            bool level = ex gt [size_of ey]
+            if [ex eq 0.0 and ey eq 0.0 or [wa[i] eq 0 and wb[i] eq 0]] [ cut_edge[i] = 0 ]
+            else [
+                if [pass eq 0 and not level] [
+                    float mx = [x0[i] add x1[i]] div 2.0
+                    float my = [y0[i] add y1[i]] div 2.0
+                    wind x0, y0, x1, y1, mx, my
+                    # Going up on the left side is clockwise.
+                    int a = 0 sub around_a
+                    int b = 0 sub around_b
+                    int sign = 1
+                    if [ey gt 0.0] [ sign = 0 sub 1 ]
+                    bool left = inside rule, a, b
+                    bool right = inside rule, [a add [wa[i] mul sign]], [b add [wb[i] mul sign]]
+                    int keep = 0
+                    if [left ne right] [
+                        # Up when the inside is on the right.
+                        keep = 1
+                        if [right eq [ey gt 0.0]] [ keep = 2 ]
+                    ]
+                    cut_edge[i] = keep
+                ]
+                if [pass eq 1 and level] [
+                    float mx = [x0[i] add x1[i]] div 2.0
+                    float my = [y0[i] add y1[i]] div 2.0
+                    wind y0, x0, y1, x1, my, mx
+                    bool above = inside rule, around_a, around_b
+                    bool below = inside rule, [around_a add wa[i]], [around_b add wb[i]]
+                    int keep = 0
+                    if [above ne below] [
+                        keep = 1
+                        if [above] [ keep = 2 ]
+                    ]
+                    cut_edge[i] = keep
+                ]
+            ]
+            i = i add 1
+        ]
+        pass = pass add 1
+    ]
+    int n = 0
+    int i = 0
+    while [i lt edges] [
+        int keep = cut_edge[i]
+        if [keep gt 0] [
+            float ax = x0[i]
+            float ay = y0[i]
+            float bx = x1[i]
+            float by = y1[i]
+            if [keep eq 1] [
+                x0[n] = ax
+                y0[n] = ay
+                x1[n] = bx
+                y1[n] = by
+            ] else [
+                x0[n] = bx
+                y0[n] = by
+                x1[n] = ax
+                y1[n] = ay
+            ]
+            wa[n] = 1
+            n = n add 1
+        ]
+        i = i add 1
+    ]
+    edges = n
+    = string_up to
+]
+
+fn add_cut_room [] int [
+    cut_room = cut_room mul 2 add 256
+    if [cut_edge] [
+        cut_edge = sys.realloc cut_edge, cut_room
+        cut_x = sys.realloc cut_x, cut_room
+        cut_y = sys.realloc cut_y, cut_room
+    ] else [
+        cut_edge = sys.alloc cut_room
+        cut_x = sys.alloc cut_room
+        cut_y = sys.alloc cut_room
+    ]
+    = 0
+]
+
+# The place in `order` of the first edge that starts with this key.
+fn seek [float want] int [
+    int lo = 0
+    int hi = edges
+    while [lo lt hi] [
+        int mid = [lo add hi] div 2
+        if [key[order[mid]] lt want] [ lo = mid add 1 ] else [ hi = mid ]
+    ]
+    = lo
+]
+
+fn string_up [ptr Shape to] int [
+    order_for edges
+    int i = 0
+    while [i lt edges] [
+        order[i] = i
+        key[i] = x0[i] mul 67108864.0 add y0[i]
+        i = i add 1
+    ]
+    sort edges
+    i = 0
+    while [i lt edges] [
+        if [wa[i] eq 1] [
+            int start = to.n
+            begin to, true
+            int e = i
+            float round = 0.0
+            float area = 0.0
+            while [true] [
+                wa[e] = 0
+                corner to, x0[e], y0[e]
+                float ex = x1[e] sub x0[e]
+                float ey = y1[e] sub y0[e]
+                round = round add length ex, ey
+                area = area add [x0[e] sub x0[i]] mul ey sub [[y0[e] sub y0[i]] mul ex]
+                if [x1[e] eq x0[i] and y1[e] eq y0[i]] [ break ]
+                # Turn as far right as possible, to stay on the same piece.
+                float want = x1[e] mul 67108864.0 add y1[e]
+                int at = seek want
+                int best = 0 sub 1
+                float turn = 0.0 sub 10.0
+                while [at lt edges] [
+                    int o = order[at]
+                    if [key[o] ne want] [ break ]
+                    if [wa[o] eq 1] [
+                        float ox = x1[o] sub x0[o]
+                        float oy = y1[o] sub y0[o]
+                        float angle = atan2 [ex mul oy sub [ey mul ox]], [ex mul ox add [ey mul oy]]
+                        if [angle gt turn] [
+                            turn = angle
+                            best = o
+                        ]
+                    ]
+                    at = at add 1
+                ]
+                if [best lt 0] [ break ]
+                e = best
+            ]
+            if [size_of area le round mul 2.0] [
+                to.n = start
+                to.count = to.count sub 1
+                to.first[to.count] = start
+            ] else [ tidy to ]
+        ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt to.n] [
+        to.d[i mul 6] = to.d[i mul 6] mul grid
+        to.d[i mul 6 add 1] = to.d[i mul 6 add 1] mul grid
+        i = i add 1
+    ]
+    = 0
+]
+
+# Drops points in the middle of a straight line from the last contour.
+fn tidy [ptr Shape to] int [
+    int first = to.first[to.count sub 1]
+    int n = to.n sub first
+    ptr float d = to.d
+    int kept = 0
+    int i = 0
+    float ax = d[[to.n sub 1] mul 6]
+    float ay = d[[to.n sub 1] mul 6 add 1]
+    while [i lt n] [
+        int at = [first add i] mul 6
+        int next = [first add [[i add 1] mod n]] mul 6
+        float x = d[at]
+        float y = d[at add 1]
+        float bx = d[next]
+        float by = d[next add 1]
+        if [i eq n sub 1 and kept gt 0] [
+            bx = d[first mul 6]
+            by = d[first mul 6 add 1]
+        ]
+        float wx = bx sub ax
+        float wy = by sub ay
+        float off = wx mul [y sub ay] sub [wy mul [x sub ax]]
+        float ahead = [bx sub x] mul [x sub ax] add [[by sub y] mul [y sub ay]]
+        if [ahead le 0.0 or off mul off gt 2.0 mul [wx mul wx add [wy mul wy]]] [
+            int to_at = [first add kept] mul 6
+            d[to_at] = x
+            d[to_at add 1] = y
+            kept = kept add 1
+            ax = x
+            ay = y
+        ]
+        i = i add 1
+    ]
+    to.n = first add kept
+    to.first[to.count] = to.n
+    = 0
+]
+
+# Joins two shapes with a rule of `inside`; `m` moves the second one first.
+pub fn combine [ptr Shape to, ptr Shape a, ptr Shape b, ptr float m, int rule, float tolerance] int [
+    region_start []
+    region_add a, null, 0, tolerance
+    region_add b, m, 1, tolerance
+    = region to, rule
+]
+
+# Leaves only the outside of an outline whose parts overlap. False, and nothing
+# done, when none do.
+pub fn untangle [ptr Shape to, ptr Shape s, float tolerance] bool [
+    region_start []
+    region_add s, null, 0, tolerance
+    if [not region_crosses []] [ = false ]
+    region to, 1
+    = true
+]
+
+# Bounds.
+pub float left = 0.0
+pub float top = 0.0
+pub float right = 0.0
+pub float bottom = 0.0
+
+pub fn no_bounds [] int [
+    left = 1000000000.0
+    top = left
+    right = 0.0 sub left
+    bottom = right
+    = 0
+]
+pub fn has_bounds [] bool [ = left le right and top le bottom ]
+
+fn reach [float x, float y] int [
+    if [x lt left] [ left = x ]
+    if [x gt right] [ right = x ]
+    if [y lt top] [ top = y ]
+    if [y gt bottom] [ bottom = y ]
+    = 0
+]
+
+# Where a coordinate of a curve turns around, between 0 and 1.
+fn reach_turns [float a, float b, float c, float d] int [
+    # The derivative: k u^2 + 2 l u + o.
+    float o = b sub a
+    float l = a sub [2.0 mul b] add c
+    float k = d sub a add [3.0 mul [b sub c]]
+    float r0 = 0.0 sub 1.0
+    float r1 = r0
+    if [size_of k lt 0.000000001 mul [size_of l add size_of o]] [
+        if [l ne 0.0] [ r0 = [0.0 sub o] div [2.0 mul l] ]
+    ] else [
+        float root = l mul l sub [k mul o]
+        if [root ge 0.0 and k ne 0.0] [
+            root = sqrt root
+            r0 = [[0.0 sub l] sub root] div k
+            r1 = [[0.0 sub l] add root] div k
+        ]
+    ]
+    if [r0 gt 0.0 and r0 lt 1.0] [
+        on_curve r0
+        reach px, py
+    ]
+    if [r1 gt 0.0 and r1 lt 1.0] [
+        on_curve r1
+        reach px, py
+    ]
+    = 0
+]
+
+fn move_curve [ptr float m] int [
+    float x = q0
+    q0 = m[0] mul x add [m[2] mul q1] add m[4]
+    q1 = m[1] mul x add [m[3] mul q1] add m[5]
+    x = q2
+    q2 = m[0] mul x add [m[2] mul q3] add m[4]
+    q3 = m[1] mul x add [m[3] mul q3] add m[5]
+    x = q4
+    q4 = m[0] mul x add [m[2] mul q5] add m[4]
+    q5 = m[1] mul x add [m[3] mul q5] add m[5]
+    x = q6
+    q6 = m[0] mul x add [m[2] mul q7] add m[4]
+    q7 = m[1] mul x add [m[3] mul q7] add m[5]
+    = 0
+]
+
+# Grows the bounds by contours c0 to c1 (without c1), moved by m.
+pub fn bound_fill [ptr Shape s, ptr float m, int c0, int c1] int [
+    while [c0 lt c1] [
+        int n = curves s, c0
+        int i = 0
+        while [i lt n] [
+            curve s, c0, i
+            move_curve m
+            reach q0, q1
+            reach q6, q7
+            if [not straight] [
+                reach_turns q0, q2, q4, q6
+                reach_turns q1, q3, q5, q7
+            ]
+            i = i add 1
+        ]
+        c0 = c0 add 1
+    ]
+    = 0
+]
+
+fn reach_from [ptr float m, float x, float y] int [
+    = reach [m[0] mul x add [m[2] mul y] add m[4]], [m[1] mul x add [m[3] mul y] add m[5]]
+]
+
+# The same for a stroke: `half` its width, ends flat, round or square (0, 1, 2)
+# and corners sharp, round or bevel. The width is scaled by the matrix too.
+pub fn bound_stroke [ptr Shape s, ptr float m, float half, int cap, int join_kind] int [
+    float rx = half mul length m[0], m[2]
+    float ry = half mul length m[1], m[3]
+    int c = 0
+    while [c lt s.count] [
+        int n = curves s, c
+        float bx = 0.0
+        float by = 0.0
+        bool had = false
+        float fx = 0.0
+        float fy = 0.0
+        int i = 0
+        while [i lt n] [
+            curve s, c, i
+            leaving []
+            if [dx ne 0.0 or dy ne 0.0] [
+                if [had] [ bound_corner m, bx, by, dx, dy, half, join_kind, rx, ry ]
+                else [
+                    fx = dx
+                    fy = dy
+                    if [not s.closed[c]] [ bound_end m, [0.0 sub dx], [0.0 sub dy], half, cap, rx, ry ]
+                ]
+                had = true
+                int cuts = 1
+                if [not straight] [ cuts = 24 ]
+                int k = 0
+                while [k le cuts] [
+                    float u = k
+                    if [k eq 0] [ leaving [] ]
+                    if [k eq cuts] [ arriving [] ]
+                    float hx = dx
+                    float hy = dy
+                    on_curve [u div cuts]
+                    if [k gt 0 and k lt cuts] [
+                        unit []
+                        hx = dx
+                        hy = dy
+                    ]
+                    reach_from m, [px sub [hy mul half]], [py add [hx mul half]]
+                    reach_from m, [px add [hy mul half]], [py sub [hx mul half]]
+                    k = k add 1
+                ]
+                arriving []
+                bx = dx
+                by = dy
+                if [i eq n sub 1 and not s.closed[c]] [
+                    q0 = q6
+                    q1 = q7
+                    bound_end m, bx, by, half, cap, rx, ry
+                ]
+            ]
+            i = i add 1
+        ]
+        if [had and s.closed[c]] [
+            curve s, c, 0
+            bound_corner m, bx, by, fx, fy, half, join_kind, rx, ry
+        ]
+        c = c add 1
+    ]
+    = 0
+]
+
+fn bound_round [ptr float m, float rx, float ry] int [
+    float x = m[0] mul q0 add [m[2] mul q1] add m[4]
+    float y = m[1] mul q0 add [m[3] mul q1] add m[5]
+    reach [x sub rx], [y sub ry]
+    = reach [x add rx], [y add ry]
+]
+
+fn bound_end [ptr float m, float ax, float ay, float half, int cap, float rx, float ry] int [
+    if [cap eq 1] [ = bound_round m, rx, ry ]
+    if [cap eq 2] [
+        float x = q0 add [ax mul half]
+        float y = q1 add [ay mul half]
+        reach_from m, [x sub [ay mul half]], [y add [ax mul half]]
+        reach_from m, [x add [ay mul half]], [y sub [ax mul half]]
+    ]
+    = 0
+]
+
+# The corner at the start of the current curve.
+fn bound_corner [ptr float m, float ax, float ay, float bx, float by, float half, int join_kind, float rx, float ry] int [
+    float cross = ax mul by sub [ay mul bx]
+    float dot = ax mul bx add [ay mul by]
+    if [size_of cross lt 0.001 and dot gt 0.0] [ = 0 ]
+    if [join_kind eq 1] [ = bound_round m, rx, ry ]
+    if [join_kind eq 0 and dot gt 0.0 sub miter_dot] [
+        float k = half div [1.0 add dot]
+        if [cross lt 0.0] [ k = 0.0 sub k ]
+        reach_from m, [q0 add [[ay add by] mul k]], [q1 sub [[ax add bx] mul k]]
+    ]
+    = 0
+]
+# Sharp corners up to a miter of ten times the width: 1 - 2 / 10^2.
+float miter_dot = 0.98

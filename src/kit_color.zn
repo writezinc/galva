@@ -1,0 +1,487 @@
+# The colour swatch, its picker, and taking a colour from the window.
+use 'rve' as rve
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './kit_core.zn' as core
+use './kit_basic.zn' as basic
+use './kit_text.zn' as field
+use './kit_windows.zn' as windows
+extern fn getpid [] int
+extern fn unlink [str path] int
+extern fn fopen [str path, str mode] ptr char
+extern fn fclose [ptr char file] int
+extern fn fread [ptr char destination, long size, long count, ptr char file] long
+
+pub float red = 0.0
+pub float green = 0.0
+pub float blue = 0.0
+pub float alpha = 1.0
+pub bool sampling = false
+pub bool sample = false
+
+int owner = 0
+int box_id = 90401
+bool has_alpha = true
+# Hue 0 to 360, the rest 0 to 1. Kept apart from the colour, so gray and black
+# do not forget their hue.
+float hue = 0.0
+float sat = 0.0
+float val = 0.0
+float now_r = 0.0
+float now_g = 0.0
+float now_b = 0.0
+float now_a = 1.0
+bool touched = false
+bool over_now = false
+bool answered = false
+int mode = 0
+int recent_count = 0
+arr int 9 recent = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+int checks = 0
+
+fn byte [float v] int [ = [core.clamp [v mul 255.0 add 0.5], 0.0, 255.0] as int ]
+fn whole [float r, float g, float b] int [ = [[byte r] shl 16] bor [[byte g] shl 8] bor byte b ]
+
+fn to_hsv [] int [
+    float hi = core.high now_r, [core.high now_g, now_b]
+    float lo = core.low now_r, [core.low now_g, now_b]
+    float d = hi sub lo
+    val = hi
+    if [d lt 0.000001] [
+        if [hi gt 0.0] [ sat = 0.0 ]
+        = 0
+    ]
+    sat = d div hi
+    if [hi eq now_r] [ hue = 60.0 mul [[now_g sub now_b] div d] ]
+    else [
+        if [hi eq now_g] [ hue = 120.0 add 60.0 mul [[now_b sub now_r] div d] ]
+        else [ hue = 240.0 add 60.0 mul [[now_r sub now_g] div d] ]
+    ]
+    if [hue lt 0.0] [ hue = hue add 360.0 ]
+    = 0
+]
+fn from_hue [int n, float h, float s, float v] float [
+    float k = n add h div 60.0
+    k = k sub 6.0 mul core.floor [k div 6.0]
+    float f = core.clamp [core.low k, [4.0 sub k]], 0.0, 1.0
+    = v sub v mul s mul f
+]
+fn from_hsv [] int [
+    now_r = from_hue 5, hue, sat, val
+    now_g = from_hue 3, hue, sat, val
+    now_b = from_hue 1, hue, sat, val
+    touched = true
+    = 0
+]
+
+fn checker [float x, float y, float w, float h, float round] int [
+    core.box x, y, w, h, round, 13421772
+    core.clip x, y, w, h
+    float s = 5.0
+    int row = 0
+    while [row mul s lt h] [
+        int i = row mod 2
+        while [i mul s lt w] [
+            # The corners stay round.
+            bool edge = [row eq 0 or [row add 1] mul s ge h] and [i eq 0 or [i add 1] mul s ge w]
+            if [not edge] [ rve.paint_fill [x add i mul s], [y add row mul s], [core.low s, [w sub i mul s]], [core.low s, [h sub row mul s]], 9145227, [core.strength []] ]
+            i = i add 2
+        ]
+        row = row add 1
+    ]
+    = core.unclip []
+]
+
+fn paint_color [float x, float y, float w, float h, float round, float r, float g, float b, float a] int [
+    if [a lt 0.999] [ checker x, y, w, h, round ]
+    rve.paint_round x, y, w, h, round, [whole r, g, b], [core.part_of [core.clamp a, 0.0, 1.0]]
+    # Dark colours on dark ground still have an edge.
+    = rve.paint_ring x, y, w, h, round, 1.0, theme.tx, [core.part_of 0.12]
+]
+
+fn swatch [int id, float x, float y, float w, float r, float g, float b, float a, bool with_alpha] bool [
+    float h = core.tall
+    bool hit = core.click id, x, y, w, h
+    bool has = core.focusable id
+    float round = core.low 9.0, [theme.round h]
+    float top = y add 3.0
+    float high = h sub 6.0
+    float near = 0.0
+    if [core.over x, y, w, h and not core.off] [ near = 1.0 ]
+    near = core.ease id, near, 160.0
+    paint_color x, top, w, high, [round sub 1.0], r, g, b, a
+    if [near gt 0.01] [ rve.paint_ring x, top, w, high, [round sub 1.0], 1.5, theme.tx, [core.part_of [near mul 0.6]] ]
+    if [has and core.focus_by_key] [ core.ring x, top, w, high, round ]
+    core.done_at x, y, w, h
+    bool mine = owner eq id
+    if [hit] [
+        owner = id
+        touched = false
+        over_now = false
+        has_alpha = with_alpha
+        now_r = r
+        now_g = g
+        now_b = b
+        now_a = a
+        hue = 0.0
+        sat = 0.0
+        to_hsv []
+        windows.popover_open box_id, x, y, w, h
+    ]
+    red = r
+    green = g
+    blue = b
+    alpha = a
+    core.changed = false
+    core.settled = false
+    core.began = false
+    if [mine] [
+        if [touched] [
+            red = now_r
+            green = now_g
+            blue = now_b
+            alpha = now_a
+            core.changed = red ne r or green ne g or blue ne b or alpha ne a
+            touched = false
+        ] else [
+            # Undo or an animation changed it meanwhile.
+            if [not over_now and core.active eq 0 and not core.typing and [now_r ne r or now_g ne g or now_b ne b or now_a ne a]] [
+                now_r = r
+                now_g = g
+                now_b = b
+                now_a = a
+                to_hsv []
+            ]
+        ]
+        core.settled = over_now
+        over_now = false
+    ]
+    = core.changed
+]
+pub fn color [int id, float x, float y, float w, float r, float g, float b, float a] bool [ = swatch id, x, y, w, r, g, b, a, true ]
+pub fn color_int [int id, float x, float y, float w, int rgb] int [
+    float r = [[rgb shr 16] band 255] div 255.0
+    float g = [[rgb shr 8] band 255] div 255.0
+    float b = [rgb band 255] div 255.0
+    if [swatch id, x, y, w, r, g, b, 1.0, false] [ = whole red, green, blue ]
+    = rgb
+]
+
+fn keep_recent [] int [
+    int c = whole now_r, now_g, now_b
+    int i = 0
+    while [i lt recent_count and recent[i] ne c] [ i = i add 1 ]
+    if [i eq recent_count and recent_count lt 9] [ recent_count = recent_count add 1 ]
+    if [i ge 9] [ i = 8 ]
+    while [i gt 0] [
+        recent[i] = recent[i sub 1]
+        i = i sub 1
+    ]
+    recent[0] = c
+    over_now = true
+    core.again []
+    = 0
+]
+
+fn use_int [int c] int [
+    now_r = [[c shr 16] band 255] div 255.0
+    now_g = [[c shr 8] band 255] div 255.0
+    now_b = [c band 255] div 255.0
+    to_hsv []
+    touched = true
+    = 0
+]
+
+pub fn sampled [int rgb] int [
+    if [not sample] [ = 0 ]
+    answered = true
+    use_int rgb
+    keep_recent []
+    = 0
+]
+
+fn hex_digit [int n] str [ = core.part '0123456789ABCDEF', n, [n add 1] ]
+fn hex [int c] str [
+    str out = ''
+    int i = 0
+    while [i lt 6] [
+        out = core.join [hex_digit [c band 15]], out
+        c = c shr 4
+        i = i add 1
+    ]
+    = out
+]
+# -1 when it is none. Three letters count double, as on the web.
+pub fn read_hex [str s] int [
+    int v = 0
+    int n = 0
+    int i = 0
+    while [i lt str.len s] [
+        int c = str.at s, i
+        int d = 0 sub 1
+        if [c ge 48 and c le 57] [ d = c sub 48 ]
+        if [c ge 97 and c le 102] [ d = c sub 87 ]
+        if [c ge 65 and c le 70] [ d = c sub 55 ]
+        if [d lt 0 and c ne 35 and c ne 32] [ = 0 sub 1 ]
+        if [d ge 0] [
+            v = [v shl 4] bor d
+            n = n add 1
+        ]
+        i = i add 1
+    ]
+    if [n eq 3] [ = [[v shr 8] band 15] mul 1114112 add [[v shr 4] band 15] mul 4352 add [v band 15] mul 17 ]
+    if [n ne 6] [ = 0 sub 1 ]
+    = v
+]
+
+fn knob [float x, float y, int fill] int [
+    rve.paint_dot x, y, 8.0, 0, [core.part_of 0.25]
+    rve.paint_dot x, y, 7.0, 16777215, [core.strength []]
+    = rve.paint_dot x, y, 4.8, fill, [core.strength []]
+]
+
+fn draw_box [] int [
+    float w = 272.0
+    float h = 308.0
+    if [recent_count gt 0] [ h = 340.0 ]
+    if [not has_alpha] [ h = h sub 24.0 ]
+    if [not windows.popover box_id, w, h] [ = 0 ]
+    float x = windows.in_x
+    float y = windows.in_y
+    float wide = windows.in_w
+    float high = 160.0
+    # Saturation goes right, brightness up.
+    int me = core.id box_id, 1
+    core.touch me, x, y, wide, high
+    if [core.held me] [
+        sat = core.clamp [[core.mx sub x] div wide], 0.0, 1.0
+        val = core.clamp [1.0 sub [core.my sub y] div high], 0.0, 1.0
+        from_hsv []
+        if [core.let_go me] [ keep_recent [] ]
+    ]
+    int pure = whole [from_hue 5, hue, 1.0, 1.0], [from_hue 3, hue, 1.0, 1.0], [from_hue 1, hue, 1.0, 1.0]
+    rve.paint_gradient_alpha x, y, wide, high, 8.0, 16777215, [core.strength []], pure, [core.strength []], false
+    rve.paint_gradient_alpha x, y, wide, high, 8.0, 0, 0, 0, [core.strength []], true
+    float kx = core.clamp [x add wide mul sat], [x add 7.0], [x add wide sub 7.0]
+    float ky = core.clamp [y add high mul [1.0 sub val]], [y add 7.0], [y add high sub 7.0]
+    knob kx, ky, [whole now_r, now_g, now_b]
+    y = y add high add 12.0
+
+    float drop = 34.0
+    if [basic.icon_button [core.id box_id, 2], [x sub 2.0], [y sub 2.0], 28.0, icons.dropper, 'Take a colour from the window', null] [
+        sampling = true
+        answered = false
+    ]
+    float bar_x = x add drop
+    float bar_w = wide sub drop
+    me = core.id box_id, 3
+    core.touch me, bar_x, [y sub 2.0], bar_w, 18.0
+    float room = bar_w sub 14.0
+    if [core.held me] [
+        hue = 359.99 mul core.clamp [[core.mx sub bar_x sub 7.0] div room], 0.0, 1.0
+        from_hsv []
+        if [core.let_go me] [ keep_recent [] ]
+    ]
+    core.box bar_x, [y add 1.0], bar_w, 12.0, 6.0, 16711680
+    int i = 0
+    while [i lt 6] [
+        int a = whole [from_hue 5, [i mul 60.0], 1.0, 1.0], [from_hue 3, [i mul 60.0], 1.0, 1.0], [from_hue 1, [i mul 60.0], 1.0, 1.0]
+        int j = [i add 1] mod 6
+        int b = whole [from_hue 5, [j mul 60.0], 1.0, 1.0], [from_hue 3, [j mul 60.0], 1.0, 1.0], [from_hue 1, [j mul 60.0], 1.0, 1.0]
+        rve.paint_gradient_alpha [bar_x add 7.0 add room mul i div 6.0], [y add 1.0], [room div 6.0 add 0.3], 12.0, 0.0, a, [core.strength []], b, [core.strength []], false
+        i = i add 1
+    ]
+    knob [bar_x add 7.0 add room mul hue div 360.0], [y add 7.0], pure
+    y = y add 24.0
+    if [has_alpha] [
+        me = core.id box_id, 4
+        core.touch me, bar_x, [y sub 2.0], bar_w, 18.0
+        if [core.held me] [
+            now_a = core.clamp [[core.mx sub bar_x sub 7.0] div room], 0.0, 1.0
+            touched = true
+            if [core.let_go me] [ keep_recent [] ]
+        ]
+        checker bar_x, [y add 1.0], bar_w, 12.0, 6.0
+        int c = whole now_r, now_g, now_b
+        rve.paint_gradient_alpha bar_x, [y add 1.0], bar_w, 12.0, 6.0, c, 0, c, [core.strength []], false
+        knob [bar_x add 7.0 add room mul now_a], [y add 7.0], c
+        y = y add 24.0
+    ] else [ y = y add 2.0 ]
+    y = y add 2.0
+
+    # On the soft ground of a popover fields are one step lighter.
+    int s2 = theme.s2
+    int s3 = theme.s3
+    theme.s2 = s3
+    theme.s3 = theme.thumb
+    mode = basic.segments [core.id box_id, 5], x, y, [wide sub 90.0], mode, 'RGB,HSB'
+    float cw = 84.0
+    int before = whole now_r, now_g, now_b
+    core.lead = '#'
+    field.field [core.id box_id, 6], [x add wide sub cw], y, cw, [hex before], null
+    if [core.settled] [
+        int c = read_hex core.text
+        if [c ge 0 and c ne before] [
+            use_int c
+            keep_recent []
+        ]
+    ]
+    y = y add 34.0
+    int n = 3
+    if [has_alpha] [ n = 4 ]
+    float each = [wide sub 6.0 mul [n sub 1]] div n
+    i = 0
+    while [i lt n] [
+        float v = now_a mul 100.0
+        float most = 100.0
+        str name = 'A'
+        if [i lt 3] [
+            if [mode eq 0] [
+                most = 255.0
+                name = core.part 'RGB', i, [i add 1]
+                v = match i [
+                    is 0 [ now_r ]
+                    is 1 [ now_g ]
+                    else [ now_b ]
+                ]
+                v = v mul 255.0
+            ] else [
+                name = core.part 'HSB', i, [i add 1]
+                v = match i [
+                    is 0 [ hue ]
+                    is 1 [ sat mul 100.0 ]
+                    else [ val mul 100.0 ]
+                ]
+                if [i eq 0] [ most = 360.0 ]
+            ]
+        ]
+        core.lead = name
+        float shown = core.floor [v add 0.5]
+        float to = field.number [core.id box_id, [10 add i]], [x add i mul [each add 6.0]], y, each, shown, 0.0, most, 1.0, null
+        bool over_it = core.settled
+        if [core.changed] [
+            if [i eq 3] [
+                now_a = to div 100.0
+                touched = true
+            ] else [
+                if [mode eq 0] [
+                    if [i eq 0] [ now_r = to div 255.0 ]
+                    if [i eq 1] [ now_g = to div 255.0 ]
+                    if [i eq 2] [ now_b = to div 255.0 ]
+                    to_hsv []
+                    touched = true
+                ] else [
+                    if [i eq 0] [ hue = to ]
+                    if [i eq 1] [ sat = to div 100.0 ]
+                    if [i eq 2] [ val = to div 100.0 ]
+                    from_hsv []
+                ]
+            ]
+        ]
+        if [over_it] [ keep_recent [] ]
+        i = i add 1
+    ]
+    theme.s2 = s2
+    theme.s3 = s3
+    y = y add 38.0
+    i = 0
+    while [i lt recent_count] [
+        float rx = x add i mul 28.0
+        int c = recent[i]
+        core.box rx, y, 22.0, 22.0, 6.0, c
+        rve.paint_ring rx, y, 22.0, 22.0, 6.0, 1.0, theme.tx, [core.part_of 0.14]
+        if [core.click [core.id box_id, [20 add i]], rx, y, 22.0, 22.0] [
+            use_int c
+            over_now = true
+        ]
+        i = i add 1
+    ]
+    if [touched] [ core.again [] ]
+    windows.popover_end []
+    = 0
+]
+
+# Reads one pixel of a saved window.
+fn window_pixel [] int [
+    str path = core.join3 '/tmp/galva-pixel-', [core.int_text [getpid []]], '.bmp'
+    if [not rve.stage_shot path] [ = 0 sub 1 ]
+    int result = 0 sub 1
+    ptr char file = fopen path, 'rb'
+    if [file] [
+        ptr int head = sys.alloc 36
+        int got = fread [head as ptr char], 1, 138, file
+        if [got ge 54] [
+            # Fields start two bytes into the file.
+            int start = [[head[2] shr 16] band 65535] bor [[head[3] band 65535] shl 16]
+            int w = [[head[4] shr 16] band 65535] bor [[head[5] band 65535] shl 16]
+            int h = [[head[5] shr 16] band 65535] bor [[head[6] band 65535] shl 16]
+            int bits = head[7] band 65535
+            int px = [core.mx mul rve.stage_scale []] as int
+            int py = [core.my mul rve.stage_scale []] as int
+            bool down = h gt 0
+            if [not down] [ h = 0 sub h ]
+            if [px ge 0 and py ge 0 and px lt w and py lt h and [bits eq 24 or bits eq 32]] [
+                if [down] [ py = h sub 1 sub py ]
+                int each = bits div 8
+                int line = [w mul each add 3] div 4 mul 4
+                int skip = start add py mul line add px mul each sub got
+                ptr char hole = sys.alloc 16384
+                while [skip gt 0] [
+                    int n = skip
+                    if [n gt 65536] [ n = 65536 ]
+                    if [[fread hole, 1, n, file] ne n] [ break ]
+                    skip = skip sub n
+                ]
+                if [skip eq 0] [
+                    head[0] = 0
+                    if [[fread [head as ptr char], 1, 3, file] eq 3] [ result = head[0] band 16777215 ]
+                ]
+                sys.free hole
+            ]
+        ]
+        sys.free head
+        fclose file
+    ]
+    unlink path
+    = result
+]
+
+# Called before anything is painted: a press while sampling is a question.
+pub fn before [] int [
+    sample = false
+    if [not sampling] [ = 0 ]
+    if [core.key eq core.key_escape or core.pressed eq 3] [
+        core.use_key []
+        core.pressed = 0
+        sampling = false
+        = 0
+    ]
+    if [core.pressed eq 1] [
+        sample = true
+        answered = false
+        core.pressed = 0
+    ]
+    = 0
+]
+
+pub fn draw [] int [
+    if [sampling] [
+        # Nothing below reacts; the picture alone may answer.
+        core.layer_begin [core.id box_id, 99], 0.0, 0.0, core.w, core.h, true
+        core.layer_end []
+        core.cursor rve.cursor_cross
+        if [sample] [
+            if [not answered] [
+                int c = window_pixel []
+                if [c ge 0] [
+                    use_int c
+                    keep_recent []
+                ]
+            ]
+            sampling = false
+            sample = false
+            core.again []
+        ]
+    ]
+    = draw_box []
+]

@@ -1,0 +1,603 @@
+# Fields, numbers, times and areas of text. One control is edited at a time;
+# its text lives in kit_edit.zn. See kit.zn.
+use 'rve' as rve
+use './theme.zn' as theme
+use './icons.zn' as icons
+use './kit_core.zn' as core
+use './kit_edit.zn' as edit
+
+int now_id = 0
+str original = null
+# The keyboard went elsewhere before this control could hand in its text.
+int left_id = 0
+str left_text = null
+float scroll_x = 0.0
+float want_x = 0.0
+int act_at = 0
+bool reveal = false
+# Did the last run paint the text? And how much room was in front of it?
+bool painted = false
+float pad_used = 0.0
+
+fn leave_text [] int [
+    if [left_text] [ sys.free left_text ]
+    left_text = null
+    if [now_id ne 0] [
+        left_id = now_id
+        left_text = core.copy edit.buffer
+    ]
+    now_id = 0
+    = 0
+]
+
+fn set_original [str s] int [
+    if [original] [ sys.free original ]
+    original = core.copy s
+    = 0
+]
+
+fn acted [] int [
+    act_at = core.now
+    reveal = true
+    = 0
+]
+
+fn text_x [str line, int byte, float size] float [ = rve.text_caret line, size, 400, byte ]
+
+fn line_of [str s, int at] int [
+    int i = 0
+    int n = 0
+    while [i lt at] [
+        if [[str.at s, i] eq 10] [ n = n add 1 ]
+        i = i add 1
+    ]
+    = n
+]
+fn start_of [str s, int line] int [
+    int i = 0
+    int n = str.len s
+    while [line gt 0 and i lt n] [
+        if [[str.at s, i] eq 10] [ line = line sub 1 ]
+        i = i add 1
+    ]
+    if [line gt 0] [ = [edit.line_start n] ]
+    = i
+]
+
+fn line_text [str s, int start] str [
+    int end = start
+    int n = str.len s
+    while [end lt n and [str.at s, end] ne 10] [ end = end add 1 ]
+    = core.part s, start, end
+]
+
+fn read_keys [bool many, float size] int [
+    if [core.typed] [
+        if [[str.len core.typed] gt 0] [
+            edit.insert core.typed, many
+            acted []
+        ]
+    ]
+    int key = core.key
+    if [key eq 0] [ = 0 ]
+    if [many and [key eq core.key_up or key eq core.key_down]] [
+        int start = edit.line_start edit.caret
+        str line = line_text edit.buffer, start
+        float at = text_x line, [edit.caret sub start], size
+        int to = 0
+        if [key eq core.key_up] [
+            if [start gt 0] [ to = edit.line_start [start sub 1] ]
+            else [ at = 0.0 ]
+        ] else [
+            to = edit.line_end edit.caret
+            if [to lt edit.length []] [ to = to add 1 ]
+            else [ at = 0.0 ]
+        ]
+        str next = line_text edit.buffer, to
+        edit.move_to [to add [rve.text_at next, size, 400, [at add 0.5]]], core.shift
+        core.use_key []
+        = acted []
+    ]
+    if [core.ctrl and key eq 118] [
+        if [edit.pocket] [ sys.free edit.pocket ]
+        edit.pocket = rve.stage_clipboard []
+    ]
+    if [core.alt] [ = 0 ]
+    if [edit.press key, core.shift, core.ctrl, many] [
+        core.use_key []
+        acted []
+        if [edit.pocket_new] [
+            rve.stage_set_clipboard edit.pocket
+            edit.pocket_new = false
+        ]
+    ]
+    = 0
+]
+
+# Runs and paints one text. Returns 0 when it is at rest (nothing painted), 1
+# while it is edited, 2 when it was handed in and 3 when it was taken back.
+# The words are in core.text.
+fn run [int id, float x, float y, float w, float h, str value, str hint, bool many, bool grab_all, float pad_l, float pad_r] int [
+    float size = theme.text
+    float line_h = 20.0
+    float tx = x add pad_l
+    float tw = w sub pad_l sub pad_r
+    float ty = y
+    if [many] [ ty = y add 7.0 sub [core.floor [core.memory id, 0]] ]
+    painted = false
+    bool hit = core.touch id, x, y, w, h
+    bool had = core.focusable id
+    if [hit and not had] [ core.focus_on id ]
+    if [core.on x, y, w, h and not core.off and [not grab_all or had]] [ core.cursor rve.cursor_text ]
+    if [not core.focused id or core.off] [
+        if [now_id eq id] [ leave_text [] ]
+        if [left_id eq id] [
+            core.text = core.temp left_text
+            left_text = null
+            left_id = 0
+            = 2
+        ]
+        = 0
+    ]
+    if [now_id ne id] [
+        leave_text []
+        now_id = id
+        edit.open value
+        set_original value
+        scroll_x = 0.0
+        if [grab_all or core.focus_by_key] [
+            edit.select_all []
+            hit = false
+        ]
+        if [core.marks_next gt 0] [ edit.mark 0, core.marks_next ]
+        core.marks_next = 0
+        acted []
+    ]
+    if [hit or core.held id and core.moved] [
+        int start = 0
+        if [many] [ start = start_of edit.buffer, [[core.high 0.0, [[core.my sub ty] div line_h]] as int] ]
+        int at = start add rve.text_at [line_text edit.buffer, start], size, 400, [core.mx sub tx add scroll_x]
+        if [hit and core.clicks eq 2] [ edit.select_word at ]
+        else [
+            if [hit and core.clicks gt 2] [ edit.mark [edit.line_start at], [edit.line_end at] ]
+            else [
+                if [hit or core.clicks eq 0 and [edit.caret ne at]] [ edit.move_to at, [core.held id and not hit or core.shift] ]
+            ]
+        ]
+        acted []
+    ]
+    int result = 1
+    if [core.key ne 0 or core.typed] [
+        if [core.key_here core.key_escape] [
+            core.use_key []
+            core.text = core.temp [core.copy original]
+            result = 3
+        ] else [
+            bool enter = core.key eq 13 or core.key eq core.key_num_enter
+            if [enter and [not many or core.ctrl]] [
+                core.use_key []
+                result = 2
+            ] else [ read_keys many, size ]
+        ]
+    ]
+    if [result ne 3] [ core.text = core.temp [core.copy edit.buffer] ]
+    if [core.flush and result eq 1] [
+        result = 2
+        set_original edit.buffer
+        core.typing_at 1, x, y, w, h
+    ] else [
+        if [result ne 1] [
+            now_id = 0
+            core.focus_on 0
+        ] else [ core.typing_at 1, x, y, w, h ]
+    ]
+
+    painted = true
+    # Unfinished input stands where the caret is.
+    str shown = core.text
+    int caret = edit.caret
+    int sel_a = edit.from []
+    int sel_b = edit.to []
+    int comp = str.len core.composing
+    if [comp gt 0] [
+        shown = core.join3 [core.part shown, 0, sel_a], core.composing, [core.part shown, sel_b, [str.len shown]]
+        caret = sel_a add comp
+        sel_b = sel_a
+    ]
+    if [result eq 3] [
+        caret = 0
+        sel_a = 0
+        sel_b = 0
+    ]
+    int caret_line = 0
+    int caret_start = 0
+    if [many] [
+        caret_line = line_of shown, caret
+        caret_start = edit.line_start [edit.from []]
+        if [comp eq 0] [ caret_start = edit.line_start edit.caret ]
+    ]
+    float cx = text_x [line_text shown, caret_start], [caret sub caret_start], size
+    if [reveal] [
+        reveal = false
+        if [cx sub scroll_x gt tw sub 2.0] [ scroll_x = cx sub tw add 2.0 ]
+        if [cx lt scroll_x] [ scroll_x = cx ]
+        if [not many and [core.width_of shown, size, 400] lt tw] [ scroll_x = 0.0 ]
+        if [many] [
+            float top = core.memory id, 0
+            if [caret_line mul line_h lt top] [ top = caret_line mul line_h ]
+            if [caret_line mul line_h add line_h add 14.0 gt top add h] [ top = caret_line mul line_h add line_h add 14.0 sub h ]
+            core.remember id, 0, top
+            ty = y add 7.0 sub core.floor top
+        ]
+    ]
+    core.clip [tx sub 1.0], y, [tw add 2.0], h
+    if [str.len shown eq 0 and hint] [ core.words_at tx, ty, tw, [row_h many, h], hint, size, 400, theme.faint, 0 ]
+    int at = 0
+    int line = 0
+    int all = str.len shown
+    while [at le all] [
+        str words = line_text shown, at
+        int n = str.len words
+        float top = ty add line mul line_h
+        float high = row_h many, h
+        if [top add high gt y and top lt y add h] [
+            if [sel_b gt sel_a and sel_b ge at and sel_a le at add n] [
+                float a = 0.0
+                if [sel_a gt at] [ a = text_x words, [sel_a sub at], size ]
+                float b = 0.0
+                if [sel_b gt at add n] [ b = [text_x words, n, size] add 5.0 ]
+                else [ b = text_x words, [sel_b sub at], size ]
+                rve.paint_round [tx add a sub scroll_x], [top add high div 2.0 sub 9.5], [b sub a], 19.0, 3.0, theme.ac, 130
+            ]
+            rve.paint_text [tx sub scroll_x], [core.snap [top add [high sub rve.text_line size] div 2.0]], words, size, 400, theme.tx, [core.strength []]
+        ]
+        if [not many] [ break ]
+        at = at add n add 1
+        line = line add 1
+    ]
+    float ctop = ty add caret_line mul line_h add [[row_h many, h] div 2.0] sub 8.5
+    if [comp gt 0] [
+        float begin = text_x [line_text shown, caret_start], [sel_a sub caret_start], size
+        rve.paint_fill [tx add begin sub scroll_x], [ctop add 16.0], [cx sub begin], 1.0, theme.tx, 200
+    ]
+    if [result eq 1] [
+        int since = [core.now sub act_at] mod 1060
+        if [since lt 530] [ rve.paint_round [core.snap [tx add cx sub scroll_x]], ctop, 1.5, 17.0, 0.5, theme.tx, 255 ]
+        core.later [530 sub since mod 530]
+    ]
+    core.unclip []
+    = result
+]
+fn row_h [bool many, float h] float [
+    if [many] [ = 20.0 ]
+    = h
+]
+
+fn ground [int id, float x, float y, float w, float h] int [
+    float goal = 0.0
+    if [core.over x, y, w, h and not core.off or core.active eq id] [ goal = 1.0 ]
+    float part = core.ease [core.id id, 74], goal, 160.0
+    bool mine = core.focused id and not core.off
+    if [mine] [ part = 0.0 ]
+    float round = core.low 9.0, [theme.round h]
+    if [core.bare and not mine] [
+        if [part gt 0.01] [ rve.paint_round x, y, w, h, round, theme.s3, [core.part_of part] ]
+    ] else [ core.box x, y, w, h, round, [core.mix theme.s2, theme.s3, part] ]
+    if [mine] [ rve.paint_ring x, y, w, h, round, 2.0, theme.ring, 255 ]
+    = 0
+]
+
+fn report [int did, str value] bool [
+    core.settled = did ge 2
+    core.began = false
+    core.changed = false
+    if [did gt 0] [ core.changed = not str.eq core.text, value ]
+    = core.changed
+]
+
+fn plain_field [int id, float x, float y, float w, str value, str hint, float pad_l, float pad_r] bool [
+    float h = core.tall
+    if [not value] [ value = '' ]
+    bool before = now_id eq id
+    ground id, x, y, w, h
+    int did = run id, x, y, w, h, value, hint, false, false, pad_l, pad_r
+    if [not painted] [
+        str words = value
+        if [did eq 2] [ words = core.text ]
+        if [[str.len words] gt 0] [ core.words_at [x add pad_l], y, [w sub pad_l sub pad_r], h, words, theme.text, 400, theme.tx, 0 ]
+        else [ core.words_at [x add pad_l], y, [w sub pad_l sub pad_r], h, hint, theme.text, 400, theme.faint, 0 ]
+    ]
+    core.done_at x, y, w, h
+    report did, value
+    core.began = now_id eq id and not before
+    = core.changed
+]
+# With `lead` a quiet letter stands in front.
+pub fn field [int id, float x, float y, float w, str value, str hint] bool [
+    float pad = core.floor [core.tall mul 0.32]
+    str front = core.lead
+    core.lead = null
+    if [not front] [ = plain_field id, x, y, w, value, hint, pad, pad ]
+    plain_field id, x, y, w, value, hint, [pad add 5.0 add core.width_of front, theme.small, 500], pad
+    core.words_at [x add pad], y, 20.0, core.tall, front, theme.small, 500, theme.mu, 0
+    = core.changed
+]
+pub fn search [int id, float x, float y, float w, str value, str hint] bool [
+    float h = core.tall
+    if [not value] [ value = '' ]
+    bool full = [str.len value] gt 0
+    # Escape empties it.
+    if [core.focused id and full and core.key_here core.key_escape] [
+        core.use_key []
+        leave_text []
+        left_id = 0
+        core.focus_on 0
+        ground id, x, y, w, h
+        core.text = ''
+        core.changed = true
+        core.settled = true
+        = true
+    ]
+    float pad_r = 9.0
+    if [full] [ pad_r = 28.0 ]
+    bool hit = false
+    plain_field id, x, y, w, value, hint, 30.0, pad_r
+    bool changed = core.changed
+    bool settled = core.settled
+    str words = core.text
+    core.icon icons.search, [x add 9.0], [y add [h sub 14.0] div 2.0], 14.0, theme.mu
+    if [full] [
+        int me = core.id id, 75
+        float cx = x add w sub 24.0
+        float cy = y add [h sub 20.0] div 2.0
+        int ink = theme.mu
+        if [core.over cx, cy, 20.0, 20.0] [
+            ink = theme.tx
+            core.cursor rve.cursor_arrow
+        ]
+        core.icon icons.close, [cx add 4.0], [cy add 4.0], 12.0, ink
+        if [core.click me, cx, cy, 20.0, 20.0] [
+            now_id = 0
+            left_id = 0
+            core.focus_on 0
+            words = ''
+            changed = true
+            settled = true
+        ]
+    ]
+    core.text = words
+    core.changed = changed
+    core.settled = settled
+    core.done_at x, y, w, h
+    = changed
+]
+
+pub fn area [int id, float x, float y, float w, float h, str value, str hint] bool [
+    if [not value] [ value = '' ]
+    bool before = now_id eq id
+    float line_h = 20.0
+    float all = [line_of value, [str.len value]] add 1.0 mul line_h add 14.0
+    float most = core.high 0.0, [all sub h]
+    if [core.on x, y, w, h and core.wheel_y ne 0.0 and most gt 0.0] [
+        core.remember id, 0, [core.clamp [[core.memory id, 0] sub core.wheel_y mul 56.0], 0.0, most]
+        core.wheel_y = 0.0
+        core.again []
+    ]
+    if [not before and [core.memory id, 0] gt most] [ core.remember id, 0, most ]
+    ground id, x, y, w, h
+    int did = run id, x, y, w, h, value, hint, true, false, 9.0, 9.0
+    if [not painted] [
+        str shown = value
+        if [did eq 2] [ shown = core.text ]
+        core.clip x, y, w, h
+        float top = y add 7.0 sub core.floor [core.memory id, 0]
+        if [[str.len shown] eq 0] [ core.words_at [x add 9.0], top, [w sub 18.0], line_h, hint, theme.text, 400, theme.faint, 0 ]
+        int at = 0
+        int n = str.len shown
+        while [at lt n and top lt y add h] [
+            str words = line_text shown, at
+            if [top add line_h gt y] [ core.words_at [x add 9.0], top, [w sub 18.0], line_h, words, theme.text, 400, theme.tx, 0 ]
+            at = at add [str.len words] add 1
+            top = top add line_h
+        ]
+        core.unclip []
+    ]
+    core.done_at x, y, w, h
+    report did, value
+    core.began = now_id eq id and not before
+    = core.changed
+]
+
+# --- Numbers
+
+fn tidy [float v, float unit] float [
+    # Without this 0.1 steps leave crumbs like 0.30000000000000004.
+    if [v gt 1000000000.0 or v lt [0.0 sub 1000000000.0]] [ = v ]
+    float fine = 1000.0
+    if [unit lt 0.01] [ fine = 1000000.0 ]
+    = [core.floor [v mul fine add 0.5]] div fine
+]
+
+fn places_of [float step] int [
+    if [step ge 0.5] [ = 1 ]
+    if [step ge 0.05] [ = 2 ]
+    = 3
+]
+
+fn speed [] float [
+    if [core.shift] [ = 10.0 ]
+    if [core.ctrl] [ = 0.1 ]
+    = 1.0
+]
+
+# How many decimals the next field shows at most when it has room.
+int decimals = 0
+
+# The common part of numbers and times. Shows `shown`, and gives the text that
+# was typed in core.text when it returns 2; 4 means the value was dragged to
+# core.parsed.
+fn scrub [int id, float x, float y, float w, str shown, str plain, str unit, float value, float step] int [
+    float h = core.tall
+    str front = core.lead
+    core.lead = null
+    float pad = 8.0
+    if [core.bare] [ pad = 6.0 ]
+    float pad_l = pad
+    if [front] [ pad_l = pad add 6.0 add core.width_of front, theme.small, 500 ]
+    ground id, x, y, w, h
+    painted = false
+    bool editing = core.focused id
+    core.began = false
+    int did = 0
+    if [editing or left_id eq id or now_id eq id] [
+        bool before = now_id eq id
+        if [editing and before and not core.ctrl and [core.key eq core.key_up or core.key eq core.key_down]] [
+            float by = step mul speed []
+            if [core.key eq core.key_down] [ by = 0.0 sub by ]
+            core.use_key []
+            float at = value
+            if [edit.parse_number edit.buffer, value] [ at = core.parsed ]
+            core.parsed = at add by
+            pad_used = pad_l
+            painted = true
+            did = 5
+        ] else [
+            did = run id, x, y, w, h, plain, null, false, true, pad_l, pad
+            core.began = now_id eq id and not before
+        ]
+    ] else [
+        if [core.touch id, x, y, w, h] [
+            core.remember id, 0, 0.0
+            core.remember id, 1, value
+        ]
+        core.focusable id
+        if [core.over x, y, w, h and not core.off] [ core.cursor rve.cursor_ew ]
+        if [core.held id] [
+            core.cursor rve.cursor_ew
+            if [core.let_go id and not core.moved] [
+                core.focus_on id
+                core.focus_by_key = false
+            ] else [
+                if [core.moved] [
+                    if [[core.memory id, 2] eq 0.0] [
+                        core.remember id, 2, 1.0
+                        core.began = true
+                    ]
+                    core.remember id, 0, [[core.memory id, 0] add core.dx mul speed []]
+                    float unit_step = step
+                    if [core.ctrl] [ unit_step = step div 10.0 ]
+                    float by = core.floor [[core.memory id, 0] mul step div unit_step add 0.5]
+                    core.parsed = [core.memory id, 1] add by mul unit_step
+                    did = 4
+                    if [core.let_go id] [ did = 6 ]
+                ]
+            ]
+        ] else [ core.remember id, 2, 0.0 ]
+    ]
+    if [front] [ core.words_at [x add pad], y, 20.0, h, front, theme.small, 500, theme.mu, 0 ]
+    if [not painted] [
+        float room = w sub pad_l sub pad
+        float at = x add pad_l
+        int ink = theme.tx
+        # Rather fewer decimals than a number that is cut off.
+        while [decimals gt 0 and [core.width_of shown, theme.text, 400] gt room] [
+            decimals = decimals sub 1
+            shown = core.number_text value, decimals
+        ]
+        # The last bit of room is the padding on the right.
+        if [[core.width_of shown, theme.text, 400] gt room] [ room = room add pad sub 2.0 ]
+        float wide = core.words_at at, y, room, h, shown, theme.text, 400, ink, 0
+        if [unit and wide lt room] [ core.words_at [at add wide add 2.0], y, [room sub wide sub 2.0], h, unit, theme.text, 400, theme.mu, 0 ]
+    ]
+    core.done_at x, y, w, h
+    decimals = 0
+    = did
+]
+
+pub fn number [int id, float x, float y, float w, float value, float lo, float hi, float step, str unit] float [
+    if [step le 0.0] [ step = 1.0 ]
+    int places = places_of step
+    str plain = core.number_text value, places
+    float was = value
+    decimals = places
+    int did = scrub id, x, y, w, plain, plain, unit, value, step
+    core.settled = did eq 2 or did eq 6 or did eq 3
+    if [did eq 2] [
+        # Only when something else was typed: the shown number is rounded.
+        if [not str.eq core.text, plain] [
+            if [edit.parse_number core.text, value] [ value = core.clamp core.parsed, lo, hi ]
+        ]
+    ]
+    if [did ge 4] [ value = tidy [core.clamp core.parsed, lo, hi], step ]
+    if [did eq 5] [
+        edit.set_all [core.number_text value, places]
+        run id, x, y, w, core.tall, plain, null, false, true, pad_used, 8.0
+        core.settled = true
+    ]
+    core.changed = value ne was
+    = value
+]
+
+pub fn time_field [int id, float x, float y, float w, float frame, float fps] float [
+    str shown = core.timecode frame, fps
+    float was = frame
+    int did = scrub id, x, y, w, shown, shown, null, frame, 1.0
+    core.settled = did eq 2 or did eq 6 or did eq 3
+    if [did eq 2 and not str.eq core.text, shown] [
+        int c = str.at core.text, 0
+        str rest = core.text
+        if [c eq 43 or c eq 45] [ rest = core.part rest, 1, [str.len rest] ]
+        float to = edit.parse_time rest, fps
+        if [to ge 0.0] [
+            if [c eq 43] [ to = frame add to ]
+            if [c eq 45] [ to = frame sub to ]
+            frame = to
+        ]
+    ]
+    if [did ge 4] [ frame = core.floor [core.parsed add 0.5] ]
+    if [did eq 5] [
+        edit.set_all [core.timecode frame, fps]
+        run id, x, y, w, core.tall, shown, null, false, true, pad_used, 8.0
+        core.settled = true
+    ]
+    if [frame lt 0.0] [ frame = 0.0 ]
+    core.changed = frame ne was
+    = frame
+]
+
+extern fn atan2 [float y, float x] float
+extern fn sin [float x] float
+extern fn cos [float x] float
+
+# A dial and a number. Full turns stay in the value.
+pub fn angle [int id, float x, float y, float w, float value] float [
+    float h = core.tall
+    float r = h div 2.0 sub 2.0
+    float cx = x add h div 2.0
+    float cy = y add h div 2.0
+    int dial = core.id id, 76
+    float was = value
+    bool began = core.touch dial, x, y, h, h
+    bool settled = core.let_go dial
+    if [core.held dial] [
+        float a = [atan2 [core.mx sub cx], [cy sub core.my]] mul 57.29577951308232
+        if [core.shift] [ a = [core.floor [a div 45.0 add 0.5]] mul 45.0 ]
+        # The nearest turn, so passing the top goes on counting.
+        float turn = core.floor [[value sub a] div 360.0 add 0.5]
+        value = [core.floor [[a add turn mul 360.0] mul 10.0 add 0.5]] div 10.0
+    ]
+    int fill = theme.s2
+    if [core.over x, y, h, h and not core.off or core.active eq dial] [ fill = theme.s3 ]
+    rve.paint_dot cx, cy, r, fill, [core.strength []]
+    float turned = value div 57.29577951308232
+    float sx = sin turned
+    float sy = 0.0 sub cos turned
+    rve.paint_line [cx add sx mul r mul 0.25], [cy add sy mul r mul 0.25], [cx add sx mul [r sub 3.5]], [cy add sy mul [r sub 3.5]], 2.5, theme.tx, [core.strength []]
+    float far = 1000000.0
+    float next = number id, [x add h add 4.0], y, [w sub h sub 4.0], value, [0.0 sub far], far, 0.5, '°'
+    core.began = core.began or began
+    core.settled = core.settled or settled
+    core.changed = next ne was
+    core.done_at x, y, w, h
+    = next
+]

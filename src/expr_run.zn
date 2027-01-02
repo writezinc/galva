@@ -1,0 +1,3567 @@
+# Values over time. `at` is the one way to read a property: its keyframes, or
+# its expression when it has one. The matrices of layers are made here too,
+# because expressions can ask for them and they are made of properties.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './expr_words.zn' as w
+use './expr.zn' as code
+use './expr_text.zn' as txt
+use './expr_math.zn' as sums
+link 'm'
+extern fn sin [float x] float
+extern fn cos [float x] float
+extern fn tan [float x] float
+extern fn asin [float x] float
+extern fn acos [float x] float
+extern fn atan [float x] float
+extern fn atan2 [float a, float b] float
+extern fn sqrt [float x] float
+extern fn cbrt [float x] float
+extern fn exp [float x] float
+extern fn log [float x] float
+extern fn pow [float x, float y] float
+extern fn fmod [float x, float y] float
+extern fn floor [float x] float
+extern fn ceil [float x] float
+
+# The value `at` found: numbers, words and a path slot of the model. Words and
+# path are valid until the next call.
+pub float r0 = 0.0
+pub float r1 = 0.0
+pub float r2 = 0.0
+pub float r3 = 0.0
+pub str words = ''
+pub int path_slot = 0
+
+# Places of the transform among a layer's own properties.
+pub int place_anchor = 0
+pub int place_position = 1
+pub int place_x = 2
+pub int place_scale = 5
+pub int place_rx = 6
+pub int place_ry = 7
+pub int place_rz = 8
+pub int place_opacity = 9
+pub int place_facing = 10
+bool learned = false
+int position_param = 0
+
+fn learn [] int [
+    int transform = cat.find_entry cat.in_layer, 'transform'
+    learned = true
+    int first = cat.entries[transform].first
+    place_anchor = [cat.find_param transform, 'anchor'] sub first
+    place_position = [cat.find_param transform, 'position'] sub first
+    place_x = [cat.find_param transform, 'position_x'] sub first
+    place_scale = [cat.find_param transform, 'scale'] sub first
+    place_rx = [cat.find_param transform, 'rotation_x'] sub first
+    place_ry = [cat.find_param transform, 'rotation_y'] sub first
+    place_rz = [cat.find_param transform, 'rotation'] sub first
+    place_opacity = [cat.find_param transform, 'opacity'] sub first
+    place_facing = [cat.find_param transform, 'orientation'] sub first
+    position_param = first add place_position
+    = 0
+]
+
+# A position in three separate properties?
+fn split [int p] bool [
+    if [not learned] [ learn [] ]
+    if [m.props[p].param ne position_param] [ = false ]
+    = m.layers[m.props[p].layer].separate
+]
+
+fn nothing [] int [
+    r0 = 0.0
+    r1 = 0.0
+    r2 = 0.0
+    r3 = 0.0
+    words = ''
+    path_slot = 0
+    = 0
+]
+
+# Keeps an animated value inside the limits of its property: easing can
+# overshoot them.
+fn limit [int p, float v] float [
+    int param = m.props[p].param
+    if [not [v ge cat.params[param].lo]] [ = cat.params[param].lo ]
+    if [v gt cat.params[param].hi] [ = cat.params[param].hi ]
+    = v
+]
+
+# The value before the expression, at a time in the layer's own frames.
+pub fn before [int p, float t] int [
+    if [split p] [
+        int l = m.props[p].layer
+        ptr int list = m.layers[l].props
+        float a = num list[place_x], t
+        float b = num list[place_x add 1], t
+        float c = num list[place_x add 2], t
+        r0 = a
+        r1 = b
+        r2 = c
+        r3 = 0.0
+        = 0
+    ]
+    if [m.props[p].count eq 0] [
+        r0 = m.props[p].v[0]
+        r1 = m.props[p].v[1]
+        r2 = m.props[p].v[2]
+        r3 = m.props[p].v[3]
+        words = m.props[p].words
+        path_slot = m.props[p].path
+        = 0
+    ]
+    m.sample p, t
+    r0 = limit p, m.r0
+    r1 = limit p, m.r1
+    r2 = limit p, m.r2
+    r3 = limit p, m.r3
+    words = m.r_words
+    path_slot = m.r_path
+    = 0
+]
+
+# The machine that runs compiled expressions.
+
+# Kinds of values.
+int k_unset = 0
+int k_none = 1
+int k_num = 2
+int k_bool = 3
+# Up to four numbers.
+int k_vec = 4
+int k_str = 5
+# A longer or mixed list, a slot in `lists`.
+int k_list = 6
+int k_math = 7
+int k_comp = 8
+int k_layer = 9
+# Properties of a layer (a) or of one of its parts (b). c is the catalogue
+# entry they come from, -1 for all of them.
+int k_group = 10
+# All effects, masks or shapes of a layer: c is their space.
+int k_parts = 11
+int k_prop = 12
+int k_key = 13
+int k_rect = 14
+# The markers of a composition (a) or a layer (b), and one of them (a).
+int k_marks = 15
+int k_mark = 16
+
+struct Val [
+    int kind
+    int a
+    int b
+    int c
+    arr float 4 x
+    str s
+]
+
+struct List [
+    int start
+    int count
+    int room
+]
+
+# What is known about the expression of a property. It has the same slot as
+# its program in expr.zn.
+struct Cell [
+    bool busy
+    int seed
+    # Why it failed, or null.
+    str trouble
+    str said
+]
+
+ptr Val st = null
+int st_room = 30000
+int sp = 0
+ptr List lists = null
+int list_count = 0
+int list_room = 0
+ptr Val heap = null
+int heap_count = 0
+int heap_room = 0
+ptr str pool = null
+int pool_count = 0
+int pool_room = 0
+
+ptr Cell cells = null
+int cell_count = 0
+int cell_room = 0
+ptr int cell_of = null
+int cell_of_count = 0
+
+# The expression that is running.
+int c_prop = 0
+int c_cell = 0
+int c_layer = 0
+int c_comp = 0
+int c_line = 0
+int c_seed = 0
+bool c_timeless = false
+int c_random = 0
+# Seconds of the composition.
+float c_now = 0.0
+float c_fps = 30.0
+
+int depth_now = 0
+int steps = 0
+int step_limit = 400000
+# Set by `fail`. Everything stops then.
+bool broken = false
+str why = null
+# The property a circle leads back to, while on the way out of it, or -1.
+int circle = 0
+bool in_circle = false
+
+# Values already worked out while nothing can have changed.
+ptr int memo_prop = null
+ptr float memo_time = null
+ptr int memo_age = null
+ptr float memo_value = null
+int memo_now = 0
+int memo_size = 1024
+int holds = 0
+
+fn owned [str s] str [
+    if [not s] [ = str.slice '', 0, 0 ]
+    = str.slice s, 0, [str.len s]
+]
+
+fn join [str a, str b, str c] str [
+    str one = str.concat a, b
+    str two = str.concat one, c
+    sys.free one
+    = two
+]
+
+fn fail [str a, str b, str c] int [
+    if [broken] [ = 0 ]
+    broken = true
+    str text = join a, b, c
+    str number = int.str c_line
+    str front = join 'Line ', number, ': '
+    if [why] [ sys.free why ]
+    why = str.concat front, text
+    sys.free front
+    sys.free number
+    sys.free text
+    = 0
+]
+
+# Texts made while running are kept here and freed at the end.
+fn keep [str s] str [
+    if [pool_count eq pool_room] [
+        pool_room = pool_room mul 2 add 64
+        if [pool] [ pool = sys.realloc pool, pool_room ]
+        else [ pool = sys.alloc pool_room ]
+    ]
+    pool[pool_count] = s
+    pool_count = pool_count add 1
+    = s
+]
+
+fn empty_pool [] int [
+    while [pool_count gt 0] [
+        pool_count = pool_count sub 1
+        sys.free pool[pool_count]
+    ]
+    list_count = 0
+    heap_count = 0
+    = 0
+]
+
+# Values on the stack.
+
+fn set_num [int i, float v] int [
+    st[i].kind = k_num
+    st[i].x[0] = v
+    = 0
+]
+fn set_bool [int i, bool v] int [
+    st[i].kind = k_bool
+    st[i].x[0] = v as int
+    = 0
+]
+fn set_text [int i, str s] int [
+    st[i].kind = k_str
+    st[i].s = s
+    = 0
+]
+fn set_none [int i] int [
+    st[i].kind = k_none
+    = 0
+]
+fn set_thing [int i, int kind, int a, int b, int c] int [
+    st[i].kind = kind
+    st[i].a = a
+    st[i].b = b
+    st[i].c = c
+    = 0
+]
+# A list of n numbers.
+fn set_vec [int i, int n, float a, float b, float c, float d] int [
+    st[i].kind = k_vec
+    st[i].a = n
+    st[i].x[0] = a
+    st[i].x[1] = b
+    st[i].x[2] = c
+    st[i].x[3] = d
+    = 0
+]
+
+fn what [int i] str [
+    int k = st[i].kind
+    if [k eq k_num] [ = 'a number' ]
+    if [k eq k_bool] [ = 'true or false' ]
+    if [k eq k_vec or k eq k_list] [ = 'a list' ]
+    if [k eq k_str] [ = 'a text' ]
+    if [k eq k_math] [ = 'Math' ]
+    if [k eq k_comp] [ = 'a composition' ]
+    if [k eq k_layer] [ = 'a layer' ]
+    if [k eq k_group or k eq k_parts] [ = 'a group of properties' ]
+    if [k eq k_prop] [ = 'a property' ]
+    if [k eq k_key] [ = 'a keyframe' ]
+    if [k eq k_rect] [ = 'a rectangle' ]
+    if [k eq k_marks] [ = 'a list of markers' ]
+    if [k eq k_mark] [ = 'a marker' ]
+    = 'nothing'
+]
+
+# Lists.
+
+fn new_list [int n] int [
+    if [list_count eq list_room] [
+        list_room = list_room mul 2 add 64
+        if [lists] [ lists = sys.realloc lists, list_room ]
+        else [ lists = sys.alloc list_room ]
+    ]
+    int room = n add 4
+    lists[list_count] = List [[heap_for room], n, room]
+    list_count = list_count add 1
+    = list_count sub 1
+]
+fn heap_for [int n] int [
+    if [heap_count add n gt 2000000] [
+        fail 'the lists of this expression are too long.', '', ''
+        heap_count = 0
+    ]
+    if [heap_count add n gt heap_room] [
+        heap_room = [heap_count add n] mul 2 add 256
+        if [heap] [ heap = sys.realloc heap, heap_room ]
+        else [ heap = sys.alloc heap_room ]
+    ]
+    int start = heap_count
+    heap_count = heap_count add n
+    = start
+]
+fn list_add [int list, int from] int [
+    int n = lists[list].count
+    if [n eq lists[list].room] [
+        int room = n mul 2 add 8
+        int start = heap_for room
+        if [broken] [ = 0 ]
+        int old = lists[list].start
+        int i = 0
+        while [i lt n] [
+            heap[start add i] = heap[old add i]
+            i = i add 1
+        ]
+        lists[list].start = start
+        lists[list].room = room
+    ]
+    heap[lists[list].start add n] = st[from]
+    lists[list].count = n add 1
+    = 0
+]
+
+# The top n values become one list.
+fn make_list [int n] int [
+    int first = sp sub n
+    bool plain_numbers = n gt 0 and n le 4
+    int i = first
+    while [i lt sp] [
+        int k = st[i].kind
+        if [k eq k_prop] [
+            settle i
+            k = st[i].kind
+            # A property of one number is as good as a number here.
+            if [broken] [ = 0 ]
+        ]
+        if [k eq k_bool] [ st[i].kind = k_num ]
+        if [k ne k_num and k ne k_bool] [ plain_numbers = false ]
+        i = i add 1
+    ]
+    if [plain_numbers] [
+        i = 1
+        while [i lt n] [
+            st[first].x[i] = st[first add i].x[0]
+            i = i add 1
+        ]
+        st[first].kind = k_vec
+        st[first].a = n
+    ] else [
+        int list = new_list n
+        if [broken] [ = 0 ]
+        i = 0
+        while [i lt n] [
+            heap[lists[list].start add i] = st[first add i]
+            i = i add 1
+        ]
+        set_thing first, k_list, list, 0, 0
+    ]
+    sp = first add 1
+    = 0
+]
+
+# A short list of numbers as a long one that can grow.
+fn grow_list [int i] int [
+    if [st[i].kind ne k_vec] [ = 0 ]
+    int n = st[i].a
+    int list = new_list n
+    if [broken] [ = 0 ]
+    int k = 0
+    while [k lt n] [
+        int slot = lists[list].start add k
+        heap[slot].kind = k_num
+        heap[slot].x[0] = st[i].x[k]
+        k = k add 1
+    ]
+    = set_thing i, k_list, list, 0, 0
+]
+
+fn length_of [int i] int [
+    int k = st[i].kind
+    if [k eq k_vec] [ = st[i].a ]
+    if [k eq k_list] [ = lists[st[i].a].count ]
+    if [k eq k_str] [ = txt.count_letters st[i].s ]
+    = 0 sub 1
+]
+
+# Properties.
+
+# How many numbers an expression sees. The third one of a flat layer's
+# position, scale and anchor point is left out.
+fn shown_dims [int p] int [
+    int n = m.dims_of p
+    if [n eq 3 and m.props[p].part lt 0] [
+        if [not m.layers[m.props[p].layer].three] [ = 2 ]
+    ]
+    = n
+]
+
+fn fps_of [int l] float [ = m.comps[m.layers[l].comp].fps ]
+
+# Seconds of the composition from the layer's own frames, and back.
+fn to_seconds [int l, float own] float [ = [m.to_comp l, own] div fps_of l ]
+fn to_own [int l, float seconds] float [ = m.to_layer l, [seconds mul fps_of l] ]
+
+# Puts the value of a property at a time in seconds on the stack at i. Its
+# own property is read before its expression.
+fn read [int p, float seconds, int i] int [
+    if [broken] [ = 0 ]
+    if [p lt 0] [ = fail 'this property is not there.', '', '' ]
+    if [i ge [st_room sub 4]] [ = fail 'this needs too much memory.', '', '' ]
+    int l = m.props[p].layer
+    int kind = m.kind_of p
+    if [kind eq cat.t_path] [ = set_thing i, k_prop, p, 0, 0 ]
+    float own = to_own l, seconds
+    if [p eq c_prop] [ before p, own ]
+    else [
+        int top = sp
+        if [sp le i] [ sp = i add 1 ]
+        at p, own
+        sp = top
+        if [in_circle] [ = circle_here p ]
+    ]
+    if [kind eq cat.t_text or kind eq cat.t_font] [ = set_text i, [keep [owned words]] ]
+    if [kind eq cat.t_layer] [
+        int other = r0 as int
+        if [other lt 0 or other ge m.layer_count] [ = set_none i ]
+        if [not m.layers[other].used] [ = set_none i ]
+        = set_thing i, k_layer, other, 0, 0
+    ]
+    int n = shown_dims p
+    if [n eq 1] [ = set_num i, r0 ]
+    = set_vec i, n, r0, r1, r2, r3
+]
+
+fn circle_here [int p] int [
+    if [broken] [ = 0 ]
+    str name = m.layers[m.props[p].layer].name
+    str a = join '"', [m.label_of p], '" of "'
+    str b = join a, name, '"'
+    fail 'this goes round in a circle: ', b, ' needs this property itself.'
+    sys.free a
+    sys.free b
+    = 0
+]
+
+# Turns a property on the stack into its value.
+fn settle [int i] int [
+    if [st[i].kind ne k_prop] [ = 0 ]
+    int p = st[i].a
+    if [m.kind_of p eq cat.t_path] [ = 0 ]
+    = read p, c_now, i
+]
+
+fn number [int i] float [
+    settle i
+    if [broken] [ = 0.0 ]
+    int k = st[i].kind
+    if [k eq k_num or k eq k_bool] [ = st[i].x[0] ]
+    if [k eq k_vec] [ if [st[i].a eq 1] [ = st[i].x[0] ] ]
+    if [k eq k_str] [
+        float v = txt.number_in st[i].s
+        if [txt.parsed] [ = v ]
+        fail 'a number is needed here, not the text "', st[i].s, '".'
+        = 0.0
+    ]
+    if [k eq k_vec or k eq k_list] [
+        fail 'one number is needed here, not a list. Add [0] to take its first.', '', ''
+        = 0.0
+    ]
+    fail 'a number is needed here, not ', [what i], '.'
+    = 0.0
+]
+
+fn whole [int i] int [
+    float v = number i
+    if [v ge 2000000000.0] [ = 2000000000 ]
+    if [v le [0.0 sub 2000000000.0]] [ = 0 sub 2000000000 ]
+    if [v ne v] [ = 0 ]
+    = [floor v] as int
+]
+
+fn truth [int i] bool [
+    settle i
+    int k = st[i].kind
+    if [k eq k_num or k eq k_bool] [ = st[i].x[0] ne 0.0 and st[i].x[0] eq st[i].x[0] ]
+    if [k eq k_str] [ = [str.len st[i].s] gt 0 ]
+    = k gt k_none
+]
+
+# Any value as a text that is kept until the end.
+fn text_of [int i] str [
+    settle i
+    if [broken] [ = '' ]
+    int k = st[i].kind
+    if [k eq k_str] [ = st[i].s ]
+    if [k eq k_num] [ = keep [txt.from_number st[i].x[0]] ]
+    if [k eq k_bool] [
+        if [st[i].x[0] ne 0.0] [ = 'true' ]
+        = 'false'
+    ]
+    if [k eq k_vec or k eq k_list] [ = joined i, ',' ]
+    if [k eq k_layer] [ = m.layers[st[i].a].name ]
+    if [k eq k_comp] [ = m.comps[st[i].a].name ]
+    if [k eq k_none or k eq k_unset] [ = 'undefined' ]
+    fail 'a text is needed here, not ', [what i], '.'
+    = ''
+]
+
+# One item of a list on the stack, put at `to`.
+fn item [int i, int index, int to] int [
+    if [st[i].kind eq k_vec] [ = set_num to, st[i].x[index] ]
+    st[to] = heap[lists[st[i].a].start add index]
+    = 0
+]
+
+fn joined [int i, str between] str [
+    int n = length_of i
+    str text = keep [txt.empty []]
+    int k = 0
+    int spare = sp add 1
+    while [k lt n and not broken] [
+        item i, k, spare
+        if [st[spare].kind eq k_list] [ = fail_text 'a list inside a list can not be a text.' ]
+        if [k gt 0] [ text = keep [str.concat text, between] ]
+        text = keep [str.concat text, [text_of spare]]
+        k = k add 1
+    ]
+    = text
+]
+fn fail_text [str a] str [
+    fail a, '', ''
+    = ''
+]
+
+# Sums. The two topmost values become one.
+
+fn arith_num [int op, float a, float b] float [
+    if [op eq code.o_add] [ = a add b ]
+    if [op eq code.o_sub] [ = a sub b ]
+    if [op eq code.o_mul] [ = a mul b ]
+    if [op eq code.o_div] [ = a div b ]
+    if [op eq code.o_mod] [
+        if [b eq 0.0] [ = 0.0 ]
+        = fmod a, b
+    ]
+    = pow a, b
+]
+
+fn arith [int op] int [
+    int a = sp sub 2
+    int b = sp sub 1
+    if [st[a].kind eq k_num and st[b].kind eq k_num] [
+        st[a].x[0] = arith_num op, st[a].x[0], st[b].x[0]
+        sp = b
+        = 0
+    ]
+    settle a
+    settle b
+    if [broken] [ = 0 ]
+    int ka = st[a].kind
+    int kb = st[b].kind
+    if [op eq code.o_add and [ka eq k_str or kb eq k_str]] [
+        str one = text_of a
+        str two = text_of b
+        if [broken] [ = 0 ]
+        set_text a, [keep [str.concat one, two]]
+        sp = b
+        = 0
+    ]
+    if [ka eq k_vec or kb eq k_vec] [
+        int na = 1
+        int nb = 1
+        if [ka eq k_vec] [ na = st[a].a ] else [ set_num a, [number a] ]
+        if [kb eq k_vec] [ nb = st[b].a ] else [ set_num b, [number b] ]
+        if [broken] [ = 0 ]
+        int n = m.high na, nb
+        # There a number is only added to the first of a list.
+        bool first_only = [op eq code.o_add or op eq code.o_sub] and code.programs[c_cell].exported
+        float one_a = st[a].x[0]
+        float one_b = st[b].x[0]
+        int i = 0
+        while [i lt n] [
+            float u = one_a
+            float v = one_b
+            if [ka eq k_vec] [
+                u = 0.0
+                if [i lt na] [ u = st[a].x[i] ]
+            ]
+            if [kb eq k_vec] [
+                v = 0.0
+                if [i lt nb] [ v = st[b].x[i] ]
+            ]
+            if [first_only and i gt 0] [
+                if [ka ne k_vec] [ u = 0.0 ]
+                if [kb ne k_vec] [ v = 0.0 ]
+            ]
+            st[a].x[i] = arith_num op, u, v
+            i = i add 1
+        ]
+        st[a].kind = k_vec
+        st[a].a = n
+        sp = b
+        = 0
+    ]
+    float u = number a
+    float v = number b
+    set_num a, [arith_num op, u, v]
+    sp = b
+    = 0
+]
+
+fn bits [int op] int [
+    int a = sp sub 2
+    int b = sp sub 1
+    int u = whole a
+    int v = whole b
+    if [broken] [ = 0 ]
+    if [u lt 0 and st[a].x[0] ne u] [ u = u add 1 ]
+    int result = u band v
+    if [op eq code.o_bit_or] [ result = u bor v ]
+    if [op eq code.o_bit_xor] [ result = u bxor v ]
+    if [op eq code.o_shl] [ result = u shl [v band 31] ]
+    if [op eq code.o_shr] [ result = u shr [v band 31] ]
+    set_num a, result
+    sp = b
+    = 0
+]
+
+fn same [int a, int b] bool [
+    int ka = st[a].kind
+    int kb = st[b].kind
+    if [ka le k_none or kb le k_none] [ = ka le k_none and kb le k_none ]
+    if [ka eq k_str and kb eq k_str] [ = str.eq st[a].s, st[b].s ]
+    if [ka eq k_vec and kb eq k_vec] [
+        if [st[a].a ne st[b].a] [ = false ]
+        int i = 0
+        while [i lt st[a].a] [
+            if [st[a].x[i] ne st[b].x[i]] [ = false ]
+            i = i add 1
+        ]
+        = true
+    ]
+    if [ka eq kb and ka ge k_list] [ = st[a].a eq st[b].a and st[a].b eq st[b].b ]
+    if [ka eq k_str or kb eq k_str] [
+        if [ka gt k_str or kb gt k_str] [ = false ]
+        str one = text_of a
+        str two = text_of b
+        = str.eq one, two
+    ]
+    if [ka gt k_bool or kb gt k_bool] [ = false ]
+    = st[a].x[0] eq st[b].x[0]
+]
+
+# Which of two texts comes first: below 0, 0 or above 0.
+fn order [str a, str b] int [
+    int i = 0
+    while [true] [
+        int u = str.at a, i
+        int v = str.at b, i
+        if [u ne v] [ = u sub v ]
+        if [u eq 0] [ = 0 ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn compare [int op] int [
+    int a = sp sub 2
+    int b = sp sub 1
+    settle a
+    settle b
+    if [broken] [ = 0 ]
+    bool yes = false
+    if [op eq code.o_eq] [ yes = same a, b ]
+    if [op eq code.o_ne] [ yes = not same a, b ]
+    if [op gt code.o_ne] [
+        float u = 0.0
+        float v = 0.0
+        if [st[a].kind eq k_str and st[b].kind eq k_str] [ u = order st[a].s, st[b].s ]
+        else [
+            u = number a
+            v = number b
+        ]
+        if [op eq code.o_lt] [ yes = u lt v ]
+        if [op eq code.o_gt] [ yes = u gt v ]
+        if [op eq code.o_le] [ yes = u le v ]
+        if [op eq code.o_ge] [ yes = u ge v ]
+    ]
+    if [broken] [ = 0 ]
+    set_bool a, yes
+    sp = b
+    = 0
+]
+
+fn single [int op] int [
+    int a = sp sub 1
+    if [op eq code.o_not] [ = set_bool a, [not truth a] ]
+    settle a
+    if [broken] [ = 0 ]
+    if [op eq code.o_neg and st[a].kind eq k_vec] [
+        int i = 0
+        while [i lt st[a].a] [
+            st[a].x[i] = 0.0 sub st[a].x[i]
+            i = i add 1
+        ]
+        = 0
+    ]
+    if [op eq code.o_plus and st[a].kind eq k_vec] [ = 0 ]
+    float v = number a
+    if [op eq code.o_neg] [ v = 0.0 sub v ]
+    if [op eq code.o_bit_not] [ v = 0.0 sub v sub 1.0 ]
+    = set_num a, v
+]
+
+# The item `index` (at ib) of the list at ia, into ia.
+fn take_item [int ia, int ib] int [
+    settle ia
+    settle ib
+    if [broken] [ = 0 ]
+    # key(1)[0] is the first number of its value, also when there is only one.
+    if [st[ia].kind eq k_key] [
+        key_value st[ia].a, st[ia].b, ia
+        if [broken] [ = 0 ]
+        if [st[ia].kind eq k_num and [whole ib] eq 0] [ = 0 ]
+    ]
+    int n = length_of ia
+    if [n lt 0] [
+        if [st[ia].kind eq k_num] [ = fail 'this is one number, so [ ] does not work on it.', '', '' ]
+        = fail 'only a list can be used with [ ], not ', [what ia], '.'
+    ]
+    int i = whole ib
+    if [broken] [ = 0 ]
+    if [i lt 0 or i ge n] [
+        str a = int.str i
+        str b = int.str n
+        str c = join '] is not there: this has ', b, ' values, counted from 0.'
+        fail '[', a, c
+        sys.free a
+        sys.free b
+        sys.free c
+        = 0
+    ]
+    if [st[ia].kind eq k_str] [ = set_text ia, [keep [txt.range st[ia].s, i, [i add 1]]] ]
+    = item ia, i, ia
+]
+
+# The list at `sp sub 3`, the place and the new value; changes the variable.
+fn set_item [int slot] int [
+    int a = sp sub 3
+    int n = length_of slot
+    settle [sp sub 1]
+    int i = whole [sp sub 2]
+    if [broken] [ = 0 ]
+    if [st[slot].kind ne k_vec and st[slot].kind ne k_list] [ = fail 'only a list can be changed with [ ], not ', [what slot], '.' ]
+    if [i lt 0 or i gt n] [ = fail 'this place in the list is not there.', '', '' ]
+    bool simple = st[slot].kind eq k_vec and i lt n and st[sp sub 1].kind eq k_num
+    if [simple] [ st[slot].x[i] = st[sp sub 1].x[0] ]
+    else [
+        grow_list slot
+        if [broken] [ = 0 ]
+        if [i eq n] [ list_add st[slot].a, [sp sub 1] ]
+        else [ heap[lists[st[slot].a].start add i] = st[sp sub 1] ]
+    ]
+    st[a] = st[sp sub 1]
+    sp = a add 1
+    = 0
+]
+
+fn push_items [int slot, int n] int [
+    if [st[slot].kind ne k_vec and st[slot].kind ne k_list] [ = fail 'push only works on a list, not on ', [what slot], '.' ]
+    grow_list slot
+    int i = sp sub n
+    while [i lt sp and not broken] [
+        settle i
+        list_add st[slot].a, i
+        i = i add 1
+    ]
+    if [broken] [ = 0 ]
+    sp = sp sub n
+    set_num sp, lists[st[slot].a].count
+    sp = sp add 1
+    = 0
+]
+
+# Finding things by name.
+
+fn seed_of [int p] int [
+    int h = sums.mix 5, m.props[p].layer
+    h = sums.mix h, m.props[p].part
+    int param = m.props[p].param
+    h = sums.mix h, [sums.text_hash cat.entries[cat.params[param].entry].key]
+    = sums.mix h, [sums.text_hash cat.params[param].key]
+]
+
+# A parameter of a catalogue entry by what someone would call it, or -1.
+fn param_named [int entry, str name] int [
+    int first = cat.entries[entry].first
+    int end = first add cat.entries[entry].count
+    int i = first
+    while [i lt end] [
+        if [txt.same_name cat.params[i].key, name] [ = i ]
+        i = i add 1
+    ]
+    i = first
+    while [i lt end] [
+        if [txt.same_name cat.params[i].label, name] [ = i ]
+        i = i add 1
+    ]
+    i = first
+    while [i lt end] [
+        if [[str.len cat.params[i].section] gt 0] [
+            str both = str.concat cat.params[i].section, cat.params[i].label
+            bool hit = txt.same_name both, name
+            sys.free both
+            if [hit] [ = i ]
+        ]
+        i = i add 1
+    ]
+    if [txt.same_name name, 'zRotation' or txt.same_name name, 'rotationZ'] [ = cat.find_param entry, 'rotation' ]
+    if [txt.same_name name, 'audioLevels'] [ = cat.find_param entry, 'level' ]
+    if [txt.same_name name, 'maskFeather'] [ = cat.find_param entry, 'feather' ]
+    if [txt.same_name name, 'maskOpacity'] [ = cat.find_param entry, 'opacity' ]
+    if [txt.same_name name, 'maskExpansion'] [ = cat.find_param entry, 'expansion' ]
+    = 0 sub 1
+]
+
+fn prop_of_param [int l, int part, int param] int [
+    if [param lt 0] [ = 0 sub 1 ]
+    if [part ge 0] [ = m.parts[part].props[param sub cat.entries[m.parts[part].entry].first] ]
+    int i = 0
+    while [i lt m.layers[l].count] [
+        int p = m.layers[l].props[i]
+        if [p ge 0] [ if [m.props[p].param eq param] [ = p ] ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+# One of a layer's own properties by name, or -1.
+fn own_named [int l, str name] int [
+    int i = 0
+    while [i lt 4] [
+        int e = m.base_entry m.layers[l].kind, i
+        if [e ge 0] [
+            int param = param_named e, name
+            if [param ge 0] [ = prop_of_param l, [0 sub 1], param ]
+        ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn space_word [int space] str [
+    if [space eq cat.in_effect] [ = 'effect' ]
+    if [space eq cat.in_mask] [ = 'mask' ]
+    if [space eq cat.in_shape] [ = 'shape' ]
+    if [space eq cat.in_animator] [ = 'animator' ]
+    if [space eq cat.in_style] [ = 'style' ]
+    = 'part'
+]
+
+# A part of a layer by the name or number at `i`, into `to`. Space -1 is any.
+fn find_part [int l, int space, int i, int to] int [
+    settle i
+    if [broken] [ = 0 ]
+    int wanted = 0
+    if [st[i].kind ne k_str] [ wanted = whole i ]
+    if [broken] [ = 0 ]
+    int seen = 0
+    int pass = 0
+    while [pass lt 2] [
+        int k = 0
+        while [k lt m.layers[l].parts] [
+            int part = m.layers[l].part[k]
+            int own = m.part_space part
+            if [space lt 0 or space eq own] [
+                seen = seen add 1
+                bool hit = false
+                if [st[i].kind ne k_str] [ hit = seen eq wanted ]
+                else [
+                    if [pass eq 0] [ hit = str.eq m.parts[part].name, st[i].s ]
+                    else [ hit = [txt.same_name m.parts[part].name, st[i].s] or [txt.same_name cat.entries[m.parts[part].entry].label, st[i].s] ]
+                ]
+                if [hit] [ = set_thing to, k_group, l, part, [0 sub 1] ]
+            ]
+            k = k add 1
+        ]
+        if [st[i].kind ne k_str] [ break ]
+        pass = pass add 1
+    ]
+    str name = text_of i
+    str a = join '"', name, '" on "'
+    str b = join a, m.layers[l].name, '".'
+    str c = join 'there is no ', [space_word space], ' called '
+    if [st[i].kind ne k_str] [
+        sys.free c
+        c = join 'there is no ', [space_word space], ' number '
+    ]
+    fail c, b, ''
+    sys.free a
+    sys.free b
+    sys.free c
+    = 0
+]
+
+fn group_param [int g, int param, int to] int [
+    int p = prop_of_param st[g].a, st[g].b, param
+    if [p lt 0] [ = fail 'this property is not there.', '', '' ]
+    = set_thing to, k_prop, p, 0, 0
+]
+
+fn group_entry [int g] int [
+    if [st[g].b ge 0] [ = m.parts[st[g].b].entry ]
+    = st[g].c
+]
+
+fn group_name [int g] str [
+    if [st[g].b ge 0] [ = m.parts[st[g].b].name ]
+    if [st[g].c ge 0] [ = cat.entries[st[g].c].label ]
+    = m.layers[st[g].a].name
+]
+
+fn group_member [int g, int id, str name, int to] int [
+    int entry = group_entry g
+    if [entry ge 0] [
+        int param = param_named entry, name
+        # The first property of an effect by the name After Effects gives it.
+        if [param lt 0 and cat.entries[entry].count eq 1] [
+            if [[txt.find name, '-0001', 0] gt 0] [ param = cat.entries[entry].first ]
+        ]
+        if [param ge 0] [ = group_param g, param, to ]
+    ]
+    if [id eq w.w_name] [ = set_text to, [group_name g] ]
+    if [id eq w.w_active or id eq w.w_enabled] [
+        bool on = true
+        if [st[g].b ge 0] [ on = m.parts[st[g].b].on ]
+        = set_bool to, on
+    ]
+    # Here a shape has these itself.
+    if [st[g].b ge 0 and [[txt.same_name name, 'transform'] or [txt.same_name name, 'contents']]] [
+        st[to] = st[g]
+        = 0
+    ]
+    str a = join '"', [group_name g], '" has no property called "'
+    str b = join a, name, '".'
+    fail b, '', ''
+    sys.free a
+    sys.free b
+    = 0
+]
+
+fn find_layer [int c, int i, int to] int [
+    settle i
+    if [broken] [ = 0 ]
+    if [st[i].kind eq k_layer] [
+        st[to] = st[i]
+        = 0
+    ]
+    if [st[i].kind eq k_str] [
+        int pass = 0
+        while [pass lt 2] [
+            int k = 0
+            while [k lt m.comps[c].count] [
+                int l = m.comps[c].order[k]
+                bool hit = false
+                if [pass eq 0] [ hit = str.eq m.layers[l].name, st[i].s ]
+                else [ hit = txt.same_name m.layers[l].name, st[i].s ]
+                if [hit] [ = set_thing to, k_layer, l, 0, 0 ]
+                k = k add 1
+            ]
+            pass = pass add 1
+        ]
+        = fail 'there is no layer called "', st[i].s, '".'
+    ]
+    int n = whole i
+    if [broken] [ = 0 ]
+    if [n lt 1 or n gt m.comps[c].count] [
+        str a = int.str n
+        fail 'there is no layer number ', a, '.'
+        sys.free a
+        = 0
+    ]
+    = set_thing to, k_layer, m.comps[c].order[n sub 1], 0, 0
+]
+
+fn comp_member [int c, int id, str name, int to] int [
+    if [id eq w.w_width] [ = set_num to, m.comps[c].w ]
+    if [id eq w.w_height] [ = set_num to, m.comps[c].h ]
+    if [id eq w.w_duration] [ = set_num to, [m.comps[c].frames div m.comps[c].fps] ]
+    if [id eq w.w_frameDuration] [ = set_num to, [1.0 div m.comps[c].fps] ]
+    if [id eq w.w_frameRate] [ = set_num to, m.comps[c].fps ]
+    if [id eq w.w_numLayers] [ = set_num to, m.comps[c].count ]
+    if [id eq w.w_name] [ = set_text to, m.comps[c].name ]
+    if [id eq w.w_marker] [ = set_thing to, k_marks, c, [0 sub 1], 0 ]
+    if [id eq w.w_activeCamera] [
+        int cam = camera c, [c_now mul m.comps[c].fps]
+        if [cam lt 0] [ = fail 'there is no camera at this time.', '', '' ]
+        = set_thing to, k_layer, cam, 0, 0
+    ]
+    = fail 'a composition has nothing called "', name, '".'
+]
+
+# Something a layer knows about itself. False when there is no such thing.
+fn layer_member [int l, int id, str name, int to] bool [
+    int c = m.layers[l].comp
+    float fps = m.comps[c].fps
+    if [id gt 0] [
+        if [id eq w.w_transform or id eq w.w_text] [
+            int e = cat.find_entry cat.in_layer, name
+            if [id eq w.w_text and m.layers[l].kind ne m.l_text] [
+                fail 'this layer has no text: "', m.layers[l].name, '".'
+                = true
+            ]
+            set_thing to, k_group, l, [0 sub 1], e
+            = true
+        ]
+        if [id eq w.w_name] [
+            set_text to, m.layers[l].name
+            = true
+        ]
+        if [id eq w.w_index] [
+            set_num to, [[m.layer_index l] add 1]
+            = true
+        ]
+        if [id eq w.w_marker] [
+            set_thing to, k_marks, c, l, 0
+            = true
+        ]
+        if [id eq w.w_inPoint] [
+            set_num to, [m.layers[l].first div fps]
+            = true
+        ]
+        if [id eq w.w_outPoint] [
+            set_num to, [m.layers[l].last div fps]
+            = true
+        ]
+        if [id eq w.w_startTime] [
+            set_num to, [m.layers[l].start div fps]
+            = true
+        ]
+        if [id eq w.w_width] [
+            set_num to, [m.layer_w l]
+            = true
+        ]
+        if [id eq w.w_height] [
+            set_num to, [m.layer_h l]
+            = true
+        ]
+        if [id eq w.w_hasParent] [
+            set_bool to, [m.layers[l].parent ge 0]
+            = true
+        ]
+        if [id eq w.w_parent] [
+            if [m.layers[l].parent lt 0] [ fail '"', m.layers[l].name, '" has no parent.' ]
+            else [ set_thing to, k_layer, m.layers[l].parent, 0, 0 ]
+            = true
+        ]
+        if [id eq w.w_enabled] [
+            set_bool to, m.layers[l].visible
+            = true
+        ]
+        if [id eq w.w_active] [
+            bool on = in_time l, [c_now mul fps]
+            set_bool to, [on and m.layers[l].visible]
+            = true
+        ]
+        if [id eq w.w_source and m.layers[l].kind eq m.l_comp] [
+            if [m.layers[l].asset lt 0] [ fail 'this layer shows nothing.', '', '' ]
+            else [ set_thing to, k_comp, m.layers[l].asset, 0, 0 ]
+            = true
+        ]
+    ]
+    int p = own_named l, name
+    if [p lt 0] [ = false ]
+    set_thing to, k_prop, p, 0, 0
+    = true
+]
+
+# How fast a property changes, units a second for each of its numbers.
+arr float 4 rates = [0.0, 0.0, 0.0, 0.0]
+
+fn no_rates [] int [
+    rates[0] = 0.0
+    rates[1] = 0.0
+    rates[2] = 0.0
+    rates[3] = 0.0
+    = 0
+]
+
+# The same right at keyframe k, just before or just after it.
+fn key_rates [int p, int k, bool arriving] int [
+    no_rates []
+    int i = k
+    if [arriving] [ i = k sub 1 ]
+    if [i lt 0 or i ge [m.props[p].count sub 1] or not cat.blends [m.kind_of p]] [ = 0 ]
+    int out_kind = m.props[p].keys[i].out_kind
+    int own = out_kind
+    if [arriving] [ own = m.props[p].keys[i add 1].in_kind ]
+    if [out_kind ge m.k_hold] [ = 0 ]
+    int l = m.props[p].layer
+    float each = fps_of l mul 100.0 div m.layers[l].stretch
+    float long = m.props[p].keys[i add 1].t sub m.props[p].keys[i].t
+    int dims = m.dims_of p
+    arr float 3 way = [0.0, 0.0, 0.0]
+    float size = 0.0
+    bool curved = false
+    int d = 0
+    if [m.kind_of p eq cat.t_point] [
+        while [d lt dims and d lt 3] [
+            float out = m.props[p].keys[i].tan_out[d]
+            float in = m.props[p].keys[i add 1].tan_in[d]
+            if [out ne 0.0 or in ne 0.0] [ curved = true ]
+            d = d add 1
+        ]
+    ]
+    if [curved] [
+        # Along the motion path: its direction here times the speed.
+        float near = 0.0
+        float far = 0.001
+        if [arriving] [
+            near = 0.999
+            far = 1.0
+        ]
+        m.motion_point p, i, far
+        way = m.on_path
+        m.motion_point p, i, near
+        d = 0
+        while [d lt 3] [
+            way[d] = way[d] sub m.on_path[d]
+            size = size add [way[d] mul way[d]]
+            d = d add 1
+        ]
+        size = sqrt size
+        if [size le 0.0] [ = 0 ]
+        float speed = 0.0
+        if [own eq m.k_bezier] [
+            d = 0
+            while [d lt 3] [
+                float v = m.props[p].keys[i].out_speed[d]
+                if [arriving] [ v = m.props[p].keys[i add 1].in_speed[d] ]
+                speed = speed add [v mul v]
+                d = d add 1
+            ]
+            speed = sqrt speed
+        ] else [
+            m.motion_point p, i, 0.0
+            arr float 3 last = m.on_path
+            int k2 = 1
+            while [k2 le 64] [
+                m.motion_point p, i, [k2 div 64.0]
+                float dx = m.on_path[0] sub last[0]
+                float dy = m.on_path[1] sub last[1]
+                float dz = m.on_path[2] sub last[2]
+                speed = speed add sqrt [[dx mul dx] add [dy mul dy] add [dz mul dz]]
+                last = m.on_path
+                k2 = k2 add 1
+            ]
+            speed = speed div long
+        ]
+        d = 0
+        while [d lt 3] [
+            rates[d] = way[d] div size mul speed mul each
+            d = d add 1
+        ]
+        = 0
+    ]
+    d = 0
+    while [d lt dims] [
+        float v = [m.props[p].keys[i add 1].v[d] sub m.props[p].keys[i].v[d]] div long
+        if [own eq m.k_bezier] [
+            v = m.props[p].keys[i].out_speed[d]
+            if [arriving] [ v = m.props[p].keys[i add 1].in_speed[d] ]
+        ]
+        rates[d] = v mul each
+        d = d add 1
+    ]
+    = 0
+]
+
+fn key_seconds [int p, int k] float [ = to_seconds m.props[p].layer, m.props[p].keys[k].t ]
+
+fn has_expression [int p] bool [
+    if [p eq c_prop or not m.props[p].expr_on] [ = false ]
+    = m.props[p].expr
+]
+
+# Fills `rates` for any time.
+fn rates_at [int p, float seconds] int [
+    no_rates []
+    int n = m.props[p].count
+    if [not has_expression p and not split p] [
+        if [n lt 2] [ = 0 ]
+        if [close seconds, [key_seconds p, 0]] [ = key_rates p, 0, false ]
+        if [close seconds, [key_seconds p, [n sub 1]]] [ = key_rates p, [n sub 1], true ]
+    ]
+    int a = sp add 1
+    int b = sp add 2
+    float half = 0.02 div fps_of m.props[p].layer
+    read p, [seconds sub half], a
+    read p, [seconds add half], b
+    if [broken] [ = 0 ]
+    if [st[a].kind ne st[b].kind] [ = 0 ]
+    if [st[a].kind ne k_num and st[a].kind ne k_vec] [ = 0 ]
+    int dims = shown_dims p
+    int d = 0
+    while [d lt dims] [
+        rates[d] = [st[b].x[d] sub st[a].x[d]] div [half mul 2.0]
+        d = d add 1
+    ]
+    = 0
+]
+
+fn close [float a, float b] bool [
+    float d = a sub b
+    = d lt 0.0000001 and d gt [0.0 sub 0.0000001]
+]
+
+fn put_rates [int p, int to] int [
+    int n = shown_dims p
+    if [n eq 1] [ = set_num to, rates[0] ]
+    = set_vec to, n, rates[0], rates[1], rates[2], rates[3]
+]
+fn put_speed [int p, int to] int [
+    int n = shown_dims p
+    if [n eq 1] [
+        if [rates[0] lt 0.0] [ = set_num to, [0.0 sub rates[0]] ]
+        = set_num to, rates[0]
+    ]
+    float sum = 0.0
+    int d = 0
+    while [d lt n] [
+        sum = sum add [rates[d] mul rates[d]]
+        d = d add 1
+    ]
+    = set_num to, [sqrt sum]
+]
+
+fn needs_keys [int p] bool [
+    if [m.props[p].count gt 0] [ = true ]
+    fail '"', [m.label_of p], '" has no keyframes.'
+    = false
+]
+
+fn no_numbers [int p, str doing] bool [
+    int kind = m.kind_of p
+    if [kind ne cat.t_text and kind ne cat.t_font and kind ne cat.t_path and kind ne cat.t_layer] [ = false ]
+    fail doing, ' needs numbers, and this is not a number: ', [m.label_of p]
+    = true
+]
+
+fn prop_member [int p, int id, int to] bool [
+    if [id eq 0] [ = false ]
+    if [id eq w.w_value] [
+        read p, c_now, to
+        = true
+    ]
+    if [id eq w.w_velocity or id eq w.w_speed] [
+        if [no_numbers p, 'velocity'] [ = true ]
+        rates_at p, c_now
+        if [id eq w.w_speed] [ put_speed p, to ] else [ put_rates p, to ]
+        = true
+    ]
+    if [id eq w.w_numKeys] [
+        set_num to, m.props[p].count
+        = true
+    ]
+    if [id eq w.w_propertyIndex] [
+        int first = cat.entries[cat.params[m.props[p].param].entry].first
+        set_num to, [m.props[p].param sub first add 1]
+        = true
+    ]
+    if [id eq w.w_name] [
+        set_text to, [m.label_of p]
+        = true
+    ]
+    = false
+]
+
+# Members of plain values. False when there is none of that name.
+fn value_member [int i, int id, int to] bool [
+    if [id eq w.w_length] [
+        int n = length_of i
+        if [n lt 0] [ = false ]
+        set_num to, n
+        = true
+    ]
+    if [st[i].kind eq k_key] [
+        int p = st[i].a
+        int k = st[i].b
+        if [id eq w.w_time] [
+            set_num to, [key_seconds p, k]
+            = true
+        ]
+        if [id eq w.w_index] [
+            set_num to, [k add 1]
+            = true
+        ]
+        if [id eq w.w_value] [
+            key_value p, k, to
+            = true
+        ]
+    ]
+    if [st[i].kind eq k_marks and id eq w.w_numKeys] [
+        set_num to, [m.count_markers st[i].a, st[i].b]
+        = true
+    ]
+    if [st[i].kind eq k_mark] [
+        int at = st[i].a
+        if [id eq w.w_time] [
+            set_num to, [mark_seconds at]
+            = true
+        ]
+        if [id eq w.w_duration] [
+            int l = m.markers[at].layer
+            float long = m.markers[at].long
+            if [l ge 0] [ long = long mul m.layers[l].stretch div 100.0 div fps_of l ]
+            else [ long = long div m.comps[m.markers[at].comp].fps ]
+            set_num to, long
+            = true
+        ]
+        if [id eq w.w_comment] [
+            set_text to, m.markers[at].words
+            = true
+        ]
+        if [id eq w.w_index] [
+            set_num to, st[i].b
+            = true
+        ]
+    ]
+    if [st[i].kind eq k_rect] [
+        int which = 0 sub 1
+        if [id eq w.w_left] [ which = 0 ]
+        if [id eq w.w_top] [ which = 1 ]
+        if [id eq w.w_width] [ which = 2 ]
+        if [id eq w.w_height] [ which = 3 ]
+        if [which ge 0] [
+            set_num to, st[i].x[which]
+            = true
+        ]
+    ]
+    = false
+]
+
+fn key_value [int p, int k, int to] int [
+    int kind = m.kind_of p
+    if [kind eq cat.t_text or kind eq cat.t_font] [ = set_text to, m.props[p].keys[k].words ]
+    if [kind eq cat.t_path] [ = fail 'the value of a path keyframe can not be used.', '', '' ]
+    int n = shown_dims p
+    if [n eq 1] [ = set_num to, m.props[p].keys[k].v[0] ]
+    = set_vec to, n, m.props[p].keys[k].v[0], m.props[p].keys[k].v[1], m.props[p].keys[k].v[2], m.props[p].keys[k].v[3]
+]
+
+fn member [int id, str name] int [
+    int i = sp sub 1
+    int k = st[i].kind
+    if [k eq k_layer] [
+        int l = st[i].a
+        if [layer_member l, id, name, i] [ = 0 ]
+        str a = join '"', m.layers[l].name, '" has nothing called "'
+        fail a, name, '".'
+        sys.free a
+        = 0
+    ]
+    if [k eq k_comp] [ = comp_member st[i].a, id, name, i ]
+    if [k eq k_group] [ = group_member i, id, name, i ]
+    if [k eq k_prop] [
+        if [prop_member st[i].a, id, i] [ = 0 ]
+        settle i
+        if [broken] [ = 0 ]
+    ]
+    if [k eq k_math] [
+        if [math_constant id, i] [ = 0 ]
+        = fail 'Math has nothing called "', name, '".'
+    ]
+    if [value_member i, id, i] [ = 0 ]
+    if [st[i].kind eq k_none or st[i].kind eq k_unset] [ = fail 'there is no value here to take "', name, '" from.' ]
+    str a = join name, '" is not something ', [what i]
+    fail '"', a, ' has.'
+    sys.free a
+    = 0
+]
+
+fn math_constant [int id, int to] bool [
+    float v = 0.0
+    if [id eq w.w_PI] [ v = 3.141592653589793 ]
+    if [id eq w.w_E] [ v = 2.718281828459045 ]
+    if [id eq w.w_LN2] [ v = 0.6931471805599453 ]
+    if [id eq w.w_LN10] [ v = 2.302585092994046 ]
+    if [id eq w.w_LOG2E] [ v = 1.4426950408889634 ]
+    if [id eq w.w_LOG10E] [ v = 0.4342944819032518 ]
+    if [id eq w.w_SQRT2] [ v = 1.4142135623730951 ]
+    if [id eq w.w_SQRT1_2] [ v = 0.7071067811865476 ]
+    if [v eq 0.0] [ = false ]
+    set_num to, v
+    = true
+]
+
+fn unknown [str name] int [
+    str list = w.word_list
+    int best = 3
+    if [[str.len name] lt 5] [ best = 2 ]
+    int found = 0 sub 1
+    int i = 0
+    while [i lt w.word_count] [
+        str word = cat.item list, i
+        int d = txt.distance word, name
+        if [d lt best] [
+            best = d
+            found = i
+        ]
+        sys.free word
+        i = i add 1
+    ]
+    if [found lt 0] [ = fail 'there is nothing called "', name, '".' ]
+    str word = cat.item list, found
+    str a = join '". Did you mean "', word, '"?'
+    fail 'there is nothing called "', name, a
+    sys.free word
+    sys.free a
+    = 0
+]
+
+# A bare word, put on top of the stack.
+fn get [int id, str name] int [
+    int to = sp
+    sp = sp add 1
+    if [id gt 0] [
+        if [id eq w.w_time] [ = set_num to, c_now ]
+        if [id eq w.w_value] [ = read c_prop, c_now, to ]
+        if [id eq w.w_thisComp] [ = set_thing to, k_comp, c_comp, 0, 0 ]
+        if [id eq w.w_thisLayer] [ = set_thing to, k_layer, c_layer, 0, 0 ]
+        if [id eq w.w_thisProperty] [ = set_thing to, k_prop, c_prop, 0, 0 ]
+        if [id eq w.w_Math] [ = set_thing to, k_math, 0, 0, 0 ]
+        if [id eq w.w_NaN] [ = set_num to, [[0.0 div [0.0 mul 1.0]] mul 1.0] ]
+        if [id eq w.w_Infinity] [ = set_num to, 1000000000000000000000000000000.0 ]
+        if [id eq w.w_velocity or id eq w.w_speed or id eq w.w_numKeys or id eq w.w_propertyIndex] [
+            prop_member c_prop, id, to
+            = 0
+        ]
+        if [id ge w.w_wiggle and id le w.w_spring] [ = fail 'this needs ( ) with values after its name: ', name, '.' ]
+    ]
+    if [layer_member c_layer, id, name, to] [ = 0 ]
+    # Inside an effect or a shape its other properties are close by.
+    int part = m.props[c_prop].part
+    if [part ge 0] [
+        int param = param_named m.parts[part].entry, name
+        if [param ge 0] [ = set_thing to, k_prop, [prop_of_param c_layer, part, param], 0, 0 ]
+    ]
+    = unknown name
+]
+
+# Calls. Arguments start at `first`; the answer goes to `to`.
+
+fn enough [int have, int least, str example] bool [
+    if [have ge least] [ = true ]
+    fail 'some values are missing. Write it like ', example, '.'
+    = false
+]
+
+fn time_arg [int first, int have, int k] float [
+    if [have gt k] [ = number [first add k] ]
+    = c_now
+]
+fn num_arg [int first, int have, int k, float otherwise] float [
+    if [have gt k] [ = number [first add k] ]
+    = otherwise
+]
+
+# A value as up to four numbers. Returns how many, 0 after a mistake.
+fn numbers [int i] int [
+    settle i
+    if [broken] [ = 0 ]
+    if [st[i].kind eq k_vec] [ = st[i].a ]
+    set_num i, [number i]
+    if [broken] [ = 0 ]
+    = 1
+]
+# Number d of what `numbers` found; one number counts for all.
+fn part_of [int i, int d] float [
+    if [st[i].kind eq k_vec] [
+        if [d lt st[i].a] [ = st[i].x[d] ]
+        = 0.0
+    ]
+    = st[i].x[0]
+]
+
+fn put_dims [int to, int n, bool list] int [
+    if [list] [ st[to].kind = k_vec ] else [ st[to].kind = k_num ]
+    st[to].a = n
+    = 0
+]
+
+fn roll [] float [
+    int s = sums.mix [seed_of c_prop], c_seed
+    s = sums.mix s, c_random
+    c_random = c_random add 1
+    if [not c_timeless] [ s = sums.mix s, [sums.float_hash [floor [c_now mul c_fps mul 100.0 add 0.5]]] ]
+    = sums.unit s
+]
+
+fn random_call [int first, int have, int to, bool gauss] int [
+    int n = 1
+    bool list = false
+    int i = 0
+    while [i lt have and i lt 2] [
+        n = m.high n, [numbers [first add i]]
+        if [broken] [ = 0 ]
+        if [st[first add i].kind eq k_vec] [ list = true ]
+        i = i add 1
+    ]
+    arr float 4 v = [0.0, 0.0, 0.0, 0.0]
+    int d = 0
+    while [d lt n] [
+        float lo = 0.0
+        float hi = 1.0
+        if [have eq 1] [ hi = part_of first, d ]
+        if [have gt 1] [
+            lo = part_of first, d
+            hi = part_of [first add 1], d
+        ]
+        float u = roll []
+        if [gauss] [ u = 0.5 add sums.bell u, [roll []] ]
+        v[d] = lo add [[hi sub lo] mul u]
+        d = d add 1
+    ]
+    st[to].x = v
+    = put_dims to, n, list
+]
+
+fn ease_call [int kind, int first, int have, int to] int [
+    if [not enough have, 3, 'linear(time, 0, 1, 20, 80)'] [ = 0 ]
+    float u = number first
+    int a = first add 1
+    if [have ge 5] [
+        float from = number a
+        float end = number [a add 1]
+        a = a add 2
+        if [from eq end] [ if [u ge end] [ u = 1.0 ] else [ u = 0.0 ] ]
+        else [ u = [u sub from] div [end sub from] ]
+    ]
+    int b = a add 1
+    int na = numbers a
+    int nb = numbers b
+    if [broken] [ = 0 ]
+    u = sums.eased kind, u
+    bool list = st[a].kind eq k_vec or st[b].kind eq k_vec
+    int n = m.high na, nb
+    arr float 4 v = [0.0, 0.0, 0.0, 0.0]
+    int d = 0
+    while [d lt n] [
+        float one = part_of a, d
+        float two = part_of b, d
+        v[d] = one add [[two sub one] mul u]
+        d = d add 1
+    ]
+    st[to].x = v
+    = put_dims to, n, list
+]
+
+fn math_call [int id, int first, int have, int to] int [
+    if [id eq w.w_min or id eq w.w_max or id eq w.w_hypot] [
+        if [not enough have, 1, 'Math.max(1, 2)'] [ = 0 ]
+        float best = number first
+        if [id eq w.w_hypot] [ best = best mul best ]
+        int i = 1
+        while [i lt have] [
+            float v = number [first add i]
+            if [id eq w.w_min and v lt best] [ best = v ]
+            if [id eq w.w_max and v gt best] [ best = v ]
+            if [id eq w.w_hypot] [ best = best add [v mul v] ]
+            i = i add 1
+        ]
+        if [id eq w.w_hypot] [ best = sqrt best ]
+        = set_num to, best
+    ]
+    if [not enough have, 1, 'Math.sin(time)'] [ = 0 ]
+    float a = number first
+    if [broken] [ = 0 ]
+    float v = a
+    if [id eq w.w_pow or id eq w.w_atan2] [
+        if [not enough have, 2, 'Math.pow(2, 3)'] [ = 0 ]
+        float b = number [first add 1]
+        if [id eq w.w_pow] [ v = pow a, b ] else [ v = atan2 a, b ]
+    ]
+    if [id eq w.w_abs and a lt 0.0] [ v = 0.0 sub a ]
+    if [id eq w.w_sign] [
+        v = 0.0
+        if [a gt 0.0] [ v = 1.0 ]
+        if [a lt 0.0] [ v = 0.0 sub 1.0 ]
+    ]
+    if [id eq w.w_floor] [ v = floor a ]
+    if [id eq w.w_ceil] [ v = ceil a ]
+    if [id eq w.w_round] [ v = floor [a add 0.5] ]
+    if [id eq w.w_trunc] [ if [a lt 0.0] [ v = ceil a ] else [ v = floor a ] ]
+    if [id eq w.w_sqrt] [ v = sqrt a ]
+    if [id eq w.w_cbrt] [ v = cbrt a ]
+    if [id eq w.w_exp] [ v = exp a ]
+    if [id eq w.w_log] [ v = log a ]
+    if [id eq w.w_log2] [ v = [log a] div 0.6931471805599453 ]
+    if [id eq w.w_log10] [ v = [log a] div 2.302585092994046 ]
+    if [id eq w.w_sin] [ v = sin a ]
+    if [id eq w.w_cos] [ v = cos a ]
+    if [id eq w.w_tan] [ v = tan a ]
+    if [id eq w.w_asin] [ v = asin a ]
+    if [id eq w.w_acos] [ v = acos a ]
+    if [id eq w.w_atan] [ v = atan a ]
+    = set_num to, v
+]
+
+fn vector_call [int id, int first, int have, int to] int [
+    if [not enough have, 1, 'length(position)'] [ = 0 ]
+    int na = numbers first
+    int nb = 0
+    int b = first add 1
+    if [have gt 1] [ nb = numbers b ]
+    if [broken] [ = 0 ]
+    arr float 4 v = [0.0, 0.0, 0.0, 0.0]
+    float sum = 0.0
+    int d = 0
+    if [id eq w.w_clamp] [
+        if [not enough have, 3, 'clamp(value, 0, 100)'] [ = 0 ]
+        numbers [first add 2]
+        if [broken] [ = 0 ]
+        bool list = st[first].kind eq k_vec
+        while [d lt na] [
+            float lo = part_of b, d
+            float hi = part_of [first add 2], d
+            if [lo gt hi] [
+                float swap = lo
+                lo = hi
+                hi = swap
+            ]
+            v[d] = part_of first, d
+            if [v[d] lt lo] [ v[d] = lo ]
+            if [v[d] gt hi] [ v[d] = hi ]
+            d = d add 1
+        ]
+        st[to].x = v
+        = put_dims to, na, list
+    ]
+    if [id eq w.w_length or id eq w.w_normalize] [
+        int n = m.high na, nb
+        while [d lt n] [
+            v[d] = 0.0
+            if [d lt na] [ v[d] = st[first].x[d] ]
+            if [d lt nb] [ v[d] = v[d] sub st[b].x[d] ]
+            sum = sum add [v[d] mul v[d]]
+            d = d add 1
+        ]
+        sum = sqrt sum
+        if [id eq w.w_length] [ = set_num to, sum ]
+        if [sum eq 0.0] [ sum = 1.0 ]
+        = set_vec to, n, [v[0] div sum], [v[1] div sum], [v[2] div sum], [v[3] div sum]
+    ]
+    if [not enough have, 2, 'dot([1, 0], [0, 1])'] [ = 0 ]
+    if [id eq w.w_dot] [
+        while [d lt na and d lt nb] [
+            sum = sum add [st[first].x[d] mul st[b].x[d]]
+            d = d add 1
+        ]
+        = set_num to, sum
+    ]
+    arr float 4 p = st[first].x
+    arr float 4 q = st[b].x
+    if [na lt 3] [ p[2] = 0.0 ]
+    if [nb lt 3] [ q[2] = 0.0 ]
+    if [id eq w.w_cross] [
+        = set_vec to, 3, [[p[1] mul q[2]] sub [p[2] mul q[1]]], [[p[2] mul q[0]] sub [p[0] mul q[2]]], [[p[0] mul q[1]] sub [p[1] mul q[0]]], 0.0
+    ]
+    # lookAt: the X and Y rotation that point the back of a layer there.
+    float x = q[0] sub p[0]
+    float y = q[1] sub p[1]
+    float z = q[2] sub p[2]
+    float flat = sqrt [[y mul y] add [z mul z]]
+    = set_vec to, 3, [[atan2 [0.0 sub y], z] div turn], [[atan2 x, flat] div turn], 0.0, 0.0
+]
+
+# Methods of properties.
+
+fn wiggle_call [int p, int first, int have, int to] int [
+    if [no_numbers p, 'wiggle'] [ = 0 ]
+    if [not enough have, 2, 'wiggle(2, 30)'] [ = 0 ]
+    float freq = number first
+    numbers [first add 1]
+    float octaves = num_arg first, have, 2, 1.0
+    float mult = num_arg first, have, 3, 0.5
+    float t = time_arg first, have, 4
+    if [broken] [ = 0 ]
+    st[to add 1] = st[first add 1]
+    int top = sp
+    sp = to add 2
+    read p, t, to
+    sp = top
+    if [broken] [ = 0 ]
+    int seed = sums.mix [seed_of p], c_seed
+    int n = shown_dims p
+    int d = 0
+    while [d lt n] [
+        st[to].x[d] = st[to].x[d] add [[part_of [to add 1], d] mul sums.wiggle_noise seed, d, freq, octaves, mult, t]
+        d = d add 1
+    ]
+    = 0
+]
+
+fn loop_type [int i] int [
+    settle i
+    if [broken] [ = 0 ]
+    if [st[i].kind eq k_str] [
+        if [txt.same_name st[i].s, 'cycle'] [ = 0 ]
+        if [txt.same_name st[i].s, 'pingpong'] [ = 1 ]
+        if [txt.same_name st[i].s, 'offset'] [ = 2 ]
+        if [txt.same_name st[i].s, 'continue'] [ = 3 ]
+    ]
+    fail 'a loop is one of "cycle", "pingpong", "offset" or "continue".', '', ''
+    = 0
+]
+
+# to = to + k * (a - b), number by number.
+fn add_scaled [int to, int n, float k, int a, int b] int [
+    int d = 0
+    while [d lt n] [
+        st[to].x[d] = st[to].x[d] add [k mul [st[a].x[d] sub st[b].x[d]]]
+        d = d add 1
+    ]
+    = 0
+]
+
+fn loop_call [int p, int id, int first, int have, int to] int [
+    bool out = id eq w.w_loopOut or id eq w.w_loopOutDuration
+    bool long = id eq w.w_loopOutDuration or id eq w.w_loopInDuration
+    int kind = 0
+    if [have gt 0] [ kind = loop_type first ]
+    float amount = num_arg first, have, 1, 0.0
+    if [broken] [ = 0 ]
+    int keys = m.props[p].count
+    int last = keys sub 1
+    if [keys lt 2 or not cat.blends [m.kind_of p] or [m.kind_of p] eq cat.t_path] [ = read p, c_now, to ]
+    # The keyframes from s to e repeat.
+    float s = key_seconds p, 0
+    float e = key_seconds p, last
+    int l = m.props[p].layer
+    int segments = [m.low [whole_of amount], last]
+    if [segments lt 1] [ segments = last ]
+    if [out] [
+        if [long] [
+            if [amount gt 0.0] [ s = e sub amount ]
+            else [ s = m.layers[l].first div fps_of l ]
+        ] else [ s = key_seconds p, [last sub segments] ]
+    ] else [
+        if [long] [
+            if [amount gt 0.0] [ e = s add amount ]
+            else [ e = m.layers[l].last div fps_of l ]
+        ] else [ e = key_seconds p, segments ]
+    ]
+    float d = e sub s
+    bool outside = [out and c_now gt [e add 0.0000001]] or [not out and c_now lt [s sub 0.0000001]]
+    if [d le 0.0000001 or not outside] [ = read p, c_now, to ]
+    int n = shown_dims p
+    if [kind eq 3] [
+        float edge = e
+        if [out] [ key_rates p, last, true ]
+        else [
+            edge = s
+            key_rates p, 0, false
+        ]
+        arr float 4 v = rates
+        read p, edge, to
+        if [broken] [ = 0 ]
+        int k = 0
+        while [k lt n] [
+            st[to].x[k] = st[to].x[k] add [v[k] mul [c_now sub edge]]
+            k = k add 1
+        ]
+        = 0
+    ]
+    # How far past the end, in whole rounds and the rest.
+    float past = c_now sub e
+    if [not out] [ past = s sub c_now ]
+    float rounds = floor [past div d add 0.000001]
+    float rest = past sub [rounds mul d]
+    if [rest lt 0.0] [ rest = 0.0 ]
+    bool from_start = out
+    if [kind eq 1] [
+        bool even = [fmod rounds, 2.0] lt 0.5
+        from_start = even ne out
+    ]
+    float where = s add rest
+    if [not from_start] [ where = e sub rest ]
+    read p, where, to
+    if [kind eq 2 and not broken] [
+        int top = sp
+        sp = to add 1
+        read p, e, [to add 1]
+        sp = to add 2
+        read p, s, [to add 2]
+        sp = top
+        float k = rounds add 1.0
+        if [not out] [ k = 0.0 sub k ]
+        if [not broken] [ add_scaled to, n, k, [to add 1], [to add 2] ]
+    ]
+    = 0
+]
+fn whole_of [float v] int [
+    if [v gt 1000000.0] [ = 1000000 ]
+    if [not [v gt 0.0]] [ = 0 ]
+    = v as int
+]
+
+# Swings on after the last keyframe with the speed it arrived with.
+fn swing_call [int p, int id, int first, int have, int to] int [
+    if [no_numbers p, 'bounce'] [ = 0 ]
+    float amp = num_arg first, have, 0, 0.06
+    float freq = num_arg first, have, 1, 3.0
+    float decay = num_arg first, have, 2, 6.0
+    if [id eq w.w_spring] [
+        freq = num_arg first, have, 0, 2.5
+        decay = num_arg first, have, 1, 0.25
+    ]
+    read p, c_now, to
+    if [broken] [ = 0 ]
+    int k = m.props[p].count sub 1
+    while [k ge 0] [
+        if [key_seconds p, k le c_now] [ break ]
+        k = k sub 1
+    ]
+    if [k lt 1] [ = 0 ]
+    key_rates p, k, true
+    float t = c_now sub key_seconds p, k
+    float push = 0.0
+    if [id eq w.w_spring] [
+        # A real spring: `decay` is its damping, 0 never stops, 1 no swing.
+        if [decay lt 0.0] [ decay = 0.0 ]
+        if [decay gt 0.99] [ decay = 0.99 ]
+        float pace = 6.283185307179586 mul freq
+        float real = pace mul sqrt [1.0 sub [decay mul decay]]
+        if [real gt 0.000001] [ push = [exp [0.0 sub [decay mul pace mul t]]] mul [sin [real mul t]] div real ]
+    ] else [ push = amp mul [sin [6.283185307179586 mul freq mul t]] mul [exp [0.0 sub [decay mul t]]] ]
+    int d = 0
+    while [d lt shown_dims p] [
+        st[to].x[d] = st[to].x[d] add [rates[d] mul push]
+        d = d add 1
+    ]
+    = 0
+]
+
+fn key_call [int p, int id, int first, int have, int to] int [
+    if [not needs_keys p] [ = 0 ]
+    int n = m.props[p].count
+    int k = 0
+    if [id eq w.w_key] [
+        if [not enough have, 1, 'key(1)'] [ = 0 ]
+        k = whole first
+        if [broken] [ = 0 ]
+        if [k lt 1 or k gt n] [
+            str a = int.str k
+            fail 'there is no keyframe number ', a, '.'
+            sys.free a
+            = 0
+        ]
+        = set_thing to, k_key, p, [k sub 1], 0
+    ]
+    float t = time_arg first, have, 0
+    if [broken] [ = 0 ]
+    if [id eq w.w_nearestKey] [
+        float best = 0.0
+        int i = 0
+        while [i lt n] [
+            float d = [key_seconds p, i] sub t
+            if [d lt 0.0] [ d = 0.0 sub d ]
+            if [i eq 0 or d lt best] [
+                best = d
+                k = i
+            ]
+            i = i add 1
+        ]
+        = set_thing to, k_key, p, k, 0
+    ]
+    if [id eq w.w_nextKey] [
+        while [k lt n] [
+            if [key_seconds p, k gt [t add 0.0000001]] [ = set_thing to, k_key, p, k, 0 ]
+            k = k add 1
+        ]
+        = set_none to
+    ]
+    k = n sub 1
+    while [k ge 0] [
+        if [key_seconds p, k le [t add 0.0000001]] [ = set_thing to, k_key, p, k, 0 ]
+        k = k sub 1
+    ]
+    = set_none to
+]
+
+# The same for markers. They can be asked for by their words too.
+fn mark_seconds [int at] float [
+    int l = m.markers[at].layer
+    if [l ge 0] [ = to_seconds l, m.markers[at].t ]
+    = m.markers[at].t div m.comps[m.markers[at].comp].fps
+]
+fn mark_call [int c, int l, int id, int first, int have, int to] int [
+    int n = m.count_markers c, l
+    int found = 0 sub 1
+    int i = 0
+    if [id eq w.w_key] [
+        if [not enough have, 1, 'marker.key(1)'] [ = 0 ]
+        if [st[first].kind eq k_str] [
+            while [i lt n and found lt 0] [
+                if [str.eq m.markers[m.nth_marker c, l, i].words, st[first].s] [ found = i ]
+                i = i add 1
+            ]
+            if [found lt 0] [ = fail 'there is no marker that says "', st[first].s, '".' ]
+        ] else [
+            found = [whole first] sub 1
+            if [broken] [ = 0 ]
+            if [found lt 0 or found ge n] [
+                str a = int.str [found add 1]
+                fail 'there is no marker number ', a, '.'
+                sys.free a
+                = 0
+            ]
+        ]
+        = set_thing to, k_mark, [m.nth_marker c, l, found], [found add 1], 0
+    ]
+    float t = time_arg first, have, 0
+    if [broken] [ = 0 ]
+    if [n eq 0 and id eq w.w_nearestKey] [ = fail 'there are no markers.', '', '' ]
+    float best = 0.0
+    while [i lt n] [
+        float off = [mark_seconds [m.nth_marker c, l, i]] sub t
+        bool fits = true
+        if [id eq w.w_nextKey] [ fits = off gt 0.0000001 ]
+        if [id eq w.w_previousKey] [ fits = off le 0.0000001 ]
+        if [off lt 0.0] [ off = 0.0 sub off ]
+        if [fits and [found lt 0 or off lt best]] [
+            best = off
+            found = i
+        ]
+        i = i add 1
+    ]
+    if [found lt 0] [ = set_none to ]
+    = set_thing to, k_mark, [m.nth_marker c, l, found], [found add 1], 0
+]
+
+fn smooth_call [int p, int first, int have, int to] int [
+    if [no_numbers p, 'smooth'] [ = 0 ]
+    float width = num_arg first, have, 0, 0.2
+    float wanted = num_arg first, have, 1, 5.0
+    float t = time_arg first, have, 2
+    if [broken] [ = 0 ]
+    int samples = m.low 100, [m.high 1, [whole_of wanted]]
+    arr float 4 sum = [0.0, 0.0, 0.0, 0.0]
+    int i = 0
+    int d = 0
+    while [i lt samples and not broken] [
+        float u = 0.0
+        if [samples gt 1] [ u = [i div [samples sub 1.0]] sub 0.5 ]
+        read p, [t add [u mul width]], to
+        steps = steps add 20
+        d = 0
+        while [d lt 4] [
+            sum[d] = sum[d] add st[to].x[d]
+            d = d add 1
+        ]
+        i = i add 1
+    ]
+    d = 0
+    while [d lt 4] [
+        st[to].x[d] = sum[d] div samples
+        d = d add 1
+    ]
+    = 0
+]
+
+# False when properties have no such method.
+fn prop_method [int p, int id, int first, int have, int to] bool [
+    if [id lt w.w_wiggle or id gt w.w_spring] [
+        if [id ne w.w_propertyGroup] [ = false ]
+        set_thing to, k_group, m.props[p].layer, m.props[p].part, cat.params[m.props[p].param].entry
+        = true
+    ]
+    if [id eq w.w_wiggle] [ wiggle_call p, first, have, to ]
+    if [id eq w.w_temporalWiggle] [
+        if [enough have, 2, 'temporalWiggle(2, 0.5)'] [
+            float freq = number first
+            float amp = number [first add 1]
+            float octaves = num_arg first, have, 2, 1.0
+            float mult = num_arg first, have, 3, 0.5
+            float t = time_arg first, have, 4
+            t = t add [amp mul sums.wiggle_noise [sums.mix [seed_of p], c_seed], 9, freq, octaves, mult, t]
+            read p, t, to
+        ]
+    ]
+    if [id ge w.w_loopIn and id le w.w_loopOutDuration] [ loop_call p, id, first, have, to ]
+    if [id eq w.w_valueAtTime] [ if [enough have, 1, 'valueAtTime(time - 1)'] [ read p, [number first], to ] ]
+    if [id eq w.w_velocityAtTime or id eq w.w_speedAtTime] [
+        if [no_numbers p, 'velocity'] [ = true ]
+        if [enough have, 1, 'velocityAtTime(time - 1)'] [
+            rates_at p, [number first]
+            if [id eq w.w_speedAtTime] [ put_speed p, to ] else [ put_rates p, to ]
+        ]
+    ]
+    if [id ge w.w_key and id le w.w_previousKey] [ key_call p, id, first, have, to ]
+    if [id eq w.w_smooth] [ smooth_call p, first, have, to ]
+    if [id eq w.w_bounce or id eq w.w_spring] [ swing_call p, id, first, have, to ]
+    = true
+]
+
+# Methods of layers.
+
+fn convert_call [int l, int id, int first, int have, int to] int [
+    if [not enough have, 1, 'toComp(anchorPoint)'] [ = 0 ]
+    int n = numbers first
+    float t = time_arg first, have, 1
+    if [broken] [ = 0 ]
+    if [n lt 2] [ = fail 'a point like [x, y] is needed here.', '', '' ]
+    if [m.layers[l].kind eq m.l_audio] [ = fail 'a sound has no place in the picture.', '', '' ]
+    float ex = st[first].x[0]
+    float ey = st[first].x[1]
+    float ez = 0.0
+    if [n gt 2] [ ez = st[first].x[2] ]
+    float frame = t mul fps_of l
+    if [id eq w.w_toWorld or id eq w.w_fromWorld] [
+        place l, frame
+        if [id eq w.w_fromWorld] [ if [not turn_back []] [ = fail 'this layer is flat, so there is no way back.', '', '' ] ]
+        = set_vec to, n, [[world_m[0] mul ex] add [world_m[1] mul ey] add [world_m[2] mul ez] add world_m[3]], [[world_m[4] mul ex] add [world_m[5] mul ey] add [world_m[6] mul ez] add world_m[7]], [[world_m[8] mul ex] add [world_m[9] mul ey] add [world_m[10] mul ez] add world_m[11]], 0.0
+    ]
+    project l, frame
+    arr float 9 s = screen_m
+    if [id eq w.w_toComp] [
+        float deep = [s[6] mul ex] add [s[7] mul ey] add [screen_z[2] mul ez] add s[8]
+        if [deep lt 0.000001] [ deep = 0.000001 ]
+        = set_vec to, n, [[[s[0] mul ex] add [s[1] mul ey] add [screen_z[0] mul ez] add s[2]] div deep], [[[s[3] mul ex] add [s[4] mul ey] add [screen_z[1] mul ez] add s[5]] div deep], 0.0, 0.0
+    ]
+    # Solve for the point of the layer that lies there.
+    float a = s[0] sub [s[6] mul ex]
+    float b = s[1] sub [s[7] mul ex]
+    float c = [s[8] mul ex] sub s[2]
+    float d = s[3] sub [s[6] mul ey]
+    float e = s[4] sub [s[7] mul ey]
+    float f = [s[8] mul ey] sub s[5]
+    float det = [a mul e] sub [b mul d]
+    if [det eq 0.0] [ = fail 'this layer is flat, so there is no way back.', '', '' ]
+    = set_vec to, n, [[[c mul e] sub [b mul f]] div det], [[[a mul f] sub [c mul d]] div det], 0.0, 0.0
+]
+
+# How far texts and shapes reach can only be measured by modules above this
+# one. So a box that is not known is put on a list, and until rects.zn has
+# measured it the last one that was known is used. See rects.zn.
+struct Reach [
+    int layer
+    # Layer time.
+    float t
+    # The revision of the project it was measured in, or -1.
+    int age
+    arr float 4 x
+]
+ptr Reach reaches = null
+int reach_size = 1024
+pub int want_most = 256
+pub ptr int want_layer = null
+pub ptr float want_time = null
+pub int wants = 0
+# Did any expression ever ask?
+pub bool measures = false
+
+int reach_next = 0
+
+# The place of a box in the list: its own, else one that is free or old.
+fn reach_spot [int l, float t] int [
+    int h = [sums.mix [l add 1], [sums.float_hash t]] band [reach_size sub 1]
+    int free = 0 sub 1
+    int k = 0
+    while [k lt 8] [
+        int i = [h add k] band [reach_size sub 1]
+        if [reaches[i].layer eq l and reaches[i].t eq t] [ = i ]
+        if [free lt 0 and reaches[i].age ne m.revision] [ free = i ]
+        k = k add 1
+    ]
+    if [free ge 0] [ = free ]
+    reach_next = [reach_next add 1] band 7
+    = [h add reach_next] band [reach_size sub 1]
+]
+
+pub fn ask [int l, float t] int [
+    int i = 0
+    while [i lt wants] [
+        if [want_layer[i] eq l and want_time[i] eq t] [ = 0 ]
+        i = i add 1
+    ]
+    if [wants ge want_most] [ = 0 ]
+    want_layer[wants] = l
+    want_time[wants] = t
+    wants = wants add 1
+    = 0
+]
+
+# The answer to a wish.
+pub fn measured [int l, float t, float x, float y, float w, float h, bool sure] int [
+    int i = reach_spot l, t
+    reaches[i].layer = l
+    reaches[i].t = t
+    reaches[i].age = m.revision
+    if [not sure] [ reaches[i].age = 0 sub 1 ]
+    reaches[i].x[0] = x
+    reaches[i].x[1] = y
+    reaches[i].x[2] = w
+    reaches[i].x[3] = h
+    # What was worked out with the old box no longer holds.
+    memo_now = memo_now add 1
+    = 0
+]
+
+fn rect_call [int l, int first, int have, int to] int [
+    int kind = m.layers[l].kind
+    if [kind eq m.l_audio or [m.looks_on kind]] [ = fail 'this layer has no size: "', m.layers[l].name, '".' ]
+    float at = num_arg first, have, 0, c_now
+    if [broken] [ = 0 ]
+    if [kind ne m.l_text and kind ne m.l_shape] [
+        if [m.centered l] [ set_vec to, 4, 0.0, 0.0, 0.0, 0.0 ]
+        else [ set_vec to, 4, 0.0, 0.0, [m.layer_w l], [m.layer_h l] ]
+        st[to].kind = k_rect
+        = 0
+    ]
+    if [not reaches] [
+        reaches = sys.alloc reach_size
+        want_layer = sys.alloc want_most
+        want_time = sys.alloc want_most
+        int k = 0
+        while [k lt reach_size] [
+            reaches[k].layer = 0 sub 1
+            reaches[k].age = 0 sub 1
+            k = k add 1
+        ]
+    ]
+    measures = true
+    float t = m.to_layer l, [at mul fps_of l]
+    int i = reach_spot l, t
+    if [reaches[i].layer ne l or reaches[i].t ne t or reaches[i].age ne m.revision] [ ask l, t ]
+    # While something is dragged, the last size is better than none.
+    if [reaches[i].layer eq l] [ set_vec to, 4, reaches[i].x[0], reaches[i].x[1], reaches[i].x[2], reaches[i].x[3] ]
+    else [ set_vec to, 4, 0.0, 0.0, 0.0, 0.0 ]
+    st[to].kind = k_rect
+    = 0
+]
+
+fn layer_method [int l, int id, int first, int have, int to] bool [
+    if [id eq w.w_layer] [
+        if [not enough have, 1, 'thisComp.layer("Title")'] [ = true ]
+        find_layer m.layers[l].comp, first, to
+        if [have gt 1 and not broken] [
+            float at_index = [m.layer_index st[to].a] add 1
+            set_num first, [at_index add number [first add 1]]
+            find_layer m.layers[l].comp, first, to
+        ]
+        = true
+    ]
+    int space = 0
+    if [id eq w.w_effect] [ space = cat.in_effect ]
+    if [id eq w.w_mask] [ space = cat.in_mask ]
+    if [id eq w.w_content] [ space = cat.in_shape ]
+    if [id eq w.w_animator] [ space = cat.in_animator ]
+    if [id eq w.w_part] [ space = 0 sub 1 ]
+    if [space ne 0] [
+        if [enough have, 1, 'effect("Glow")("Radius")'] [ find_part l, space, first, to ]
+        = true
+    ]
+    if [id ge w.w_toComp and id le w.w_fromWorld] [
+        convert_call l, id, first, have, to
+        = true
+    ]
+    if [id eq w.w_sourceRectAtTime] [
+        rect_call l, first, have, to
+        = true
+    ]
+    = false
+]
+
+# Methods of texts, numbers and lists. The value itself is at `i`.
+fn value_method [int i, int id, int first, int have] bool [
+    int k = st[i].kind
+    if [id eq w.w_toString] [
+        set_text i, [text_of i]
+        = true
+    ]
+    if [k eq k_num or k eq k_bool] [
+        if [id ne w.w_toFixed] [ = false ]
+        float digits = num_arg first, have, 0, 0.0
+        set_text i, [keep [txt.fixed st[i].x[0], [whole_of digits]]]
+        = true
+    ]
+    if [k eq k_vec or k eq k_list] [ = list_method i, id, first, have ]
+    if [k ne k_str] [ = false ]
+    str s = st[i].s
+    int n = txt.count_letters s
+    if [id eq w.w_toUpperCase] [
+        set_text i, [keep [txt.upper s]]
+        = true
+    ]
+    if [id eq w.w_toLowerCase] [
+        set_text i, [keep [txt.lower s]]
+        = true
+    ]
+    if [id eq w.w_trim] [
+        set_text i, [keep [txt.trimmed s]]
+        = true
+    ]
+    if [id eq w.w_substring or id eq w.w_substr or id eq w.w_slice] [
+        int from = 0
+        int end = n
+        if [have gt 0] [ from = whole first ]
+        if [have gt 1] [ end = whole [first add 1] ]
+        if [id eq w.w_substring] [
+            from = m.high 0, from
+            end = m.high 0, end
+            if [from gt end] [
+                int swap = from
+                from = end
+                end = swap
+            ]
+        ] else [
+            if [from lt 0] [ from = m.high 0, [n add from] ]
+            if [id eq w.w_substr] [ if [have gt 1] [ end = from add [m.low n, end] ] ]
+            else [ if [end lt 0] [ end = n add end ] ]
+        ]
+        set_text i, [keep [txt.range s, from, end]]
+        = true
+    ]
+    if [id eq w.w_charAt] [
+        int at_place = 0
+        if [have gt 0] [ at_place = whole first ]
+        if [at_place lt 0] [ set_text i, '' ]
+        else [ set_text i, [keep [txt.range s, at_place, [at_place add 1]]] ]
+        = true
+    ]
+    if [id eq w.w_charCodeAt] [
+        int at_place = 0
+        if [have gt 0] [ at_place = whole first ]
+        set_num i, [txt.letter_at s, at_place]
+        = true
+    ]
+    if [id lt w.w_indexOf or id gt w.w_endsWith] [ = false ]
+    if [not enough have, 1, 'name.indexOf("a")'] [ = true ]
+    if [id eq w.w_repeat] [
+        set_text i, [keep [txt.repeated s, [whole first]]]
+        = true
+    ]
+    if [id eq w.w_padStart or id eq w.w_padEnd] [
+        str with = ' '
+        if [have gt 1] [ with = text_of [first add 1] ]
+        set_text i, [keep [txt.padded s, [whole first], with, [id eq w.w_padStart]]]
+        = true
+    ]
+    str what_text = text_of first
+    if [broken] [ = true ]
+    if [id eq w.w_indexOf] [
+        set_num i, [txt.find s, what_text, 0]
+        = true
+    ]
+    if [id eq w.w_includes] [
+        set_bool i, [[txt.find s, what_text, 0] ge 0]
+        = true
+    ]
+    if [id eq w.w_startsWith] [
+        set_bool i, [str.starts s, what_text]
+        = true
+    ]
+    if [id eq w.w_endsWith] [
+        int from = n sub txt.count_letters what_text
+        set_bool i, [from ge 0 and [txt.find s, what_text, from] eq from]
+        = true
+    ]
+    if [id eq w.w_concat] [
+        set_text i, [keep [str.concat s, what_text]]
+        = true
+    ]
+    if [id eq w.w_replace or id eq w.w_replaceAll] [
+        if [not enough have, 2, 'name.replace("a", "b")'] [ = true ]
+        str with = text_of [first add 1]
+        if [not broken] [ set_text i, [keep [txt.replaced s, what_text, with, [id eq w.w_replaceAll]]] ]
+        = true
+    ]
+    if [id eq w.w_split] [
+        int list = new_list 0
+        int size = txt.count_letters what_text
+        int from = 0
+        while [from le n and not broken] [
+            int end = from add 1
+            if [size gt 0] [
+                end = txt.find s, what_text, from
+                if [end lt 0] [ end = n ]
+            ] else [ if [from eq n] [ break ] ]
+            set_text first, [keep [txt.range s, from, end]]
+            list_add list, first
+            from = end add size
+            steps = steps add 10
+        ]
+        set_thing i, k_list, list, 0, 0
+        = true
+    ]
+    = false
+]
+
+fn list_method [int i, int id, int first, int have] bool [
+    int n = length_of i
+    if [id eq w.w_join] [
+        str between = ','
+        if [have gt 0] [ between = text_of first ]
+        set_text i, [joined i, between]
+        = true
+    ]
+    if [id eq w.w_indexOf or id eq w.w_includes] [
+        if [not enough have, 1, 'list.indexOf(2)'] [ = true ]
+        settle first
+        int found = 0 sub 1
+        int k = 0
+        while [k lt n and found lt 0] [
+            item i, k, [sp add 1]
+            if [same [sp add 1], first] [ found = k ]
+            k = k add 1
+        ]
+        if [id eq w.w_includes] [ set_bool i, [found ge 0] ] else [ set_num i, found ]
+        = true
+    ]
+    if [id ne w.w_slice and id ne w.w_reverse and id ne w.w_concat] [ = false ]
+    int from = 0
+    int end = n
+    if [id eq w.w_slice] [
+        if [have gt 0] [ from = whole first ]
+        if [have gt 1] [ end = whole [first add 1] ]
+        if [from lt 0] [ from = m.high 0, [n add from] ]
+        if [end lt 0] [ end = n add end ]
+        end = m.low n, end
+    ]
+    int list = new_list 0
+    int spare = sp add 1
+    int k = from
+    while [k lt end and not broken] [
+        int which = k
+        if [id eq w.w_reverse] [ which = n sub 1 sub k ]
+        item i, which, spare
+        list_add list, spare
+        k = k add 1
+    ]
+    if [id eq w.w_concat and have gt 0] [
+        settle first
+        int more = length_of first
+        k = 0
+        while [k lt more and not broken] [
+            item first, k, spare
+            list_add list, spare
+            k = k add 1
+        ]
+    ]
+    set_thing i, k_list, list, 0, 0
+    # Short lists of numbers stay something to calculate with.
+    if [not broken] [ pack i ]
+    = true
+]
+
+fn pack [int i] int [
+    int start = lists[st[i].a].start
+    int n = lists[st[i].a].count
+    if [n lt 1 or n gt 4] [ = 0 ]
+    arr float 4 v = [0.0, 0.0, 0.0, 0.0]
+    int k = 0
+    while [k lt n] [
+        if [heap[start add k].kind ne k_num] [ = 0 ]
+        v[k] = heap[start add k].x[0]
+        k = k add 1
+    ]
+    = set_vec i, n, v[0], v[1], v[2], v[3]
+]
+
+fn timecode [float seconds] str [
+    float frames = floor [seconds mul c_fps add 0.001]
+    if [frames lt 0.0] [ frames = 0.0 ]
+    int rate = [ceil [c_fps sub 0.001]] as int
+    if [rate lt 1] [ rate = 1 ]
+    int f = whole_of frames
+    int s = f div rate
+    f = f mod rate
+    str a = two_digits [s div 3600]
+    str b = two_digits [[s div 60] mod 60]
+    str c = two_digits [s mod 60]
+    str d = two_digits f
+    = keep [str.concat [keep [join a, ':', b]], [keep [join ':', [keep [join c, ':', d]], '']]]
+]
+fn two_digits [int n] str [
+    str a = keep [int.str n]
+    if [n gt 9] [ = a ]
+    = keep [str.concat '0', a]
+]
+
+fn color_call [int id, int first, int have, int to] int [
+    if [id eq w.w_hexToRgb] [
+        if [not enough have, 1, 'hexToRgb("#ff8800")'] [ = 0 ]
+        str s = text_of first
+        arr float 6 d = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        int at_letter = 0
+        if [[str.at s, 0] eq 35] [ at_letter = 1 ]
+        int i = 0
+        while [i lt 6] [
+            int c = str.at s, [at_letter add i]
+            int v = 0 sub 1
+            if [c ge 48 and c le 57] [ v = c sub 48 ]
+            if [c ge 65 and c le 70] [ v = c sub 55 ]
+            if [c ge 97 and c le 102] [ v = c sub 87 ]
+            if [v lt 0] [ = fail 'this is not a color like "#ff8800": ', s, '' ]
+            d[i] = v
+            i = i add 1
+        ]
+        = set_vec to, 4, [[d[0] mul 16.0 add d[1]] div 255.0], [[d[2] mul 16.0 add d[3]] div 255.0], [[d[4] mul 16.0 add d[5]] div 255.0], 1.0
+    ]
+    if [not enough have, 1, 'rgbToHsl([1, 0.5, 0, 1])'] [ = 0 ]
+    int n = numbers first
+    if [broken] [ = 0 ]
+    if [n lt 3] [ = fail 'a color has at least three numbers.', '', '' ]
+    float alpha = 1.0
+    if [n gt 3] [ alpha = st[first].x[3] ]
+    if [id eq w.w_rgbToHsl] [ sums.to_hsl st[first].x[0], st[first].x[1], st[first].x[2] ]
+    else [ sums.to_rgb st[first].x[0], st[first].x[1], st[first].x[2] ]
+    = set_vec to, 4, sums.c0, sums.c1, sums.c2, alpha
+]
+
+# name(...) by itself.
+fn call [int id, int have, str name] int [
+    int first = sp sub have
+    # The answer is made above the arguments and moved down.
+    int to = sp
+    sp = sp add 1
+    bool known = id gt 0
+    if [known] [ known = plain_call id, first, have, to ]
+    if [not known and not broken] [ known = prop_method c_prop, id, first, have, to ]
+    if [not known and not broken] [ known = layer_method c_layer, id, first, have, to ]
+    if [not known and not broken] [ unknown name ]
+    if [broken] [ = 0 ]
+    st[first] = st[to]
+    sp = first add 1
+    = 0
+]
+
+fn plain_call [int id, int first, int have, int to] bool [
+    if [id ge w.w_abs and id le w.w_hypot] [
+        math_call id, first, have, to
+        = true
+    ]
+    if [id ge w.w_linear and id le w.w_easeOut] [
+        int kind = 0
+        if [id eq w.w_ease] [ kind = 1 ]
+        if [id eq w.w_easeIn] [ kind = 2 ]
+        if [id eq w.w_easeOut] [ kind = 3 ]
+        ease_call kind, first, have, to
+        = true
+    ]
+    if [id eq w.w_random or id eq w.w_gaussRandom] [
+        random_call first, have, to, [id eq w.w_gaussRandom]
+        = true
+    ]
+    if [id eq w.w_seedRandom] [
+        c_seed = 0
+        if [have gt 0] [ c_seed = whole first ]
+        c_timeless = false
+        if [have gt 1] [ c_timeless = truth [first add 1] ]
+        c_random = 0
+        set_none to
+        = true
+    ]
+    if [id eq w.w_noise] [
+        if [not enough have, 1, 'noise(time)'] [ = true ]
+        int n = numbers first
+        arr float 4 v = [0.0, 0.0, 0.0, 0.0]
+        int d = 0
+        while [d lt n and d lt 3] [
+            v[d] = st[first].x[d]
+            d = d add 1
+        ]
+        set_num to, [sums.perlin v[0], v[1], v[2]]
+        = true
+    ]
+    if [id eq w.w_length or [id ge w.w_clamp and id le w.w_lookAt]] [
+        vector_call id, first, have, to
+        = true
+    ]
+    if [id eq w.w_bm_neg] [
+        if [not enough have, 1, '$bm_neg(1)'] [ = true ]
+        st[to] = st[first]
+        sp = to add 1
+        single code.o_neg
+        = true
+    ]
+    if [[id ge w.w_add and id le w.w_div] or [id ge w.w_sum and id le w.w_mod]] [
+        if [not enough have, 2, 'add([1, 2], [3, 4])'] [ = true ]
+        st[to] = st[first]
+        st[to add 1] = st[first add 1]
+        sp = to add 2
+        int op = code.o_add
+        if [id le w.w_div] [ op = code.o_add add id sub w.w_add ]
+        if [id ge w.w_bm_sum] [ op = code.o_add add id sub w.w_bm_sum ]
+        if [id eq w.w_mod] [ op = code.o_mod ]
+        arith op
+        = true
+    ]
+    if [id eq w.w_degreesToRadians or id eq w.w_radiansToDegrees] [
+        if [not enough have, 1, 'degreesToRadians(90)'] [ = true ]
+        float v = number first
+        if [id eq w.w_degreesToRadians] [ v = v mul turn ] else [ v = v div turn ]
+        set_num to, v
+        = true
+    ]
+    if [id eq w.w_posterizeTime] [
+        if [not enough have, 1, 'posterizeTime(12)'] [ = true ]
+        float rate = number first
+        if [rate gt 0.0] [ c_now = [floor [c_now mul rate add 0.0000001]] div rate ]
+        set_num to, rate
+        = true
+    ]
+    if [id eq w.w_timeToFrames or id eq w.w_framesToTime or id eq w.w_timeToTimecode] [
+        float v = c_now
+        if [have gt 0] [ v = number first ]
+        if [id eq w.w_timeToFrames] [ set_num to, [floor [v mul c_fps add 0.001]] ]
+        if [id eq w.w_framesToTime] [ set_num to, [v div c_fps] ]
+        if [id eq w.w_timeToTimecode] [ set_text to, [timecode v] ]
+        = true
+    ]
+    if [id ge w.w_hexToRgb and id le w.w_hslToRgb] [
+        color_call id, first, have, to
+        = true
+    ]
+    if [id eq w.w_comp] [
+        if [not enough have, 1, 'comp("Main")'] [ = true ]
+        str wanted = text_of first
+        int c = 0
+        while [c lt m.comp_count] [
+            if [m.comps[c].used] [
+                if [str.eq m.comps[c].name, wanted] [
+                    set_thing to, k_comp, c, 0, 0
+                    = true
+                ]
+            ]
+            c = c add 1
+        ]
+        fail 'there is no composition called "', wanted, '".'
+        = true
+    ]
+    if [id ge w.w_String and id le w.w_isNaN] [
+        if [not enough have, 1, 'String(value)'] [ = true ]
+        if [id eq w.w_String] [
+            set_text to, [text_of first]
+            = true
+        ]
+        if [id eq w.w_isNaN] [
+            float v = number first
+            set_bool to, [v ne v]
+            = true
+        ]
+        settle first
+        float v = number first
+        if [id eq w.w_parseInt] [ if [v lt 0.0] [ v = ceil v ] else [ v = floor v ] ]
+        set_num to, v
+        = true
+    ]
+    = false
+]
+
+# something.name(...)
+fn method [int id, int have, str name] int [
+    int first = sp sub have
+    int i = first sub 1
+    int to = sp
+    sp = sp add 1
+    int k = st[i].kind
+    bool known = false
+    if [k eq k_math and [[id ge w.w_abs and id le w.w_hypot] or id eq w.w_random]] [ known = plain_call id, first, have, to ]
+    if [k eq k_comp and id eq w.w_layer] [
+        if [enough have, 1, 'thisComp.layer("Title")'] [ find_layer st[i].a, first, to ]
+        known = true
+    ]
+    if [k eq k_layer] [ known = layer_method st[i].a, id, first, have, to ]
+    if [k eq k_marks and id ge w.w_key and id le w.w_previousKey] [
+        mark_call st[i].a, st[i].b, id, first, have, to
+        known = true
+    ]
+    if [k eq k_group] [
+        if [id eq w.w_content and st[i].b ge 0] [
+            # A group inside a shape: shapes here have no groups.
+            st[to] = st[i]
+            known = true
+        ]
+        if [id eq w.w_animator] [ known = layer_method st[i].a, id, first, have, to ]
+        if [id eq w.w_propertyGroup] [
+            st[to] = st[i]
+            known = true
+        ]
+    ]
+    if [k eq k_str and id eq w.w_String] [ known = false ]
+    if [k eq k_prop] [
+        known = prop_method st[i].a, id, first, have, to
+        if [not known] [ settle i ]
+    ]
+    if [not known and not broken] [
+        if [st[i].kind le k_list and st[i].kind gt k_none] [
+            known = value_method i, id, first, have
+            st[to] = st[i]
+        ]
+    ]
+    if [not known and not broken] [
+        # thisLayer.effect is a word and a call; so is anything like
+        # layer.position(1), which makes no sense.
+        str a = join name, '( ) does not work on ', [what i]
+        fail '"', a, '.'
+        sys.free a
+    ]
+    if [broken] [ = 0 ]
+    st[i] = st[to]
+    sp = i add 1
+    = 0
+]
+
+# something(...)
+fn apply_call [int have] int [
+    int first = sp sub have
+    int i = first sub 1
+    if [st[i].kind eq k_parts] [
+        if [not enough have, 1, 'effect("Glow")("Radius")'] [ = 0 ]
+        find_part st[i].a, st[i].c, first, i
+        sp = first
+        = 0
+    ]
+    if [have lt 1] [ = fail 'this can not be called with ( ).', '', '' ]
+    settle first
+    if [broken] [ = 0 ]
+    if [st[i].kind eq k_layer] [
+        int l = st[i].a
+        str group = text_of first
+        int space = 0
+        if [txt.same_name group, 'effects'] [ space = cat.in_effect ]
+        if [txt.same_name group, 'masks'] [ space = cat.in_mask ]
+        if [txt.same_name group, 'contents'] [ space = cat.in_shape ]
+        # Their numbers on a shape layer.
+        if [st[first].kind eq k_num and m.layers[l].kind eq m.l_shape] [
+            if [st[first].x[0] eq 2.0] [ space = cat.in_shape ]
+            if [st[first].x[0] eq 3.0] [ space = cat.in_mask ]
+            if [st[first].x[0] eq 4.0] [ space = cat.in_effect ]
+        ]
+        sp = first
+        if [space gt 0] [ = set_thing i, k_parts, l, 0, space ]
+        int id = code.word_id group
+        if [txt.same_name group, 'transform'] [ id = w.w_transform ]
+        if [id eq w.w_transform] [ group = 'transform' ]
+        if [not layer_member l, id, group, i] [ fail 'this layer has nothing called "', group, '".' ]
+        = 0
+    ]
+    if [st[i].kind eq k_group] [
+        int entry = group_entry i
+        if [st[first].kind eq k_str] [
+            str name = st[first].s
+            sp = first
+            = group_member i, [code.word_id name], name, i
+        ]
+        int n = whole first
+        if [broken] [ = 0 ]
+        if [n lt 1 or n gt cat.entries[entry].count] [
+            str a = int.str n
+            fail 'there is no property number ', a, '.'
+            sys.free a
+            = 0
+        ]
+        sp = first
+        = group_param i, [cat.entries[entry].first add n sub 1], i
+    ]
+    = fail 'this can not be called with ( ): ', [what i], '.'
+]
+
+# Functions someone wrote.
+ptr int back_to = null
+ptr int back_base = null
+int calls = 0
+int locals_at = 0
+
+fn enter [int g, int f, int have, int next_place] int [
+    if [calls ge 60] [
+        fail 'functions call each other too deeply.', '', ''
+        = 0
+    ]
+    int params = code.programs[g].functions[f].params
+    int locals = code.programs[g].functions[f].locals
+    if [have gt params] [
+        sp = sp sub [have sub params]
+        have = params
+    ]
+    back_to[calls] = next_place
+    back_base[calls] = locals_at
+    calls = calls add 1
+    locals_at = sp sub have
+    if [sp add locals ge [st_room sub 100]] [ = fail 'this needs too much memory.', '', '' ]
+    while [sp lt [locals_at add locals]] [
+        st[sp].kind = k_none
+        sp = sp add 1
+    ]
+    = 0
+]
+
+# Runs a program. Its value ends up at `base`. False when it failed.
+fn run [int g, int base] bool [
+    int pc = 0
+    int locals = code.programs[g].locals
+    st[base].kind = k_unset
+    sp = base add 1
+    while [sp le [base add locals]] [
+        st[sp].kind = k_unset
+        sp = sp add 1
+    ]
+    int old_calls = calls
+    int old_locals = locals_at
+    int guards = 0
+    arr int 8 guard_to = [0, 0, 0, 0, 0, 0, 0, 0]
+    arr int 8 guard_sp = [0, 0, 0, 0, 0, 0, 0, 0]
+    arr int 8 guard_calls = [0, 0, 0, 0, 0, 0, 0, 0]
+    bool ok = true
+    while [true] [
+        ptr code.Ins list = code.programs[g].code
+        int op = list[pc].op
+        int a = list[pc].a
+        int b = list[pc].b
+        int c = list[pc].c
+        c_line = list[pc].line
+        pc = pc add 1
+        steps = steps add 1
+        if [steps gt step_limit] [
+            fail 'this takes too long. Is there a loop that never ends?', '', ''
+            guards = 0
+        ]
+        if [sp ge [st_room sub 100]] [
+            fail 'this needs too much memory.', '', ''
+            guards = 0
+        ]
+        if [op le code.o_result and not broken] [
+            if [op eq code.o_end] [ break ]
+            if [op eq code.o_num] [
+                set_num sp, code.programs[g].nums[a]
+                sp = sp add 1
+            ]
+            if [op eq code.o_text] [
+                set_text sp, code.programs[g].texts[a]
+                sp = sp add 1
+            ]
+            if [op eq code.o_bool] [
+                set_bool sp, [a ne 0]
+                sp = sp add 1
+            ]
+            if [op eq code.o_none] [
+                set_none sp
+                sp = sp add 1
+            ]
+            if [op eq code.o_load] [
+                int from = base add 1 add a
+                if [st[from].kind ne k_unset] [
+                    st[sp] = st[from]
+                    sp = sp add 1
+                ] else [
+                    # Not given a value yet: maybe a word of the language.
+                    if [c ge 0 and b gt 0] [ get b, code.programs[g].texts[c] ]
+                    else [
+                        str name = 'this variable'
+                        if [c ge 0] [ name = code.programs[g].texts[c] ]
+                        fail '"', name, '" has no value yet.'
+                    ]
+                ]
+            ]
+            if [op eq code.o_store] [ st[base add 1 add a] = st[sp sub 1] ]
+            if [op eq code.o_load_local] [
+                st[sp] = st[locals_at add a]
+                sp = sp add 1
+            ]
+            if [op eq code.o_store_local] [ st[locals_at add a] = st[sp sub 1] ]
+            if [op eq code.o_drop] [ sp = sp sub 1 ]
+            if [op eq code.o_result] [
+                sp = sp sub 1
+                if [calls eq old_calls] [ st[base] = st[sp] ]
+            ]
+        ]
+        if [op gt code.o_result and op le code.o_bit_not and not broken] [
+            if [op eq code.o_list] [ make_list a ]
+            if [op ge code.o_add and op le code.o_pow] [ arith op ]
+            if [op ge code.o_bit_and and op le code.o_shr] [ bits op ]
+            if [op ge code.o_eq and op le code.o_ge] [ compare op ]
+            if [op ge code.o_neg] [ single op ]
+        ]
+        if [op gt code.o_bit_not and not broken] [
+            if [op eq code.o_jump] [ pc = a ]
+            if [op eq code.o_jump_false] [
+                sp = sp sub 1
+                if [not truth sp] [ pc = a ]
+            ]
+            if [op eq code.o_and] [ if [truth [sp sub 1]] [ sp = sp sub 1 ] else [ pc = a ] ]
+            if [op eq code.o_or] [ if [truth [sp sub 1]] [ pc = a ] else [ sp = sp sub 1 ] ]
+            if [op eq code.o_nullish] [ if [st[sp sub 1].kind gt k_none] [ pc = a ] else [ sp = sp sub 1 ] ]
+            if [op eq code.o_index] [
+                take_item [sp sub 2], [sp sub 1]
+                sp = sp sub 1
+            ]
+            if [op eq code.o_get] [ get a, code.programs[g].texts[c] ]
+            if [op eq code.o_member] [ member a, code.programs[g].texts[c] ]
+            if [op eq code.o_call] [ call a, b, code.programs[g].texts[c] ]
+            if [op eq code.o_method] [ method a, b, code.programs[g].texts[c] ]
+            if [op eq code.o_apply] [ apply_call a ]
+            if [op eq code.o_user] [
+                enter g, a, b, pc
+                if [not broken] [ pc = code.programs[g].functions[a].start ]
+            ]
+            if [op eq code.o_return] [
+                st[locals_at] = st[sp sub 1]
+                sp = locals_at add 1
+                calls = calls sub 1
+                pc = back_to[calls]
+                locals_at = back_base[calls]
+            ]
+            if [op eq code.o_set_index or op eq code.o_push] [
+                int slot = base add 1 add a
+                int count = b
+                int inside = b
+                if [op eq code.o_push] [ inside = c ]
+                if [inside ne 0] [ slot = locals_at add a ]
+                if [op eq code.o_push] [
+                    # The list itself was put on the stack before its items.
+                    push_items slot, count
+                    if [not broken] [
+                        st[sp sub 2] = st[sp sub 1]
+                        sp = sp sub 1
+                    ]
+                ] else [ set_item slot ]
+            ]
+            if [op eq code.o_dup2] [
+                st[sp] = st[sp sub 2]
+                st[sp add 1] = st[sp sub 1]
+                sp = sp add 2
+            ]
+            if [op eq code.o_try] [
+                if [guards ge 8] [ fail 'there are too many "try" inside each other.', '', '' ]
+                else [
+                    guard_to[guards] = a
+                    guard_sp[guards] = sp
+                    guard_calls[guards] = calls
+                    guards = guards add 1
+                ]
+            ]
+            if [op eq code.o_end_try] [ guards = guards sub 1 ]
+        ]
+        if [in_circle and not broken] [ fail 'this goes round in a circle.', '', '' ]
+        if [broken] [
+            if [guards gt 0 and not in_circle and steps lt step_limit] [
+                guards = guards sub 1
+                broken = false
+                pc = guard_to[guards]
+                sp = guard_sp[guards]
+                while [calls gt guard_calls[guards]] [
+                    calls = calls sub 1
+                    locals_at = back_base[calls]
+                ]
+            ] else [
+                ok = false
+                break
+            ]
+        ]
+    ]
+    calls = old_calls
+    locals_at = old_locals
+    = ok
+]
+
+# The value at `base` becomes the property's: r0 to r3, words or a path.
+fn take_result [int p, float own, int base, int cell] bool [
+    int kind = m.kind_of p
+    int k = st[base].kind
+    if [k le k_none] [
+        fail 'this gives no value. The last line has to be the value.', '', ''
+        = false
+    ]
+    if [kind eq cat.t_path] [
+        if [k eq k_prop] [
+            if [m.kind_of st[base].a eq cat.t_path] [
+                int q = st[base].a
+                if [q eq p] [ before p, own ]
+                else [
+                    sp = base add 1
+                    at q, [to_own m.props[q].layer, c_now]
+                ]
+                if [in_circle] [ circle_here q ]
+                = not broken
+            ]
+        ]
+        fail 'a path is needed here, like the path of another shape or mask.', '', ''
+        = false
+    ]
+    settle base
+    if [broken] [ = false ]
+    if [kind eq cat.t_text or kind eq cat.t_font] [
+        str s = text_of base
+        if [broken] [ = false ]
+        str mine = owned s
+        if [cells[cell].said] [ sys.free cells[cell].said ]
+        cells[cell].said = mine
+        nothing []
+        words = mine
+        = true
+    ]
+    k = st[base].kind
+    if [kind eq cat.t_layer] [
+        before p, own
+        if [k eq k_layer] [ r0 = st[base].a ]
+        else [
+            if [k eq k_num] [
+                find_layer c_comp, base, base
+                if [broken] [ = false ]
+                r0 = st[base].a
+            ]
+        ]
+        = true
+    ]
+    int dims = m.dims_of p
+    int n = numbers base
+    if [broken] [ = false ]
+    bool list = st[base].kind eq k_vec
+    if [dims eq 1 and n gt 1] [
+        fail '"', [m.label_of p], '" needs one number, not a list.'
+        = false
+    ]
+    if [dims gt 1 and not list and kind ne cat.t_scale] [
+        str example = '" needs a list like [x, y].'
+        if [kind eq cat.t_color] [ example = '" needs a color like [1, 0.5, 0, 1].' ]
+        fail '"', [m.label_of p], example
+        = false
+    ]
+    arr float 4 v = st[base].x
+    if [not list] [
+        n = shown_dims p
+        v[1] = v[0]
+        v[2] = v[0]
+    ]
+    if [n lt dims] [ before p, own ]
+    int d = 0
+    while [d lt n and d lt dims] [
+        if [not [v[d] gt [0.0 sub 1000000000000.0] and v[d] lt 1000000000000.0]] [
+            fail 'the result is not a number that can be used. Is something divided by zero?', '', ''
+            = false
+        ]
+        v[d] = limit p, v[d]
+        d = d add 1
+    ]
+    if [n gt 0] [ r0 = v[0] ]
+    if [n gt 1] [ r1 = v[1] ]
+    if [n gt 2] [ r2 = v[2] ]
+    if [n gt 3] [ r3 = v[3] ]
+    words = ''
+    path_slot = 0
+    = true
+]
+
+fn prepare [] int [
+    st = sys.alloc st_room
+    int i = 0
+    while [i lt st_room] [
+        st[i].kind = k_unset
+        st[i].s = ''
+        i = i add 1
+    ]
+    back_to = sys.alloc 64
+    back_base = sys.alloc 64
+    memo_prop = sys.alloc memo_size
+    memo_time = sys.alloc memo_size
+    memo_age = sys.alloc memo_size
+    memo_value = sys.alloc [memo_size mul 4]
+    i = 0
+    while [i lt memo_size] [
+        memo_age[i] = 0 sub 1
+        i = i add 1
+    ]
+    = 0
+]
+
+fn new_cell [] int [
+    int g = code.new_program []
+    if [g ge cell_room] [
+        cell_room = g mul 2 add 32
+        if [cells] [ cells = sys.realloc cells, cell_room ]
+        else [ cells = sys.alloc cell_room ]
+    ]
+    cells[g] = Cell [false, 0, null, null]
+    = g
+]
+
+# The program and results of a property's expression, compiled when needed.
+fn cell_for [int p] int [
+    if [p ge cell_of_count] [
+        int room = m.high [p add 1], m.prop_count
+        room = room add 256
+        if [cell_of] [ cell_of = sys.realloc cell_of, room ]
+        else [ cell_of = sys.alloc room ]
+        while [cell_of_count lt room] [
+            cell_of[cell_of_count] = 0 sub 1
+            cell_of_count = cell_of_count add 1
+        ]
+    ]
+    int g = cell_of[p]
+    if [g lt 0] [
+        g = new_cell []
+        cell_of[p] = g
+    ]
+    bool same_text = false
+    if [code.programs[g].source] [ same_text = str.eq code.programs[g].source, m.props[p].expr ]
+    if [not same_text and not cells[g].busy] [
+        code.compile g, m.props[p].expr
+        set_trouble g, code.programs[g].problem
+    ]
+    = g
+]
+
+fn set_trouble [int g, str text] int [
+    str old = cells[g].trouble
+    if [text] [ cells[g].trouble = owned text ] else [ cells[g].trouble = null ]
+    if [old] [ sys.free old ]
+    = 0
+]
+
+# Runs program g for a property. False leaves the reason in `why`.
+fn run_for [int g, int p, float own] bool [
+    if [not st] [ prepare [] ]
+    # The one around this waits.
+    int o_prop = c_prop
+    int o_cell = c_cell
+    int o_layer = c_layer
+    int o_comp = c_comp
+    int o_line = c_line
+    int o_seed = c_seed
+    bool o_timeless = c_timeless
+    int o_random = c_random
+    float o_now = c_now
+    float o_fps = c_fps
+    int o_sp = sp
+    if [depth_now eq 0] [
+        steps = 0
+        sp = 0
+        calls = 0
+        in_circle = false
+        if [holds eq 0] [ memo_now = memo_now add 1 ]
+        empty_pool []
+    ]
+    depth_now = depth_now add 1
+    broken = false
+    c_prop = p
+    c_cell = g
+    c_layer = m.props[p].layer
+    c_comp = m.layers[c_layer].comp
+    c_fps = m.comps[c_comp].fps
+    c_now = to_seconds c_layer, own
+    c_seed = 0
+    c_timeless = false
+    c_random = 0
+    c_line = 1
+    cells[g].busy = true
+    int base = sp
+    bool ok = run g, base
+    if [ok] [ ok = take_result p, own, base, g ]
+    cells[g].busy = false
+    broken = false
+    c_prop = o_prop
+    c_cell = o_cell
+    c_layer = o_layer
+    c_comp = o_comp
+    c_line = o_line
+    c_seed = o_seed
+    c_timeless = o_timeless
+    c_random = o_random
+    c_now = o_now
+    c_fps = o_fps
+    sp = o_sp
+    depth_now = depth_now sub 1
+    = ok
+]
+
+fn evaluate [int p, float t] int [
+    int g = cell_for p
+    if [cells[g].busy] [
+        # Its own keyframes, or a circle.
+        if [p ne c_prop] [
+            in_circle = true
+            circle = p
+        ]
+        = before p, t
+    ]
+    if [code.programs[g].problem] [ = before p, t ]
+    if [depth_now ge 40] [
+        fail 'too many expressions lean on each other in a row.', '', ''
+        = before p, t
+    ]
+    int kind = m.kind_of p
+    bool plain_kind = kind ne cat.t_text and kind ne cat.t_font and kind ne cat.t_path
+    int spot = 0
+    if [plain_kind and st] [
+        spot = [sums.mix p, [sums.float_hash t]] band [memo_size sub 1]
+        if [memo_prop[spot] eq p and memo_age[spot] eq memo_now and memo_time[spot] eq t and [depth_now gt 0 or holds gt 0]] [
+            r0 = memo_value[spot mul 4]
+            r1 = memo_value[spot mul 4 add 1]
+            r2 = memo_value[spot mul 4 add 2]
+            r3 = memo_value[spot mul 4 add 3]
+            words = ''
+            path_slot = 0
+            = 0
+        ]
+    ]
+    bool ok = run_for g, p, t
+    if [ok] [ set_trouble g, null ]
+    else [
+        set_trouble g, why
+        before p, t
+    ]
+    if [in_circle] [
+        if [circle eq p] [ in_circle = false ]
+        = 0
+    ]
+    if [plain_kind and memo_prop] [
+        spot = [sums.mix p, [sums.float_hash t]] band [memo_size sub 1]
+        memo_prop[spot] = p
+        memo_time[spot] = t
+        memo_age[spot] = memo_now
+        memo_value[spot mul 4] = r0
+        memo_value[spot mul 4 add 1] = r1
+        memo_value[spot mul 4 add 2] = r2
+        memo_value[spot mul 4 add 3] = r3
+    ]
+    = 0
+]
+
+# Between `hold` and `release` nothing in the project may change; values that
+# several layers ask for are then worked out once.
+pub fn hold [] int [
+    if [holds eq 0] [ memo_now = memo_now add 1 ]
+    holds = holds add 1
+    = 0
+]
+pub fn release [] int [
+    if [holds gt 0] [ holds = holds sub 1 ]
+    = 0
+]
+
+# Evaluates a property at a time in its layer's own frames.
+pub fn at [int p, float t] int [
+    if [p lt 0] [ = nothing [] ]
+    if [m.props[p].expr_on] [
+        if [m.props[p].expr] [ if [not split p] [ = evaluate p, t ] ]
+    ]
+    = before p, t
+]
+
+pub fn num [int p, float t] float [
+    if [p lt 0] [ = 0.0 ]
+    if [m.props[p].count eq 0 and not m.props[p].expr_on] [ = m.props[p].v[0] ]
+    at p, t
+    = r0
+]
+
+# A property found by its key, 0 when there is none.
+pub fn of [int layer, int part, str key, float t] float [
+    = num [m.prop layer, part, key], t
+]
+
+# Why the expression of a property failed when it was last used, or ''. The
+# text is borrowed.
+pub fn error_of [int p] str [
+    if [p lt 0] [ = '' ]
+    if [not m.props[p].expr_on] [ = '' ]
+    if [not m.props[p].expr] [ = '' ]
+    bool ran = false
+    if [p lt cell_of_count] [
+        if [cell_of[p] ge 0] [
+            str old = code.programs[cell_of[p]].source
+            if [old] [ ran = str.eq old, m.props[p].expr ]
+        ]
+    ]
+    if [not ran] [ at p, [m.to_layer m.props[p].layer, [m.layers[m.props[p].layer].first mul 1.0]] ]
+    str text = cells[cell_for p].trouble
+    if [not text] [ = '' ]
+    = text
+]
+
+int trial = 0
+bool trial_made = false
+# '' when a text works as the expression of a property, else why not. The
+# answer is borrowed until the next call.
+pub fn check [int p, str text] str [
+    if [p lt 0 or not text] [ = '' ]
+    if [not trial_made] [
+        trial = new_cell []
+        trial_made = true
+    ]
+    if [code.compile trial, text] [
+        # It also has to run where the layer starts.
+        int l = m.props[p].layer
+        float own = m.to_layer l, [m.layers[l].first mul 1.0]
+        if [run_for trial, p, own] [
+            in_circle = false
+            = ''
+        ]
+        in_circle = false
+        set_trouble trial, why
+        = cells[trial].trouble
+    ]
+    = code.programs[trial].problem
+]
+
+# Matrices of layers. `t` is the composition's time in frames.
+
+# Three rows of four numbers, from the layer to the composition's space.
+pub arr float 12 world_m = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+# From (x, y, 1) on the layer to (X, Y, W) on the screen.
+pub arr float 9 screen_m = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+# What one unit of depth on the layer adds to X, Y and W.
+pub arr float 3 screen_z = [0.0, 0.0, 0.0]
+float turn = 0.017453292519943295
+
+# Turns `world_m` by the orientation of a layer, or back with `way` -1.
+pub fn face [int l, float own, float way] int [
+    if [not learned] [ learn [] ]
+    at m.layers[l].props[place_facing], own
+    if [r0 eq 0.0 and r1 eq 0.0 and r2 eq 0.0] [ = 0 ]
+    float cx = cos [turn mul r0]
+    float sx = sin [turn mul r0]
+    float cy = cos [turn mul r1]
+    float sy = sin [turn mul r1]
+    float cz = cos [turn mul r2]
+    float sz = sin [turn mul r2]
+    arr float 9 k = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    k[0] = cy mul cz
+    k[1] = 0.0 sub [cy mul sz]
+    k[2] = sy
+    k[3] = [sx mul sy mul cz] add [cx mul sz]
+    k[4] = [cx mul cz] sub [sx mul sy mul sz]
+    k[5] = 0.0 sub [sx mul cy]
+    k[6] = [sx mul sz] sub [cx mul sy mul cz]
+    k[7] = [sx mul cz] add [cx mul sy mul sz]
+    k[8] = cx mul cy
+    int c = 0
+    while [c lt 3] [
+        float x = world_m[c]
+        float y = world_m[c add 4]
+        float z = world_m[c add 8]
+        int row = 0
+        while [row lt 3] [
+            if [way gt 0.0] [ world_m[row mul 4 add c] = [k[row mul 3] mul x] add [k[row mul 3 add 1] mul y] add [k[row mul 3 add 2] mul z] ]
+            else [ world_m[row mul 4 add c] = [k[row] mul x] add [k[row add 3] mul y] add [k[row add 6] mul z] ]
+            row = row add 1
+        ]
+        c = c add 1
+    ]
+    = 0
+]
+
+# One layer inside its parent, into `world_m`.
+fn local [int l, float t] int [
+    if [not learned] [ learn [] ]
+    float own = m.to_layer l, t
+    ptr int list = m.layers[l].props
+    bool deep = m.layers[l].three
+    at list[place_position], own
+    float px = r0
+    float py = r1
+    float pz = r2
+    float rz = turn mul num list[place_rz], own
+    float ax = 0.0
+    float ay = 0.0
+    float az = 0.0
+    float sx = 1.0
+    float sy = 1.0
+    float sz = 1.0
+    if [not [m.looks_on m.layers[l].kind]] [
+        at list[place_anchor], own
+        ax = r0
+        ay = r1
+        az = r2
+        at list[place_scale], own
+        sx = r0 div 100.0
+        sy = r1 div 100.0
+        sz = r2 div 100.0
+    ]
+    float c = 1.0
+    float s = 0.0
+    if [rz ne 0.0] [
+        c = cos rz
+        s = sin rz
+    ]
+    if [not deep] [
+        world_m[0] = c mul sx
+        world_m[1] = 0.0 sub [s mul sy]
+        world_m[2] = 0.0
+        world_m[4] = s mul sx
+        world_m[5] = c mul sy
+        world_m[6] = 0.0
+        world_m[8] = 0.0
+        world_m[9] = 0.0
+        world_m[10] = 1.0
+        world_m[3] = px sub [world_m[0] mul ax] sub [world_m[1] mul ay]
+        world_m[7] = py sub [world_m[4] mul ax] sub [world_m[5] mul ay]
+        world_m[11] = 0.0
+        = 0
+    ]
+    float rx = turn mul num list[place_rx], own
+    float ry = turn mul num list[place_ry], own
+    float cx = cos rx
+    float dx = sin rx
+    float cy = cos ry
+    float dy = sin ry
+    # Around z first, then y, then x.
+    world_m[0] = cy mul c mul sx
+    world_m[1] = 0.0 sub [cy mul s mul sy]
+    world_m[2] = dy mul sz
+    world_m[4] = [[dx mul dy mul c] add [cx mul s]] mul sx
+    world_m[5] = [[cx mul c] sub [dx mul dy mul s]] mul sy
+    world_m[6] = 0.0 sub [dx mul cy mul sz]
+    world_m[8] = [[dx mul s] sub [cx mul dy mul c]] mul sx
+    world_m[9] = [[dx mul c] add [cx mul dy mul s]] mul sy
+    world_m[10] = cx mul cy mul sz
+    face l, own, 1.0
+    int row = 0
+    while [row lt 12] [
+        world_m[row add 3] = 0.0 sub [world_m[row] mul ax] sub [world_m[row add 1] mul ay] sub [world_m[row add 2] mul az]
+        row = row add 4
+    ]
+    world_m[3] = world_m[3] add px
+    world_m[7] = world_m[7] add py
+    world_m[11] = world_m[11] add pz
+    = 0
+]
+
+# From the layer to its composition through all its parents, into `world_m`.
+pub fn place [int l, float t] int [
+    local l, t
+    = climb l, t
+]
+
+# Only what the parents of a layer do, into `world_m`.
+pub fn above [int l, float t] int [
+    int i = 0
+    while [i lt 12] [
+        world_m[i] = 0.0
+        if [i mod 5 eq 0] [ world_m[i] = 1.0 ]
+        i = i add 1
+    ]
+    = climb l, t
+]
+
+fn climb [int l, float t] int [
+    int up = m.layers[l].parent
+    int steps = 0
+    while [up ge 0 and steps lt 1000] [
+        arr float 12 a = world_m
+        if [m.layers[up].kind ne m.l_audio] [
+            local up, t
+            int row = 0
+            while [row lt 12] [
+                float x = world_m[row]
+                float y = world_m[row add 1]
+                float z = world_m[row add 2]
+                float w = world_m[row add 3]
+                int k = 0
+                while [k lt 4] [
+                    world_m[row add k] = [x mul a[k]] add [y mul a[k add 4]] add [z mul a[k add 8]]
+                    k = k add 1
+                ]
+                world_m[row add 3] = world_m[row add 3] add w
+                row = row add 4
+            ]
+        ]
+        up = m.layers[up].parent
+        steps = steps add 1
+    ]
+    = 0
+]
+
+# Turns `world_m` around. False when it flattens something.
+pub fn turn_back [] bool [
+    float a = world_m[0]
+    float b = world_m[1]
+    float c = world_m[2]
+    float d = world_m[4]
+    float e = world_m[5]
+    float f = world_m[6]
+    float g = world_m[8]
+    float h = world_m[9]
+    float i = world_m[10]
+    float aa = [e mul i] sub [f mul h]
+    float bb = [f mul g] sub [d mul i]
+    float cc = [d mul h] sub [e mul g]
+    float det = [a mul aa] add [b mul bb] add [c mul cc]
+    if [det gt [0.0 sub 0.000000000001] and det lt 0.000000000001] [ = false ]
+    float x = world_m[3]
+    float y = world_m[7]
+    float z = world_m[11]
+    world_m[0] = aa div det
+    world_m[1] = [[c mul h] sub [b mul i]] div det
+    world_m[2] = [[b mul f] sub [c mul e]] div det
+    world_m[4] = bb div det
+    world_m[5] = [[a mul i] sub [c mul g]] div det
+    world_m[6] = [[c mul d] sub [a mul f]] div det
+    world_m[8] = cc div det
+    world_m[9] = [[b mul g] sub [a mul h]] div det
+    world_m[10] = [[a mul e] sub [b mul d]] div det
+    int row = 0
+    while [row lt 12] [
+        world_m[row add 3] = 0.0 sub [[world_m[row] mul x] add [world_m[row add 1] mul y] add [world_m[row add 2] mul z]]
+        row = row add 4
+    ]
+    = true
+]
+
+pub fn in_time [int l, float t] bool [
+    = t ge m.layers[l].first and t lt m.layers[l].last
+]
+
+# The topmost camera that is on at this time, or -1. Motion blur looks a little
+# before and after its frame, and still belongs to the camera of that frame.
+pub fn camera [int c, float t] int [
+    int l = camera_at c, [floor [t add 0.5]]
+    if [l ge 0] [ = l ]
+    = camera_at c, t
+]
+fn camera_at [int c, float t] int [
+    int i = 0
+    while [i lt m.comps[c].count] [
+        int l = m.comps[c].order[i]
+        if [m.layers[l].kind eq m.l_camera] [
+            if [m.layers[l].visible and in_time l, t] [ = l ]
+        ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+# From the composition's space to the eye of the camera, into `world_m`.
+# Returns the zoom.
+pub fn view [int c, float t] float [
+    int cam = camera c, t
+    float zoom = m.comps[c].w mul 1.0
+    if [cam ge 0] [
+        zoom = of cam, [0 sub 1], 'zoom', [m.to_layer cam, t]
+        if [zoom lt 0.001] [ zoom = 0.001 ]
+        place cam, t
+        if [turn_back []] [ = zoom ]
+    ]
+    int i = 0
+    while [i lt 12] [
+        world_m[i] = 0.0
+        i = i add 1
+    ]
+    world_m[0] = 1.0
+    world_m[5] = 1.0
+    world_m[10] = 1.0
+    world_m[3] = 0.0 sub [m.comps[c].w div 2.0]
+    world_m[7] = 0.0 sub [m.comps[c].h div 2.0]
+    world_m[11] = zoom
+    = zoom
+]
+
+# Fills `screen_m` for a layer.
+pub fn project [int l, float t] int [
+    place l, t
+    if [not m.layers[l].three] [
+        screen_m[0] = world_m[0]
+        screen_m[1] = world_m[1]
+        screen_m[2] = world_m[3]
+        screen_m[3] = world_m[4]
+        screen_m[4] = world_m[5]
+        screen_m[5] = world_m[7]
+        screen_m[6] = 0.0
+        screen_m[7] = 0.0
+        screen_m[8] = 1.0
+        screen_z[0] = 0.0
+        screen_z[1] = 0.0
+        screen_z[2] = 0.0
+        = 0
+    ]
+    arr float 12 a = world_m
+    int c = m.layers[l].comp
+    float zoom = view c, t
+    float midx = m.comps[c].w div 2.0
+    float midy = m.comps[c].h div 2.0
+    int k = 0
+    while [k lt 4] [
+        int col = k
+        if [k eq 2] [ col = 3 ]
+        if [k eq 3] [ col = 2 ]
+        float x = [world_m[0] mul a[col]] add [world_m[1] mul a[col add 4]] add [world_m[2] mul a[col add 8]]
+        float y = [world_m[4] mul a[col]] add [world_m[5] mul a[col add 4]] add [world_m[6] mul a[col add 8]]
+        float z = [world_m[8] mul a[col]] add [world_m[9] mul a[col add 4]] add [world_m[10] mul a[col add 8]]
+        if [k eq 2] [
+            x = x add world_m[3]
+            y = y add world_m[7]
+            z = z add world_m[11]
+        ]
+        z = z div zoom
+        if [k eq 3] [
+            screen_z[0] = x add [z mul midx]
+            screen_z[1] = y add [z mul midy]
+            screen_z[2] = z
+        ] else [
+            screen_m[k] = x add [z mul midx]
+            screen_m[k add 3] = y add [z mul midy]
+            screen_m[k add 6] = z
+        ]
+        k = k add 1
+    ]
+    = 0
+]

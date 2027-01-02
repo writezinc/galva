@@ -1,0 +1,608 @@
+# What else can be grabbed in the picture: the way of a layer through time,
+# the arrows of a layer with depth, the points of effects, and the camera.
+use 'rve' as rve
+use './catalog.zn' as cat
+use './model.zn' as m
+use './track.zn' as track
+use './value.zn' as value
+use './space.zn' as space
+use './session.zn' as s
+use './kit.zn' as kit
+use './theme.zn' as look
+use './expr_run.zn' as run
+use './viewer_eye.zn' as eye
+use './viewer_geo.zn' as geo
+use './viewer_snap.zn' as snap
+extern fn floor [float x] float
+
+fn none_now [] int [ = 0 sub 1 ]
+
+# --- The way of a layer
+
+# The position property whose way shows, or -1.
+pub int way_prop = 0
+int way_layer = 0
+
+pub fn way_find [] int [
+    way_prop = 0 sub 1
+    if [s.picked_count [] ne 1] [ = 0 ]
+    int l = s.first_picked []
+    if [m.layers[l].locked or m.layers[l].separate or not m.layers[l].visible] [ = 0 ]
+    int p = m.prop l, [0 sub 1], 'position'
+    if [m.props[p].count lt 2 or m.props[p].expr_on] [ = 0 ]
+    way_prop = p
+    way_layer = l
+    = 1
+]
+
+# The space of the position is that of the parent, as it is now.
+arr float 12 way_m = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+fn way_place [] int [
+    int i = 0
+    while [i lt 12] [
+        way_m[i] = 0.0
+        if [i mod 5 eq 0] [ way_m[i] = 1.0 ]
+        i = i add 1
+    ]
+    geo.look_through []
+    int up = m.layers[way_layer].parent
+    if [up lt 0] [ = 0 ]
+    if [m.layers[up].kind eq m.l_audio] [ = 0 ]
+    float t = s.playhead
+    run.place up, t
+    way_m = run.world_m
+    = 1
+]
+fn way_world [float x, float y, float z] int [
+    geo.got_x = [way_m[0] mul x] add [way_m[1] mul y] add [way_m[2] mul z] add way_m[3]
+    geo.got_y = [way_m[4] mul x] add [way_m[5] mul y] add [way_m[6] mul z] add way_m[7]
+    geo.got_z = [way_m[8] mul x] add [way_m[9] mul y] add [way_m[10] mul z] add way_m[11]
+    = 0
+]
+# From the space of the position to the screen.
+fn way_show [float x, float y, float z] bool [
+    way_world x, y, z
+    if [not [geo.seen geo.got_x, geo.got_y, geo.got_z, m.layers[way_layer].three]] [ = false ]
+    geo.got_x = eye.across geo.got_x
+    geo.got_y = eye.down_at geo.got_y
+    = true
+]
+
+fn on_way [ptr float at, ptr float by] bool [
+    if [by] [ = way_show [at[0] add by[0]], [at[1] add by[1]], [at[2] add by[2]] ]
+    = way_show at[0], at[1], at[2]
+]
+
+# The handles of keyframe k: false when there is nothing on that side.
+fn tangent_shown [int k, bool out] bool [
+    if [not m.props[way_prop].keys[k].picked] [
+        int near = m.key_at way_prop, [s.now way_layer]
+        if [near ne k] [ = false ]
+    ]
+    if [out] [ = k lt m.props[way_prop].count sub 1 ]
+    = k gt 0
+]
+# A handle that is not there yet shows a third of the way to the neighbour.
+arr float 3 tangent = [0.0, 0.0, 0.0]
+fn tangent_of [int k, bool out] bool [
+    int d = 0
+    bool some = false
+    while [d lt 3] [
+        if [out] [ tangent[d] = m.props[way_prop].keys[k].tan_out[d] ]
+        else [ tangent[d] = m.props[way_prop].keys[k].tan_in[d] ]
+        if [tangent[d] ne 0.0] [ some = true ]
+        d = d add 1
+    ]
+    if [some] [ = true ]
+    int to = k sub 1
+    if [out] [ to = k add 1 ]
+    d = 0
+    while [d lt 3] [
+        tangent[d] = [m.props[way_prop].keys[to].v[d] sub m.props[way_prop].keys[k].v[d]] div 3.0
+        d = d add 1
+    ]
+    = false
+]
+fn show_tangent [int k, bool out] bool [
+    tangent_of k, out
+    float x = m.props[way_prop].keys[k].v[0] add tangent[0]
+    float y = m.props[way_prop].keys[k].v[1] add tangent[1]
+    float z = m.props[way_prop].keys[k].v[2] add tangent[2]
+    = way_show x, y, z
+]
+fn show_key [int k] bool [
+    = way_show m.props[way_prop].keys[k].v[0], m.props[way_prop].keys[k].v[1], m.props[way_prop].keys[k].v[2]
+]
+
+# Where every frame has a keyframe, as after tracking, a mark for each would
+# hide the picture. Then only the one at the playhead and selected ones show.
+fn quiet [int k] bool [
+    int last = m.props[way_prop].count sub 1
+    if [k eq 0 or k eq last or m.props[way_prop].keys[k].picked] [ = false ]
+    float t = m.props[way_prop].keys[k].t
+    if [m.props[way_prop].keys[k add 1].t sub m.props[way_prop].keys[k sub 1].t gt 2.01] [ = false ]
+    float off = [s.now way_layer] sub t
+    = off gt 0.5 or off lt 0.0 sub 0.5
+]
+
+# What is under the mouse: 1 a keyframe, 2 its handle before, 3 after.
+pub int way_kind = 0
+pub int way_key = 0
+pub fn way_near [float sx, float sy] int [
+    way_kind = 0
+    if [way_prop lt 0] [ = 0 ]
+    way_place []
+    float best = 8.0
+    int k = 0
+    while [k lt m.props[way_prop].count] [
+        if [quiet k] [
+            k = k add 1
+            continue
+        ]
+        if [show_key k] [
+            float far = eye.distance sx, sy, geo.got_x, geo.got_y
+            if [far lt best] [
+                best = far
+                way_kind = 1
+                way_key = k
+            ]
+        ]
+        int side = 0
+        while [side lt 2] [
+            if [tangent_shown k, [side eq 1]] [
+                if [show_tangent k, [side eq 1]] [
+                    float far = eye.distance sx, sy, geo.got_x, geo.got_y
+                    if [far lt best] [
+                        best = far
+                        way_kind = 2 add side
+                        way_key = k
+                    ]
+                ]
+            ]
+            side = side add 1
+        ]
+        k = k add 1
+    ]
+    = way_kind
+]
+
+pub fn way_paint [bool hover] int [
+    if [way_prop lt 0] [ = 0 ]
+    way_place []
+    int l = way_layer
+    int n = m.props[way_prop].count
+    int color = look.ac
+    # The line, then a dot for every frame, so close dots mean slow.
+    eye.line_start []
+    int k = 0
+    while [k lt n sub 1] [
+        if [m.props[way_prop].keys[k].out_kind eq m.k_hold] [
+            if [show_key k] [ eye.line_to geo.got_x, geo.got_y ]
+        ] else [
+            int i = 0
+            while [i lt 16] [
+                float u = i
+                m.motion_point way_prop, k, [u div 16.0]
+                if [way_show m.on_path[0], m.on_path[1], m.on_path[2]] [ eye.line_to geo.got_x, geo.got_y ]
+                i = i add 1
+            ]
+        ]
+        k = k add 1
+    ]
+    if [show_key [n sub 1]] [ eye.line_to geo.got_x, geo.got_y ]
+    eye.line_show false, 1.0, color
+    float first = m.to_comp l, m.props[way_prop].keys[0].t
+    float last = m.to_comp l, m.props[way_prop].keys[n sub 1].t
+    int frame = ceil_of first
+    int end = [eye.whole_below last] as int
+    if [end sub frame gt 1200] [ end = frame add 1200 ]
+    float bx = 0.0 sub 100000.0
+    float by = 0.0
+    while [frame le end] [
+        float at = frame
+        m.sample way_prop, [m.to_layer l, at]
+        if [way_show m.r0, m.r1, m.r2] [
+            # Dots that would touch each other are left out.
+            if [eye.distance bx, by, geo.got_x, geo.got_y ge 4.0] [
+                bx = geo.got_x
+                by = geo.got_y
+                rve.paint_dot bx, by, 1.9, 0, 80
+                rve.paint_dot bx, by, 1.4, eye.grip_white, 255
+            ]
+        ]
+        frame = frame add 1
+    ]
+    int hot = 0
+    if [hover] [ hot = way_kind ]
+    k = 0
+    while [k lt n] [
+        bool there = false
+        if [not [quiet k]] [ there = show_key k ]
+        float x = geo.got_x
+        float y = geo.got_y
+        int side = 0
+        while [side lt 2 and there] [
+            if [tangent_shown k, [side eq 1]] [
+                bool real = tangent_of k, [side eq 1]
+                if [show_tangent k, [side eq 1]] [
+                    float hx = geo.got_x
+                    float hy = geo.got_y
+                    if [real] [ eye.stroke x, y, hx, hy, 1.0, color ]
+                    eye.dot_mark hx, hy, 3.2, color, [hot eq [2 add side] and way_key eq k]
+                ]
+            ]
+            side = side add 1
+        ]
+        if [there] [ eye.point_mark x, y, m.props[way_prop].keys[k].picked, [hot eq 1 and way_key eq k], color ]
+        k = k add 1
+    ]
+    = 0
+]
+fn ceil_of [float x] int [
+    float low = eye.whole_below x
+    if [low lt x] [ low = low add 1.0 ]
+    = low as int
+]
+
+arr float 3 grab_v = [0.0, 0.0, 0.0]
+float grab_wx = 0.0
+float grab_wy = 0.0
+float grab_wz = 0.0
+bool tan_smooth = false
+float tan_other = 0.0
+
+pub fn way_press [] bool [
+    int k = way_key
+    if [way_kind eq 1] [
+        if [not kit.shift and not m.props[way_prop].keys[k].picked] [ s.clear_keys [] ]
+        m.props[way_prop].keys[k].picked = true
+        int d = 0
+        while [d lt 3] [
+            grab_v[d] = m.props[way_prop].keys[k].v[d]
+            d = d add 1
+        ]
+    ] else [
+        bool out = way_kind eq 3
+        tangent_of k, [not out]
+        float ox = tangent[0]
+        float oy = tangent[1]
+        float oz = tangent[2]
+        tan_other = sqrt [[ox mul ox] add [oy mul oy] add [oz mul oz]]
+        # Two handles that lie on one line stay on one line.
+        tan_smooth = true
+        float ix = m.props[way_prop].keys[k].tan_in[0]
+        float iy = m.props[way_prop].keys[k].tan_in[1]
+        float jx = m.props[way_prop].keys[k].tan_out[0]
+        float jy = m.props[way_prop].keys[k].tan_out[1]
+        float cross = [ix mul jy] sub [iy mul jx]
+        float long = [eye.distance ix, iy, 0.0, 0.0] mul [eye.distance jx, jy, 0.0, 0.0]
+        if [long gt 0.0 and eye.magnitude cross gt long mul 0.05] [ tan_smooth = false ]
+        if [k eq 0 or k eq m.props[way_prop].count sub 1] [ tan_smooth = false ]
+        tangent_of k, out
+        int d = 0
+        while [d lt 3] [
+            grab_v[d] = tangent[d]
+            d = d add 1
+        ]
+    ]
+    way_place []
+    way_world m.props[way_prop].keys[k].v[0], m.props[way_prop].keys[k].v[1], m.props[way_prop].keys[k].v[2]
+    grab_wx = geo.got_x
+    grab_wy = geo.got_y
+    grab_wz = geo.got_z
+    = geo.find_back way_layer
+]
+
+pub fn way_drag [float dx, float dy] int [
+    geo.unseen grab_wx, grab_wy, grab_wz, m.layers[way_layer].three, dx, dy
+    geo.go_back geo.got_x, geo.got_y, geo.got_z
+    arr float 3 to = [grab_v[0] add geo.got_x, grab_v[1] add geo.got_y, grab_v[2] add geo.got_z]
+    if [not m.layers[way_layer].three] [ to[2] = grab_v[2] ]
+    int k = way_key
+    int d = 0
+    while [d lt 3] [
+        if [way_kind eq 1] [ m.props[way_prop].keys[k].v[d] = to[d] ]
+        if [way_kind eq 2] [ m.props[way_prop].keys[k].tan_in[d] = to[d] ]
+        if [way_kind eq 3] [ m.props[way_prop].keys[k].tan_out[d] = to[d] ]
+        d = d add 1
+    ]
+    if [way_kind gt 1 and tan_smooth and not kit.alt] [
+        float long = sqrt [[to[0] mul to[0]] add [to[1] mul to[1]] add [to[2] mul to[2]]]
+        if [long gt 0.0001] [
+            d = 0
+            while [d lt 3] [
+                float back = 0.0 sub [to[d] mul tan_other div long]
+                if [way_kind eq 2] [ m.props[way_prop].keys[k].tan_out[d] = back ]
+                else [ m.props[way_prop].keys[k].tan_in[d] = back ]
+                d = d add 1
+            ]
+        ]
+    ]
+    = s.live []
+]
+
+# --- The arrows of a layer with depth
+
+arr float 8 arrow = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+pub bool arrows_on = false
+
+# Finds where they are on the screen.
+pub fn arrows_find [] bool [
+    arrows_on = false
+    if [s.picked_count [] ne 1] [ = false ]
+    int l = s.first_picked []
+    if [not m.layers[l].three or m.layers[l].locked or m.layers[l].kind eq m.l_camera] [ = false ]
+    if [not s_visible l] [ = false ]
+    if [not geo.position_by_hand l] [ = false ]
+    geo.look_through []
+    geo.anchor_world l
+    float x = geo.got_x
+    float y = geo.got_y
+    float z = geo.got_z
+    if [not geo.seen x, y, z, true] [ = false ]
+    arrow[0] = eye.across geo.got_x
+    arrow[1] = eye.down_at geo.got_y
+    int i = 0
+    while [i lt 3] [
+        if [not geo.axis_of l, i] [ = false ]
+        geo.axis_seen x, y, z, geo.got_x, geo.got_y, geo.got_z
+        float long = 74.0
+        # One that points into the picture is short.
+        if [geo.got_z eq 0.0] [ long = 40.0 ]
+        arrow[i mul 2 add 2] = arrow[0] add [geo.got_x mul long]
+        arrow[i mul 2 add 3] = arrow[1] add [geo.got_y mul long]
+        i = i add 1
+    ]
+    arrows_on = true
+    = true
+]
+fn s_visible [int l] bool [
+    float t = s.playhead
+    = space.visible l, t
+]
+
+pub fn arrow_near [float sx, float sy] int [
+    if [not arrows_on] [ = 0 sub 1 ]
+    float best = 7.0
+    int found = 0 sub 1
+    int i = 0
+    while [i lt 3] [
+        float ax = arrow[0] add [[arrow[i mul 2 add 2] sub arrow[0]] mul 0.2]
+        float ay = arrow[1] add [[arrow[i mul 2 add 3] sub arrow[1]] mul 0.2]
+        float far = geo.from_line sx, sy, ax, ay, arrow[i mul 2 add 2], arrow[i mul 2 add 3]
+        if [far lt best] [
+            best = far
+            found = i
+        ]
+        i = i add 1
+    ]
+    = found
+]
+
+pub fn arrows_paint [int hot] int [
+    if [not arrows_on] [ = 0 ]
+    int i = 0
+    while [i lt 3] [
+        int color = 16735838
+        str name = 'X'
+        if [i eq 1] [
+            color = 5164136
+            name = 'Y'
+        ]
+        if [i eq 2] [
+            color = 5676287
+            name = 'Z'
+        ]
+        float x = arrow[i mul 2 add 2]
+        float y = arrow[i mul 2 add 3]
+        float thick = 2.0
+        if [hot eq i] [ thick = 3.2 ]
+        eye.stroke arrow[0], arrow[1], x, y, thick, color
+        float long = eye.distance x, y, arrow[0], arrow[1]
+        float ux = [x sub arrow[0]] div long
+        float uy = [y sub arrow[1]] div long
+        eye.line_start []
+        eye.line_to [x add [ux mul 9.0]], [y add [uy mul 9.0]]
+        eye.line_to [x sub [uy mul 5.0]], [y add [ux mul 5.0]]
+        eye.line_to [x add [uy mul 5.0]], [y sub [ux mul 5.0]]
+        eye.shape_fill color, 255
+        if [hot eq i] [ rve.paint_text [x add [ux mul 18.0] sub 4.0], [y add [uy mul 18.0] sub 8.0], name, 12.0, 600, color, 255 ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# --- Points of effects
+
+# Goes through the points of the effects that are selected, and calls them by
+# their number. -1 after the last.
+fn point_prop [int number] int [
+    int found = 0
+    int i = 0
+    while [i lt m.part_count] [
+        int part = i
+        i = i add 1
+        if [not m.parts[part].used or not m.parts[part].on] [ continue ]
+        # Track points are there whenever their layer is selected.
+        if [not m.parts[part].picked] [ if [not [track.is_point part]] [ continue ] ]
+        int l = m.parts[part].layer
+        if [m.layers[l].comp ne s.comp or not m.layers[l].picked or m.layers[l].locked] [ continue ]
+        if [[m.part_space part] ne cat.in_effect] [ continue ]
+        int e = m.parts[part].entry
+        int k = 0
+        while [k lt cat.entries[e].count] [
+            int p = m.parts[part].props[k]
+            k = k add 1
+            if [[m.kind_of p] ne cat.t_point or [m.dims_of p] ne 2] [ continue ]
+            if [found eq number] [ = p ]
+            found = found add 1
+        ]
+    ]
+    = 0 sub 1
+]
+pub fn point_show [int p] bool [
+    int l = m.props[p].layer
+    if [not s_visible l] [ = false ]
+    value.at p, [s.now l]
+    float x = value.r0
+    float y = value.r1
+    float t = s.playhead
+    if [not space.layer_matrix l, t] [ = false ]
+    space.map x, y
+    if [space.pw le 0.0] [ = false ]
+    geo.got_x = eye.across space.px
+    geo.got_y = eye.down_at space.py
+    = true
+]
+# The property whose point is under the mouse, or -1.
+pub fn point_near [float sx, float sy] int [
+    int i = 0
+    while [i lt 64] [
+        int p = point_prop i
+        if [p lt 0] [ = 0 sub 1 ]
+        if [point_show p] [ if [eye.distance sx, sy, geo.got_x, geo.got_y lt 11.0] [ = p ] ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+pub fn points_paint [int hot] int [
+    int i = 0
+    while [i lt 64] [
+        int p = point_prop i
+        if [p lt 0] [ = 0 ]
+        if [point_show p] [
+            float x = geo.got_x
+            float y = geo.got_y
+            int color = look.ac
+            eye.stroke [x sub 9.0], y, [x sub 3.0], y, 1.5, color
+            eye.stroke [x add 3.0], y, [x add 9.0], y, 1.5, color
+            eye.stroke x, [y sub 9.0], x, [y sub 3.0], 1.5, color
+            eye.stroke x, [y add 3.0], x, [y add 9.0], 1.5, color
+            eye.dot_mark x, y, 2.6, color, [hot eq p]
+            if [hot eq p] [
+                str name = m.label_of p
+                if [is_track p] [ name = m.parts[m.props[p].part].name ]
+                eye.tag [x add 14.0], [y sub 26.0], name, 0
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+pub fn is_track [int p] bool [
+    if [m.props[p].part lt 0] [ = false ]
+    = track.is_point m.props[p].part
+]
+pub fn point_drag [int p, float x, float y] int [
+    if [m.props[p].expr_on] [
+        s.say 'An expression decides where this point is.', true
+        = 0
+    ]
+    # What a track point is put on is in the picture, not on a guide.
+    if [is_track p] [
+        geo.got_x = x
+        geo.got_y = y
+    ] else [ snap.snap_point x, y ]
+    float to_x = geo.got_x
+    float to_y = geo.got_y
+    int l = m.props[p].layer
+    float t = s.playhead
+    if [not space.layer_matrix l, t] [ = 0 ]
+    if [not space.inverse []] [ = 0 ]
+    space.unmap to_x, to_y
+    if [space.pw le 0.0] [ = 0 ]
+    m.set p, [s.now l], [tenth space.px], [tenth space.py], 0.0, 0.0
+    = s.live []
+]
+fn tenth [float x] float [ = [eye.nearest_whole [x mul 10.0]] div 10.0 ]
+
+# --- The camera
+
+pub fn camera_now [] int [
+    float t = s.playhead
+    = run.camera s.comp, t
+]
+
+int cam_layer = 0
+int cam_way = 0
+float cam_px = 0.0
+float cam_py = 0.0
+float cam_pz = 0.0
+float cam_rx = 0.0
+float cam_ry = 0.0
+float cam_far = 0.0
+float piv_x = 0.0
+float piv_y = 0.0
+float piv_z = 0.0
+
+# way: 0 around what it looks at, 1 along the picture, 2 nearer or farther.
+pub fn camera_start [int way] bool [
+    int l = camera_now []
+    if [l lt 0] [ = false ]
+    if [m.layers[l].locked or not geo.position_by_hand l or not geo.by_hand l, 'rotation_x' or not geo.by_hand l, 'rotation_y'] [
+        s.say 'This camera is locked or moved by an expression.', true
+        = false
+    ]
+    cam_layer = l
+    cam_way = way
+    geo.look_through []
+    cam_far = geo.cam_zoom
+    geo.world_of l, 0.0, 0.0, cam_far
+    piv_x = geo.got_x
+    piv_y = geo.got_y
+    piv_z = geo.got_z
+    read_position l
+    cam_px = geo.got_x
+    cam_py = geo.got_y
+    cam_pz = geo.got_z
+    geo.read l, 'rotation_x'
+    cam_rx = geo.got_x
+    geo.read l, 'rotation_y'
+    cam_ry = geo.got_x
+    = true
+]
+fn read_position [int l] int [
+    if [not m.layers[l].separate] [ = geo.read l, 'position' ]
+    geo.read l, 'position_x'
+    float x = geo.got_x
+    geo.read l, 'position_y'
+    float y = geo.got_x
+    geo.read l, 'position_z'
+    geo.got_z = geo.got_x
+    geo.got_x = x
+    geo.got_y = y
+    = 0
+]
+pub fn camera_drag [float sx, float sy] int [
+    int l = cam_layer
+    float dx = 0.0
+    float dy = 0.0
+    float dz = 0.0
+    if [cam_way eq 0] [
+        geo.write l, 'rotation_x', [cam_rx sub [sy mul 0.3]], 0.0, 0.0
+        geo.write l, 'rotation_y', [cam_ry add [sx mul 0.3]], 0.0, 0.0
+        geo.write_position l, cam_px, cam_py, cam_pz
+        s.live []
+        geo.world_of l, 0.0, 0.0, cam_far
+        dx = piv_x sub geo.got_x
+        dy = piv_y sub geo.got_y
+        dz = piv_z sub geo.got_z
+    ]
+    if [cam_way eq 1] [
+        geo.unseen piv_x, piv_y, piv_z, true, [sx div eye.eye_zoom], [sy div eye.eye_zoom]
+        dx = 0.0 sub geo.got_x
+        dy = 0.0 sub geo.got_y
+        dz = 0.0 sub geo.got_z
+    ]
+    if [cam_way eq 2] [
+        geo.axis_of l, 2
+        float far = [sx sub sy] mul cam_far div 400.0
+        dx = geo.got_x mul far
+        dy = geo.got_y mul far
+        dz = geo.got_z mul far
+    ]
+    if [not geo.find_back l] [ = 0 ]
+    geo.go_back dx, dy, dz
+    geo.write_position l, [cam_px add geo.got_x], [cam_py add geo.got_y], [cam_pz add geo.got_z]
+    = s.live []
+]

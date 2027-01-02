@@ -1,0 +1,544 @@
+# Processes, pipes and memory that several processes see. Everything here is
+# plain Linux through the C library; nothing knows about projects.
+link 'atomic'
+extern fn mmap [ptr int base, long size, int protection, int flags, int fd, long offset] ptr int
+extern fn munmap [ptr int base, long size] int
+extern fn madvise [ptr int base, long size, int advice] int
+extern fn mallopt [int what, int value] int
+extern fn malloc_trim [long keep] int
+extern fn openat [int dir, str path, int flags, int mode] int
+extern fn close [int descriptor] int
+extern fn read [int fd, ptr int to, long n] int
+extern fn write [int fd, ptr int from, long n] int
+extern fn pipe2 [ptr int ends, int flags] int
+extern fn poll [ptr int list, long n, int wait] int
+extern fn flock [int fd, int what] int
+extern fn dup2 [int from, int to] int
+extern fn chdir [str path] int
+extern fn fork [] int
+extern fn execvp [str file, ptr str words] int
+extern fn _exit [int result_code] int
+extern fn waitpid [int pid, ptr int status, int options] int
+extern fn kill [int pid, int signal] int
+extern fn getpid [] int
+extern fn getppid [] int
+extern fn prctl [int what, long a, long b, long c, long d] int
+extern fn nice [int step] int
+extern fn usleep [int micros] int
+extern fn signal [int number, ptr char action] ptr char
+extern fn clock_gettime [int clock, ptr int out] int
+extern fn ftruncate [int fd, long size] int
+extern fn utimensat [int dir, str path, ptr int times, int flags] int
+extern fn statx [int dirfd, str path, int flags, int mask, ptr int result] int
+extern fn sem_init [ptr int sem, int shared, int value] int
+extern fn sem_post [ptr int sem] int
+extern fn sem_trywait [ptr int sem] int
+extern fn sem_timedwait [ptr int sem, ptr int until] int
+extern fn __atomic_load_4 [ptr int address, int order] int
+extern fn __atomic_store_4 [ptr int address, int value, int order] int
+extern fn __atomic_fetch_add_4 [ptr int address, int step, int order] int
+extern fn __atomic_compare_exchange_4 [ptr int address, ptr int expected, int value, int good, int bad] int
+
+struct Box [
+    ptr int p
+]
+ptr Box box = null
+ptr int four = null
+
+fn ready [] int [
+    if [not box] [
+        box = sys.alloc 1
+        four = sys.alloc 80
+    ]
+    = 0
+]
+
+# The address this many bytes further. An offset can be negative.
+pub fn byte_at [ptr int base, int offset] ptr int [
+    ready []
+    box[0].p = base
+    ptr int w = box as ptr int
+    int old = w[0]
+    int top = 1 shl 31
+    w[0] = old add offset
+    w[1] = w[1] add [offset shr 31]
+    if [[w[0] bxor top] lt [old bxor top]] [ w[1] = w[1] add 1 ]
+    = box[0].p
+]
+
+# The address of base[index], also past two gigabytes.
+pub fn at [ptr int base, int index] ptr int [
+    ready []
+    box[0].p = base
+    ptr int w = box as ptr int
+    int old = w[0]
+    int top = 1 shl 31
+    w[0] = old add [index shl 2]
+    w[1] = w[1] add [index shr 30]
+    if [[w[0] bxor top] lt [old bxor top]] [ w[1] = w[1] add 1 ]
+    = box[0].p
+]
+
+fn real [ptr int p] ptr int [
+    if [not p] [ = null ]
+    ready []
+    box[0].p = p
+    ptr int w = box as ptr int
+    if [w[0] eq [0 sub 1] and w[1] eq [0 sub 1]] [ = null ]
+    = p
+]
+
+# Memory shared with every process forked later, filled with zeros. It only
+# costs what is written to. At most 536,869,888 words; null when there is none.
+pub fn memory [int words] ptr int [
+    # Rounded to whole pages. 16417 is shared, anonymous and not reserved.
+    int size = [words add 1023] div 1024 mul 4096
+    if [words gt 536868864] [ size = 2147479552 ]
+    = real [mmap null, size, 3, 16417, [0 sub 1], 0]
+]
+
+# Gives the pages of a piece of `memory` back to the computer. Both numbers
+# count words and are multiples of 1024. It reads as zeros afterwards.
+pub fn give_back [ptr int p, int words] int [
+    int step = 268435456
+    int at_word = 0
+    while [at_word lt words] [
+        int n = words sub at_word
+        if [n gt step] [ n = step ]
+        madvise [at p, at_word], [n mul 4], 9
+        at_word = at_word add n
+    ]
+    = 0
+]
+
+# Asks for large pages under a big block, which are quicker to get.
+pub fn in_large_pages [ptr int p, int words] int [
+    if [words lt 1048576] [ = 0 ]
+    ready []
+    box[0].p = p
+    ptr int w = box as ptr int
+    int skip = [2097152 sub [w[0] band 2097151]] band 2097151
+    int whole = [words sub [skip div 4]] div 524288
+    if [whole lt 1] [ = 0 ]
+    # Never more than two gigabytes here, so the number of bytes fits.
+    if [whole gt 1023] [ whole = 1023 ]
+    = madvise [byte_at p, skip], [whole mul 2097152], 14
+]
+
+# Large blocks of this process go back to the computer as soon as they are
+# freed, and are not kept for later.
+pub fn be_thrifty [] int [
+    mallopt [0 sub 3], 262144
+    = 0
+]
+# The same for whatever else is free.
+pub fn shake_out [] int [ = malloc_trim 0 ]
+
+# Is there a process with this number?
+pub fn alive [int pid] bool [ = pid gt 0 and [kill pid, 0] eq 0 ]
+
+# A file as memory. Reading past its present end is an error, but it may grow.
+pub fn map [int fd, int size, bool change] ptr int [
+    if [size le 0] [ = null ]
+    int how = 1
+    if [change] [ how = 3 ]
+    = real [mmap null, size, how, 1, fd, 0]
+]
+pub fn unmap [ptr int p, int size] int [ = munmap p, size ]
+
+pub fn load [ptr int p] int [ = __atomic_load_4 p, 5 ]
+pub fn store [ptr int p, int v] int [
+    __atomic_store_4 p, v, 5
+    = v
+]
+pub fn bump [ptr int p, int step] int [ = __atomic_fetch_add_4 p, step, 5 ]
+# Changes `old` to `new` unless another process was first.
+pub fn swap [ptr int p, int old, int new] bool [
+    ready []
+    four[0] = old
+    int ok = __atomic_compare_exchange_4 p, four, new, 5, 5
+    = [ok band 1] eq 1
+]
+
+# Milliseconds since some moment, the same in every process.
+pub fn now [] int [
+    ready []
+    clock_gettime 1, four
+    = [[four[0] mod 2000000] mul 1000] add [four[2] div 1000000]
+]
+pub fn rest [int micros] int [ = usleep micros ]
+
+pub fn me [] int [ = getpid [] ]
+
+# Semaphores of eight words in shared memory.
+pub fn bell [ptr int sem] int [ = sem_init sem, 1, 0 ]
+pub fn ring [ptr int sem] int [ = sem_post sem ]
+pub fn rang [ptr int sem] bool [ = [sem_trywait sem] eq 0 ]
+# Sleeps until it rings. False when the time was up first.
+pub fn listen [ptr int sem, int ms] bool [
+    ready []
+    clock_gettime 0, four
+    four[2] = four[2] add [[ms mod 1000] mul 1000000]
+    four[0] = four[0] add [ms div 1000]
+    if [four[2] ge 1000000000] [
+        four[2] = four[2] sub 1000000000
+        four[0] = four[0] add 1
+    ]
+    = [sem_timedwait sem, four] eq 0
+]
+
+# Files.
+
+# Facts from the last `look`: seconds and nanoseconds of the last change, size.
+pub int changed = 0
+pub int changed_more = 0
+pub float size = 0.0
+pub int size_low = 0
+pub int mode = 0
+
+fn unsigned [int x] float [
+    float f = x
+    if [x lt 0] [ f = f add 4294967296.0 ]
+    = f
+]
+fn facts [int failed] bool [
+    if [failed ne 0] [
+        size = 0.0
+        size_low = 0
+        changed = 0
+        changed_more = 0
+        mode = 0
+        = false
+    ]
+    mode = four[7] band 65535
+    size_low = four[10]
+    size = [unsigned four[10]] add [[unsigned four[11]] mul 4294967296.0]
+    changed = four[28]
+    changed_more = four[30]
+    = true
+]
+pub fn look [str path] bool [
+    ready []
+    = facts [statx [0 sub 100], path, 0, 2047, four]
+]
+pub fn look_open [int fd] bool [
+    ready []
+    = facts [statx fd, '', 4096, 2047, four]
+]
+# Marks a file as used now.
+pub fn touch [str path] int [ = utimensat [0 sub 100], path, null, 0 ]
+# Seconds of the calendar, to compare with `changed`.
+pub fn today [] int [
+    ready []
+    clock_gettime 0, four
+    = four[0]
+]
+pub fn is_file [] bool [ = [mode band 61440] eq 32768 ]
+pub fn is_folder [] bool [ = [mode band 61440] eq 16384 ]
+
+# Descriptors here never leak into started programs. -1 when it fails.
+pub fn open_read [str path] int [ = openat [0 sub 100], path, 524288, 0 ]
+pub fn open_write [str path] int [ = openat [0 sub 100], path, 524865, 384 ]
+pub fn open_both [str path] int [ = openat [0 sub 100], path, 524354, 384 ]
+pub fn shut [int fd] int [
+    if [fd ge 0] [ close fd ]
+    = 0
+]
+
+pub fn resize [int fd, int bytes] bool [ = [ftruncate fd, bytes] eq 0 ]
+
+# A lock on an open file. It goes away by itself when the last process that
+# has the file open ends, however it ends.
+pub fn lock [int fd] bool [ = [flock fd, 2] eq 0 ]
+pub fn try_lock [int fd] bool [ = [flock fd, 6] eq 0 ]
+pub fn unlock [int fd] int [ = flock fd, 8 ]
+pub fn is_locked [int fd] bool [
+    if [[flock fd, 5] ne 0] [ = true ]
+    flock fd, 8
+    = false
+]
+
+# Writes everything, waiting as long as it takes.
+pub fn write_all [int fd, ptr int from, int n] bool [
+    int done = 0
+    while [done lt n] [
+        int k = write fd, [byte_at from, done], [n sub done]
+        if [k le 0] [ = false ]
+        done = done add k
+    ]
+    = true
+]
+
+# Two connected descriptors: what is written to the second comes out of the
+# first.
+pub fn pipe [ptr int ends] bool [ = [pipe2 ends, 524288] eq 0 ]
+
+# Is there something to read, or has the other side closed?
+pub fn heard [int fd, int ms] bool [
+    ready []
+    four[0] = fd
+    four[1] = 1
+    = [poll four, 1, ms] gt 0
+]
+
+# Would it take something now?
+pub fn takes [int fd, int ms] bool [
+    ready []
+    four[0] = fd
+    four[1] = 4
+    = [poll four, 1, ms] gt 0
+]
+
+# Reads up to n bytes. Fewer when the other side ends or stays silent for
+# this many milliseconds; `silent` tells which.
+pub bool silent = false
+pub fn read_all [int fd, ptr int to, int n, int patience] int [
+    ready []
+    silent = false
+    int done = 0
+    while [done lt n] [
+        if [not [heard fd, patience]] [
+            silent = true
+            = done
+        ]
+        int k = read fd, [byte_at to, done], [n sub done]
+        if [k le 0] [ = done ]
+        done = done add k
+    ]
+    = done
+]
+
+# Programs. Collect the words with `begin` and `arg`, then `launch` or `run`.
+# No shell sees them, so any file name is safe.
+ptr str words = null
+int word_count = 0
+int word_room = 0
+# Lower priority for the next programs.
+pub int gentle = 0
+
+pub fn begin [str program] int [
+    int i = 0
+    while [i lt word_count] [
+        sys.free words[i]
+        i = i add 1
+    ]
+    word_count = 0
+    = arg program
+]
+pub fn arg [str word] int [
+    if [word_count add 2 gt word_room] [
+        word_room = word_room mul 2 add 64
+        if [words] [ words = sys.realloc words, word_room ]
+        else [ words = sys.alloc word_room ]
+    ]
+    words[word_count] = str.slice word, 0, [str.len word]
+    word_count = word_count add 1
+    words[word_count] = null
+    = 0
+]
+pub fn arg2 [str a, str b] int [
+    arg a
+    = arg b
+]
+pub fn arg_int [str a, int n] int [
+    str t = int.str n
+    arg a
+    arg t
+    sys.free t
+    = 0
+]
+
+# Starts the collected program and returns its process number. Pass -1 for a
+# descriptor that should lead nowhere. `keep` stays open in the program for as
+# long as it runs. The program ends when this process ends.
+pub fn launch [int input, int output, int errors, int keep, str folder] int [
+    int parent = getpid []
+    int none = openat [0 sub 100], '/dev/null', 524290, 0
+    if [input lt 0] [ input = none ]
+    if [output lt 0] [ output = none ]
+    if [errors lt 0] [ errors = none ]
+    int pid = fork []
+    if [pid eq 0] [
+        prctl 1, 9, 0, 0, 0
+        if [[getppid []] ne parent] [ _exit 1 ]
+        signal 13, null
+        if [folder] [ if [[chdir folder] ne 0] [ _exit 126 ] ]
+        dup2 input, 0
+        dup2 output, 1
+        dup2 errors, 2
+        int first = 3
+        if [keep ge 0] [
+            # A copy stays open in the new program, the original does not.
+            if [keep eq 3] [ keep = dup2 3, 4 ]
+            dup2 keep, 3
+            first = 4
+        ]
+        while [first lt 256] [
+            close first
+            first = first add 1
+        ]
+        if [gentle gt 0] [ nice gentle ]
+        execvp words[0], words
+        _exit 127
+    ]
+    shut none
+    = pid
+]
+
+ptr int outcome = null
+# Has this child ended? Then `result_code` is what it returned, or 128 and the signal.
+pub int result_code = 0
+fn tell [int r] bool [
+    if [r lt 0] [ result_code = 0 sub 1 ]
+    else [
+        if [[outcome[0] band 127] eq 0] [ result_code = [outcome[0] shr 8] band 255 ]
+        else [ result_code = 128 add [outcome[0] band 127] ]
+    ]
+    = true
+]
+pub fn ended [int pid] bool [
+    if [not outcome] [ outcome = sys.alloc 1 ]
+    int r = waitpid pid, outcome, 1
+    if [r eq 0] [ = false ]
+    = tell r
+]
+pub fn wait [int pid] int [
+    if [not outcome] [ outcome = sys.alloc 1 ]
+    tell [waitpid pid, outcome, 0]
+    = result_code
+]
+# Kills a child and waits for it.
+pub fn stop [int pid] int [
+    if [pid le 0] [ = 0 ]
+    kill pid, 9
+    = wait pid
+]
+pub fn hold [int pid] int [ = kill pid, 19 ]
+pub fn resume [int pid] int [ = kill pid, 18 ]
+pub fn hit [int pid] int [ = kill pid, 9 ]
+
+# Writing to a program that has ended then fails instead of ending us.
+pub fn ignore_broken_pipes [] int [
+    ready []
+    # The address 1 is the action that ignores a signal.
+    signal 13, [[byte_at null, 1] as ptr char]
+    = 0
+]
+
+fn text_of [bytes data, int n] str [
+    bytes part = bytes.slice data, 0, n
+    str text = bytes.to_str part
+    bytes.free part
+    = text
+]
+
+# A copy of this process that ends when this one does. 0 in the copy.
+pub fn split [] int [
+    int parent = getpid []
+    int pid = fork []
+    if [pid eq 0] [
+        prctl 1, 9, 0, 0, 0
+        if [[getppid []] ne parent] [ _exit 1 ]
+    ]
+    = pid
+]
+# A copy that stays when this process is killed, to tidy up after it. 0 in the
+# copy, which gets there only once this process is gone; `stop` it when there is
+# nothing left to tidy.
+pub fn outlive [] int [
+    int parent = getpid []
+    ready []
+    int pid = fork []
+    if [pid ne 0] [ = pid ]
+    # What ends a program from the keyboard reaches all of its processes.
+    ptr char ignored = [byte_at null, 1] as ptr char
+    signal 1, ignored
+    signal 2, ignored
+    signal 3, ignored
+    signal 15, ignored
+    int fd = 0
+    while [fd lt 256] [
+        close fd
+        fd = fd add 1
+    ]
+    while [[getppid []] eq parent] [ usleep 100000 ]
+    # Its other processes end with it, and need a moment.
+    usleep 200000
+    = 0
+]
+pub fn leave [int with] int [ = _exit with ]
+pub fn calm_down [int step] int [ = nice step ]
+# Waits for any child to end and returns its number, or -1 without children.
+pub fn any_ended [] int [
+    if [not outcome] [ outcome = sys.alloc 1 ]
+    int r = waitpid [0 sub 1], outcome, 0
+    tell r
+    = r
+]
+
+# Runs the collected program and keeps what it prints. False when it could not
+# be started, failed or took longer than `patience` milliseconds.
+pub str said = null
+pub str complaint = null
+pub bool too_slow = false
+pub fn run [int patience, int most] bool [
+    ptr int ends = sys.alloc 4
+    if [[pipe2 ends, 524288] ne 0] [ = false ]
+    if [[pipe2 [at ends, 2], 524288] ne 0] [ = false ]
+    int pid = launch [0 sub 1], ends[1], ends[3], [0 sub 1], null
+    shut ends[1]
+    shut ends[3]
+    bytes a = bytes.alloc most
+    bytes b = bytes.alloc 4096
+    ptr int list = sys.alloc 4
+    int an = 0
+    int bn = 0
+    int until = [now []] add patience
+    bool open_a = true
+    bool open_b = true
+    too_slow = false
+    while [open_a or open_b] [
+        int left = until sub [now []]
+        if [left le 0] [
+            too_slow = true
+            break
+        ]
+        list[0] = ends[0]
+        if [not open_a] [ list[0] = 0 sub 1 ]
+        list[1] = 1
+        list[2] = ends[2]
+        if [not open_b] [ list[2] = 0 sub 1 ]
+        list[3] = 1
+        poll list, 2, left
+        if [[list[1] shr 16] ne 0] [
+            int room = most sub an
+            int k = 0
+            if [room gt 0] [ k = read ends[0], [byte_at [[bytes.ptr a] as ptr int], an], room ]
+            if [k gt 0] [ an = an add k ]
+            else [ open_a = false ]
+        ]
+        if [[list[3] shr 16] ne 0] [
+            # Only the start and the end of a long complaint are kept.
+            if [bn ge 4096] [ bn = 2048 ]
+            int k = read ends[2], [byte_at [[bytes.ptr b] as ptr int], bn], [4096 sub bn]
+            if [k gt 0] [ bn = bn add k ]
+            else [ open_b = false ]
+        ]
+    ]
+    shut ends[0]
+    shut ends[2]
+    if [pid gt 0] [
+        if [too_slow] [ stop pid ]
+        else [ wait pid ]
+    ] else [ result_code = 127 ]
+    if [said] [ sys.free said ]
+    if [complaint] [ sys.free complaint ]
+    said = text_of a, an
+    complaint = text_of b, bn
+    bytes.free a
+    bytes.free b
+    sys.free list
+    sys.free ends
+    = result_code eq 0 and not too_slow
+]
+pub fn living [int pid] bool [ = [kill pid, 0] eq 0 ]

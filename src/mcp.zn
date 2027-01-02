@@ -1,0 +1,523 @@
+# `galva mcp`: lets Claude and other assistants work in Galva. It speaks the
+# Model Context Protocol over standard input and output, one JSON message a
+# line, both the way with a greeting (until 2025-11-25) and the way without
+# (from 2026-07-28 on).
+#
+# When a window of Galva is open the tools work in there, see guest.zn.
+# Otherwise they work on a project in this process.
+use './json.zn' as json
+use './model.zn' as m
+use './session.zn' as s
+use './shared.zn' as sh
+use './wire.zn' as wire
+use './tools.zn' as tools
+use './hands.zn' as hands
+use './catalog.zn' as cat
+
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+
+str versions = '2026-07-28,2025-11-25,2025-06-18,2025-03-26,2024-11-05'
+
+# The project named on the command line, or ''.
+str project = ''
+str caller = 'An assistant'
+int input = 0
+# The connection to a window, or -1.
+int window = 0
+
+# The call that is being worked on. `id` is as it was sent.
+bool pending = false
+bool there = false
+bool modern = false
+str id = ''
+str token = ''
+
+# Calls that came while another one is being worked on.
+int most = 64
+ptr str queue = null
+int queued = 0
+
+fn send [] int [
+    str text = json.finish []
+    str whole = str.concat text, '
+'
+    sh.write_all 1, [whole as ptr int], [str.len whole]
+    sys.free text
+    sys.free whole
+    = 0
+]
+
+fn piece [int node] str [
+    bytes part = bytes.slice wire.line, [json.start_of node], [json.end_of node]
+    str text = bytes.to_str part
+    bytes.free part
+    = text
+]
+
+fn begin_answer [str to] int [
+    json.start []
+    json.object ''
+    json.text 'jsonrpc', '2.0'
+    = json.insert 'id', to
+]
+fn sorry [str to, int code, str why] int [
+    begin_answer to
+    json.object 'error'
+    json.whole 'code', code
+    json.text 'message', why
+    json.end []
+    json.end []
+    = send []
+]
+
+fn who_we_are [str name] int [
+    json.object name
+    json.text 'name', 'galva'
+    json.text 'title', 'Galva'
+    json.text 'version', '0.14.0'
+    = json.end []
+]
+fn what_we_can [] int [
+    json.object 'capabilities'
+    json.object 'tools'
+    json.end []
+    = json.end []
+]
+# What results without a greeting need as well.
+fn complete [bool lasting] int [
+    json.text 'resultType', 'complete'
+    json.object '_meta'
+    who_we_are 'io.modelcontextprotocol/serverInfo'
+    json.end []
+    if [lasting] [
+        json.whole 'ttlMs', 3600000
+        json.text 'cacheScope', 'public'
+    ]
+    = 0
+]
+
+fn supported [str version] bool [
+    int i = 0
+    while [i lt 5] [
+        str one = cat.item versions, i
+        bool same = str.eq one, version
+        sys.free one
+        if [same] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+fn know_caller [int info] int [
+    str name = json.words [json.get info, 'title']
+    if [[str.len name] eq 0] [ name = json.words [json.get info, 'name'] ]
+    if [[str.len name] gt 0 and [str.len name] lt 60] [ caller = m.own name ]
+    = 0
+]
+
+fn greet [str to, int params] int [
+    know_caller [json.get params, 'clientInfo']
+    # The newest one that begins with a greeting.
+    str version = json.words [json.get params, 'protocolVersion']
+    if [not supported version or str.eq version, '2026-07-28'] [ version = '2025-11-25' ]
+    begin_answer to
+    json.object 'result'
+    json.text 'protocolVersion', version
+    what_we_can []
+    who_we_are 'serverInfo'
+    json.text 'instructions', tools.guide
+    json.end []
+    json.end []
+    = send []
+]
+
+fn discover [str to] int [
+    begin_answer to
+    json.object 'result'
+    complete true
+    json.list 'supportedVersions'
+    int i = 0
+    while [i lt 5] [
+        str one = cat.item versions, i
+        json.text '', one
+        sys.free one
+        i = i add 1
+    ]
+    json.end []
+    what_we_can []
+    json.text 'instructions', tools.guide
+    json.end []
+    json.end []
+    = send []
+]
+
+fn list_tools [str to, bool new_way] int [
+    begin_answer to
+    json.object 'result'
+    if [new_way] [ complete true ]
+    json.list 'tools'
+    int i = 0
+    while [i lt tools.count] [
+        json.insert '', tools.about i
+        i = i add 1
+    ]
+    json.end []
+    json.end []
+    json.end []
+    = send []
+]
+
+# --- Where the tools work
+
+# Is the project of this window the one we are meant to work on?
+fn is_ours [int r] bool [
+    if [[str.len project] eq 0] [ = true ]
+    if [not wire.say r, '{"name":"get_project"}'] [ = false ]
+    if [not wire.take r, 3000] [ = false ]
+    int top = json.parse_bytes wire.line, wire.line_len
+    int said = json.get [json.item [json.get top, 'content'], 0], 'text'
+    top = json.parse [m.own [json.words said]]
+    = str.eq [json.words [json.get top, 'file']], project
+]
+fn find_window [] int [
+    if [window ge 0] [
+        if [not wire.gone window] [ = 0 ]
+        wire.shut window
+        window = 0 sub 1
+    ]
+    # Work that began here goes on here.
+    if [s.changed []] [ = 0 ]
+    if [[str.len project] eq 0 and s.has_comp []] [ = 0 ]
+    int i = 0
+    while [i lt wire.places and window lt 0] [
+        int r = wire.call_window i
+        i = i add 1
+        if [r lt 0] [ continue ]
+        if [not is_ours r] [
+            wire.shut r
+            continue
+        ]
+        json.start []
+        json.object ''
+        json.text 'hello', caller
+        json.end []
+        str hello = json.finish []
+        if [wire.say r, hello] [ window = r ]
+        else [ wire.shut r ]
+        sys.free hello
+    ]
+    = 0
+]
+
+# --- Calls
+
+fn end_call [] int [
+    pending = false
+    sys.free id
+    if [[str.len token] gt 0] [ sys.free token ]
+    token = ''
+    = 0
+]
+# `result` is the object with the content.
+fn deliver [str result] int [
+    begin_answer id
+    if [modern] [
+        # Ours first, then the rest of what is there.
+        json.object 'result'
+        complete false
+        str rest = str.slice result, 1, [str.len result]
+        json.put 44
+        json.raw rest
+        json.put 125
+        sys.free rest
+    ] else [
+        json.insert 'result', result
+        json.end []
+    ]
+    send []
+    = end_call []
+]
+fn give_up [str why] int [
+    json.start []
+    json.object ''
+    json.list 'content'
+    json.object ''
+    json.text 'type', 'text'
+    json.text 'text', why
+    json.end []
+    json.end []
+    json.flag 'isError', true
+    json.end []
+    str text = json.finish []
+    deliver text
+    sys.free text
+    = 0
+]
+
+fn tell_progress [int done, int all] int [
+    if [[str.len token] eq 0] [ = 0 ]
+    json.start []
+    json.object ''
+    json.text 'jsonrpc', '2.0'
+    json.text 'method', 'notifications/progress'
+    json.object 'params'
+    json.insert 'progressToken', token
+    json.whole 'progress', done
+    json.whole 'total', all
+    json.end []
+    json.end []
+    = send []
+]
+
+# Begins a call. `wire.line` holds it, and is parsed.
+fn begin_call [str to, int params, bool new_way] int [
+    str name = json.words [json.get params, 'name']
+    if [not tools.known name] [
+        str why = str.concat 'Unknown tool: ', name
+        sorry to, [0 sub 32602], why
+        sys.free why
+        = 0
+    ]
+    pending = true
+    modern = new_way
+    id = m.own to
+    int mark = json.get [json.get params, '_meta'], 'progressToken'
+    if [mark ge 0] [ token = piece mark ]
+    if [new_way] [ know_caller [json.get [json.get params, '_meta'], 'io.modelcontextprotocol/clientInfo'] ]
+    # Asking windows reads other JSON, so keep what is needed.
+    str args = null
+    if [json.kind [json.get params, 'arguments'] eq json.k_object] [ args = piece [json.get params, 'arguments'] ]
+    else [ args = m.own '{}' ]
+    str tool = m.own name
+    find_window []
+    there = window ge 0
+    told = 0
+    if [there] [
+        json.start []
+        json.object ''
+        json.text 'name', tool
+        json.insert 'arguments', args
+        json.end []
+        str call = json.finish []
+        if [not wire.say window, call] [ lost_window [] ]
+        sys.free call
+    ] else [
+        hands.window = false
+        if [hands.call tool, [json.parse args]] [ finish_here [] ]
+    ]
+    sys.free tool
+    sys.free args
+    = 0
+]
+fn finish_here [] int [
+    str text = hands.result []
+    deliver text
+    sys.free text
+    = 0
+]
+fn lost_window [] int [
+    wire.shut window
+    window = 0 sub 1
+    = give_up 'The window of Galva was closed while it worked on this. Look at the project again before you go on.'
+]
+
+int told = 0
+int told_at = 0
+# Looks how far the call is.
+fn go_on [] int [
+    if [there] [
+        if [wire.take window, 5] [
+            int top = json.parse_bytes wire.line, wire.line_len
+            if [json.get top, 'progress' ge 0] [ = tell_progress [[json.number [json.get top, 'progress']] as int], [[json.number [json.get top, 'total']] as int] ]
+            bytes copy = bytes.slice wire.line, 0, wire.line_len
+            str text = bytes.to_str copy
+            bytes.free copy
+            deliver text
+            sys.free text
+            = 0
+        ]
+        if [wire.over window] [ = lost_window [] ]
+        = 0
+    ]
+    if [hands.ready []] [ = finish_here [] ]
+    int now = s.ticks []
+    if [hands.progress [] gt told and [now sub told_at gt 400 or now lt told_at]] [
+        told = hands.progress []
+        told_at = now
+        tell_progress told, [hands.progress_all []]
+    ]
+    = sh.rest 3000
+]
+
+fn cancel [] int [
+    if [there] [
+        # Hanging up tells the window.
+        wire.shut window
+        window = 0 sub 1
+    ] else [ hands.drop [] ]
+    = end_call []
+]
+
+# --- Messages
+
+# One message in `wire.line`. False when it has to wait.
+fn hear [] int [
+    int top = json.parse_bytes wire.line, wire.line_len
+    if [top lt 0] [ = sorry 'null', [0 sub 32700], 'This is not JSON.' ]
+    str method = json.words [json.get top, 'method']
+    int to_node = json.get top, 'id'
+    int params = json.get top, 'params'
+    if [[str.len method] eq 0] [
+        # An answer to something; we never ask.
+        if [json.kind [json.get top, 'result'] ne json.k_none or json.kind [json.get top, 'error'] ne json.k_none] [ = 0 ]
+        = sorry 'null', [0 sub 32600], 'This is not a request.'
+    ]
+    if [to_node lt 0] [
+        if [str.eq method, 'notifications/cancelled'] [
+            int which = json.get params, 'requestId'
+            if [which ge 0] [
+                str it = piece which
+                if [pending] [ if [str.eq it, id] [ cancel [] ] ]
+                forget it
+                sys.free it
+            ]
+        ]
+        = 0
+    ]
+    str to = piece to_node
+    answer to, method, params
+    sys.free to
+    = 0
+]
+fn answer [str to, str method, int params] int [
+    if [str.eq method, 'initialize'] [ = greet to, params ]
+    if [str.eq method, 'ping'] [
+        begin_answer to
+        json.object 'result'
+        json.end []
+        json.end []
+        = send []
+    ]
+    str version = json.words [json.get [json.get params, '_meta'], 'io.modelcontextprotocol/protocolVersion']
+    bool new_way = [str.len version] gt 0
+    if [new_way] [
+        if [not supported version] [
+            begin_answer to
+            json.object 'error'
+            json.whole 'code', [0 sub 32022]
+            json.text 'message', 'Unsupported protocol version'
+            json.object 'data'
+            json.list 'supported'
+            int i = 0
+            while [i lt 5] [
+                str one = cat.item versions, i
+                json.text '', one
+                sys.free one
+                i = i add 1
+            ]
+            json.end []
+            json.text 'requested', version
+            json.end []
+            json.end []
+            json.end []
+            = send []
+        ]
+    ]
+    if [str.eq method, 'server/discover'] [ = discover to ]
+    if [str.eq method, 'tools/list'] [ = list_tools to, new_way ]
+    if [str.eq method, 'tools/call'] [
+        if [not pending] [ = begin_call to, params, new_way ]
+        if [queued ge most] [ = sorry to, [0 sub 32603], 'Too many calls at once.' ]
+        bytes copy = bytes.slice wire.line, 0, wire.line_len
+        queue[queued] = bytes.to_str copy
+        bytes.free copy
+        queued = queued add 1
+        = 0
+    ]
+    str why = str.concat 'There is no method ', method
+    sorry to, [0 sub 32601], why
+    sys.free why
+    = 0
+]
+
+fn drop_queued [int i] int [
+    sys.free queue[i]
+    queued = queued sub 1
+    while [i lt queued] [
+        queue[i] = queue[i add 1]
+        i = i add 1
+    ]
+    = 0
+]
+# Takes a cancelled call out of the queue.
+fn forget [str it] int [
+    int i = 0
+    while [i lt queued] [
+        load_line queue[i]
+        int top = json.parse_bytes wire.line, wire.line_len
+        str other = piece [json.get top, 'id']
+        bool same = str.eq other, it
+        sys.free other
+        if [same] [ drop_queued i ]
+        else [ i = i add 1 ]
+    ]
+    = 0
+]
+fn load_line [str text] int [
+    if [wire.line] [ bytes.free wire.line ]
+    wire.line_len = str.len text
+    wire.line = bytes.alloc [wire.line_len add 1]
+    memcpy [[bytes.ptr wire.line] as ptr int], [text as ptr int], wire.line_len
+    = 0
+]
+
+# Until the other side hangs up.
+pub fn serve [str file] int [
+    sh.ignore_broken_pipes []
+    window = 0 sub 1
+    queue = sys.alloc most
+    s.new_project []
+    if [file] [
+        project = whole_path file
+        hands.meant = project
+        if [fs.exists project] [
+            if [not [s.open_file project]] [
+                tell s.notice
+                = 1
+            ]
+        ]
+    ]
+    input = wire.open 0
+    while [true] [
+        if [pending] [ go_on [] ]
+        if [not pending and queued gt 0] [
+            load_line queue[0]
+            drop_queued 0
+            hear []
+            continue
+        ]
+        int ms = 1000
+        if [pending] [ ms = 0 ]
+        if [wire.take input, ms] [ hear [] ]
+        # What was asked for last is still finished.
+        if [wire.over input and not pending and queued eq 0] [ break ]
+    ]
+    hands.drop []
+    if [window ge 0] [ wire.shut window ]
+    = 0
+]
+
+# For whoever reads the log; standard output belongs to the protocol.
+fn tell [str why] int [
+    str whole = str.concat why, '
+'
+    sh.write_all 2, [whole as ptr int], [str.len whole]
+    sys.free whole
+    = 0
+]
+
+fn whole_path [str file] str [
+    if [str.at file, 0 eq 47] [ = m.own file ]
+    str here = fs.cwd []
+    = path.join here, file
+]

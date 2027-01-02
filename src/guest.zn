@@ -1,0 +1,136 @@
+# Lets `galva mcp` work in this window. It sends one line for every call,
+#   {"name": "add_layer", "arguments": {...}}
+# and gets lines back that say how far it is, {"progress": 3, "total": 90}, and
+# at last the result.
+use './json.zn' as json
+use './model.zn' as m
+use './session.zn' as s
+use './wire.zn' as wire
+use './hands.zn' as hands
+
+arr int 4 callers = [0, 0, 0, 0]
+int caller_count = 0
+# Whose call is being worked on, or -1.
+int current = 0
+bool begun = false
+int told = 0
+int told_at = 0
+
+# Is somebody there, or may somebody come soon?
+pub fn here [] bool [ = caller_count gt 0 ]
+pub fn at_work [] bool [ = begun and current ge 0 ]
+pub str who = ''
+
+fn leave [int i] int [
+    if [at_work [] and current eq callers[i]] [
+        hands.drop []
+        current = 0 sub 1
+    ]
+    wire.shut callers[i]
+    caller_count = caller_count sub 1
+    callers[i] = callers[caller_count]
+    = 0
+]
+
+fn finish [] int [
+    str text = hands.result []
+    wire.say current, text
+    sys.free text
+    current = 0 sub 1
+    = 0
+]
+
+fn hear [int r] bool [
+    int top = json.parse_bytes wire.line, wire.line_len
+    str hello = json.words [json.get top, 'hello']
+    if [[str.len hello] gt 0] [
+        if [[str.len who] gt 0] [ sys.free who ]
+        who = m.own hello
+        str words = str.concat who, ' can work in this window now'
+        s.say words, false
+        sys.free words
+        = true
+    ]
+    str name = json.words [json.get top, 'name']
+    current = r
+    told = 0
+    told_at = s.ticks []
+    if [hands.call name, [json.get top, 'arguments']] [ finish [] ]
+    = true
+]
+
+# Every tick. True when there is something new to draw. `free` is false while
+# the person holds something with the mouse: calls wait until it is let go.
+pub fn tick [bool free] bool [
+    if [not begun] [
+        begun = true
+        current = 0 sub 1
+        hands.window = true
+    ]
+    if [not s.guests] [
+        while [caller_count gt 0] [ leave 0 ]
+        wire.stop_listening []
+        = false
+    ]
+    if [not [wire.listening []]] [
+        if [tried] [ = false ]
+        tried = true
+        if [not [wire.listen_here []]] [ = false ]
+    ]
+    tried = false
+    if [caller_count lt 4] [
+        int r = wire.visitor []
+        if [r ge 0] [
+            callers[caller_count] = r
+            caller_count = caller_count add 1
+        ]
+    ]
+    bool draw = false
+    if [current ge 0] [
+        if [not free] [ = false ]
+        if [hands.ready []] [
+            finish []
+            = true
+        ]
+        int now = s.ticks []
+        if [hands.progress [] ne told and [now sub told_at gt 400 or now lt told_at]] [
+            told = hands.progress []
+            told_at = now
+            json.start []
+            json.object ''
+            json.whole 'progress', told
+            json.whole 'total', [hands.progress_all []]
+            json.end []
+            str text = json.finish []
+            wire.say current, text
+            sys.free text
+            draw = true
+        ]
+        # Hanging up is how a call is given up.
+        int c = 0
+        while [c lt caller_count] [
+            if [callers[c] eq current] [
+                if [wire.gone current] [
+                    leave c
+                    = true
+                ]
+            ]
+            c = c add 1
+        ]
+        = draw
+    ]
+    int i = 0
+    while [i lt caller_count and current lt 0] [
+        if [not free] [ = draw ]
+        if [wire.take callers[i], 0] [ draw = hear callers[i] ]
+        if [wire.over callers[i]] [ leave i ]
+        else [ i = i add 1 ]
+    ]
+    = draw
+]
+bool tried = false
+
+pub fn stop [] int [
+    while [caller_count gt 0] [ leave 0 ]
+    = wire.stop_listening []
+]

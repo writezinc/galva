@@ -1,0 +1,2274 @@
+# Pictures, video and sound from files, read by ffmpeg.
+#
+# What ffmpeg decodes goes into a cache folder, one folder for each version of
+# a file, and every process maps the same files into memory. So a video is
+# decoded once for all render workers, and a second visit costs nothing.
+#
+#   ~/.cache/galva/<version>/info       what ffprobe said
+#                           /image      a picture, ready for pix
+#                           /image-<k>  the same, halved k times
+#                           /sound      48 kHz stereo
+#                           /v<div>/<n> frame n of a video at 1/div of its size
+#
+# A picture from here can be smaller than the asset says. Compare
+# `pix.imgs[i].w` with `assets[a].w` to get its scale.
+use './model.zn' as m
+use './pix.zn' as pix
+use './shared.zn' as sh
+use './warp.zn' as warp
+extern fn getenv [str name] str
+extern fn mkdir [str path, int mode] int
+extern fn rename [str source, str destination] int
+extern fn unlink [str path] int
+extern fn symlink [str target, str path] int
+extern fn sqrt [float x] float
+extern fn fopen [str path, str mode] ptr char
+extern fn fclose [ptr char file] int
+extern fn fread [ptr char destination, long size, long count, ptr char file] long
+extern fn realpath [str path, ptr char room] str
+extern fn statvfs [str path, ptr int data] int
+extern fn glob [str pattern, int flags, ptr char bad, ptr Found out] int
+extern fn globfree [ptr Found out] int
+
+# What `probe` found.
+pub int kind = 0
+pub int w = 0
+pub int h = 0
+pub float fps = 0.0
+pub int frames = 0
+pub bool sound = false
+pub str problem = ''
+
+# Set by whoever may want to stop a long wait: not zero means give up.
+pub ptr int halt = null
+# Counts up while something is being waited for, to show we are alive.
+pub ptr int heart = null
+# Wait for sound until it is there. The editor does not.
+pub bool patient = true
+
+struct File [
+    str path
+    # Where its cache is and the name ffmpeg gets.
+    str folder
+    str source
+    int seen
+    bool there
+    int changed
+    int changed_more
+    float size
+    # What ffprobe said.
+    bool known
+    str bad
+    int kind
+    int w
+    int h
+    int rate
+    int rate_div
+    int frames
+    int stream
+    int voice
+    bool alpha
+    bool deep
+    bool planar
+    bool yuv
+    bool full
+    int matrix
+    # Which special decoder to ask for: 8 or 9 for VP8 and VP9 with alpha.
+    int vp
+    bool mono
+    # The picture, when it has been loaded.
+    int slot
+    int mapped
+    # The sound: how much is decoded so far, and its peaks.
+    ptr int voices
+    int voice_count
+    bool voice_done
+    int voice_tries
+    ptr int peaks
+    int peak_count
+    int peak_room
+    # Smaller versions of the picture that are open, by how often it was halved.
+    arr int 10 small
+]
+struct Found [
+    int count
+    int count_high
+    ptr str paths
+    arr int 20 rest
+]
+ptr File records = null
+int file_count = 0
+int file_room = 0
+
+fn fail [str why] bool [
+    problem = why
+    = false
+]
+
+fn join [str a, str b, str c] str [
+    str first = str.concat a, b
+    str all = str.concat first, c
+    sys.free first
+    = all
+]
+
+# The same, but frees the first text.
+fn onto [str a, str b] str [
+    str all = str.concat a, b
+    sys.free a
+    = all
+]
+fn onto_int [str a, int n] str [
+    str t = int.str n
+    str all = str.concat a, t
+    sys.free t
+    sys.free a
+    = all
+]
+
+fn contains [str s, str part] bool [
+    int n = str.len s
+    int k = str.len part
+    int i = 0
+    while [i add k le n] [
+        int j = 0
+        while [j lt k] [
+            if [[str.at s, [i add j]] ne [str.at part, j]] [ break ]
+            j = j add 1
+        ]
+        if [j eq k] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+fn ends_with [str s, str part] bool [
+    int n = str.len s
+    int k = str.len part
+    if [k gt n] [ = false ]
+    str tail = str.slice s, [n sub k], n
+    bool same = str.eq tail, part
+    sys.free tail
+    = same
+]
+
+fn number [str s] int [
+    int i = 0
+    int n = str.len s
+    int v = 0
+    bool minus = false
+    if [n gt 0] [ if [[str.at s, 0] eq 45] [
+        minus = true
+        i = 1
+    ] ]
+    while [i lt n] [
+        int c = str.at s, i
+        if [c lt 48 or c gt 57 or v gt 200000000] [ break ]
+        v = v mul 10 add [c sub 48]
+        i = i add 1
+    ]
+    if [minus] [ = 0 sub v ]
+    = v
+]
+
+fn real [str s] float [
+    int i = 0
+    int n = str.len s
+    float v = 0.0
+    float unit = 0.0
+    while [i lt n] [
+        int c = str.at s, i
+        if [c eq 46] [ unit = 1.0 ]
+        else [
+            if [c lt 48 or c gt 57] [ break ]
+            v = v mul 10.0 add [c sub 48]
+            unit = unit mul 10.0
+        ]
+        i = i add 1
+    ]
+    if [unit gt 0.0] [ v = v div unit ]
+    = v
+]
+
+fn beat [] int [
+    if [heart] [ sh.bump heart, 1 ]
+    = 0
+]
+pub fn halted [] bool [
+    if [halt] [ = [sh.load halt] ne 0 ]
+    = false
+]
+
+# The cache folder.
+
+str root = null
+
+fn usable [str folder] bool [
+    mkdir folder, 448
+    str mark = str.concat folder, '/lock'
+    int fd = sh.open_both mark
+    sys.free mark
+    if [fd lt 0] [ = false ]
+    sh.shut fd
+    = true
+]
+
+pub fn cache_folder [] str [
+    if [root] [ = root ]
+    str base = getenv 'XDG_CACHE_HOME'
+    if [base] [ if [str.starts base, '/'] [
+        mkdir base, 448
+        root = str.concat base, '/galva'
+        if [usable root] [ = root ]
+        sys.free root
+    ] ]
+    base = getenv 'HOME'
+    if [base] [
+        str cache = str.concat base, '/.cache'
+        mkdir cache, 448
+        root = str.concat cache, '/galva'
+        sys.free cache
+        if [usable root] [ = root ]
+        sys.free root
+    ]
+    root = '/tmp/galva-cache'
+    usable root
+    = root
+]
+
+str hex = '0123456789abcdef'
+
+# Sixteen letters that stand for this version of a file.
+fn version_name [str path, int a, int b, int c] str [
+    int x = 1540483477 bxor a
+    int y = 668265261 bxor b
+    int i = 0
+    int n = str.len path
+    while [i lt [n add 3]] [
+        int v = c
+        if [i lt n] [ v = str.at path, i ]
+        x = [x bxor v] mul 16777619
+        y = [y add v] mul 1540483477
+        y = y bxor [[y shr 15] band 131071]
+        i = i add 1
+    ]
+    x = x bxor [[x shr 13] band 524287]
+    x = x mul 1540483477
+    x = x bxor [[x shr 15] band 131071]
+    bytes out = bytes.alloc 16
+    i = 0
+    while [i lt 8] [
+        bytes.set out, i, [str.at hex, [[x shr [i mul 4]] band 15]]
+        bytes.set out, [i add 8], [str.at hex, [[y shr [i mul 4]] band 15]]
+        i = i add 1
+    ]
+    str s = bytes.to_str out
+    bytes.free out
+    = s
+]
+
+fn close_image [int f] int [
+    int i = records[f].slot
+    if [i lt 0] [ = 0 ]
+    sh.unmap pix.imgs[i].d, records[f].mapped
+    pix.hand_back i
+    records[f].slot = 0 sub 1
+    = 0
+]
+fn close_small [int f, int k] int [
+    int i = records[f].small[k]
+    if [i lt 0] [ = 0 ]
+    sh.unmap pix.imgs[i].d, [pix.imgs[i].w mul pix.imgs[i].h mul 16]
+    pix.hand_back i
+    records[f].small[k] = 0 sub 1
+    = 0
+]
+
+fn forget [int f] int [
+    close_image f
+    int k = 1
+    while [k lt 10] [
+        close_small f, k
+        k = k add 1
+    ]
+    if [records[f].voices] [ sh.unmap records[f].voices, sound_map ]
+    records[f].voices = null
+    records[f].voice_count = 0
+    records[f].voice_done = false
+    records[f].voice_tries = 0
+    if [records[f].peaks] [ sys.free records[f].peaks ]
+    records[f].peaks = null
+    records[f].peak_count = 0
+    records[f].peak_room = 0
+    forget_video f
+    if [records[f].folder] [ sys.free records[f].folder ]
+    if [records[f].source] [ sys.free records[f].source ]
+    records[f].folder = null
+    records[f].source = null
+    records[f].known = false
+    records[f].bad = null
+    = 0
+]
+
+fn special [int c] bool [ = c eq 37 or c eq 42 or c eq 63 or c eq 91 or c eq 123 or c eq 92 ]
+
+# ffmpeg gives some letters in a name a meaning of their own. Such a file is
+# reached through a link in its cache folder.
+fn source_of [int f] str [
+    # Decoders run in another folder.
+    str path = realpath records[f].path, null
+    if [not path] [ path = str.concat records[f].path, '' ]
+    int i = 0
+    int n = str.len path
+    bool odd = false
+    int dot = n
+    while [i lt n] [
+        int c = str.at path, i
+        if [special c] [ odd = true ]
+        if [c eq 46] [ dot = i ]
+        if [c eq 47] [ dot = n ]
+        i = i add 1
+    ]
+    if [not odd] [
+        str plain = str.concat 'file:', path
+        sys.free path
+        = plain
+    ]
+    if [n sub dot gt 6] [ dot = n ]
+    i = dot
+    while [i lt n] [
+        if [special [str.at path, i]] [ dot = n ]
+        i = i add 1
+    ]
+    str end = str.slice path, dot, n
+    str link_name = join records[f].folder, '/source', end
+    symlink path, link_name
+    str all = str.concat 'file:', link_name
+    sys.free path
+    sys.free link_name
+    sys.free end
+    = all
+]
+
+# The record of a path. Looks at the disk at most once a second.
+fn file_of [str path] int [
+    int f = 0
+    while [f lt file_count] [
+        if [str.eq records[f].path, path] [ break ]
+        f = f add 1
+    ]
+    int t = sh.now []
+    bool new = f eq file_count
+    if [new] [
+        if [file_count eq file_room] [
+            file_room = file_room mul 2 add 32
+            if [records] [ records = sys.realloc records, file_room ]
+            else [ records = sys.alloc file_room ]
+        ]
+        file_count = file_count add 1
+        str own = str.slice path, 0, [str.len path]
+        int none = 0 sub 1
+        records[f] = File [own, null, null, t, false, 0, 0, 0.0, false, null, 0, 0, 0, 0, 1, 0, none, none, false, false, false, false, false, 601, 0, false, none, 0, null, 0, false, 0, null, 0, 0, [none, none, none, none, none, none, none, none, none, none]]
+    ] else [
+        int age = t sub records[f].seen
+        if [age ge 0 and age lt 1000] [ = f ]
+    ]
+    records[f].seen = t
+    bool there = sh.look path
+    if [there] [ there = sh.is_file [] ]
+    if [not new and there eq records[f].there] [
+        if [not there] [ = f ]
+        if [sh.size eq records[f].size and sh.changed eq records[f].changed and sh.changed_more eq records[f].changed_more] [ = f ]
+    ]
+    if [not new] [ forget f ]
+    records[f].there = there
+    if [not there] [ = f ]
+    records[f].size = sh.size
+    records[f].changed = sh.changed
+    records[f].changed_more = sh.changed_more
+    str name = version_name path, sh.changed, sh.changed_more, sh.size_low
+    records[f].folder = join [cache_folder []], '/', name
+    sys.free name
+    mkdir records[f].folder, 448
+    records[f].source = source_of f
+    = f
+]
+
+# Asking ffprobe.
+
+# Which value a line `key=value` holds, or null. The caller frees it.
+fn value_of [str line, str key] str [
+    if [not [str.starts line, key]] [ = null ]
+    int k = str.len key
+    if [[str.len line] le k] [ = null ]
+    if [[str.at line, k] ne 61] [ = null ]
+    = str.slice line, [k add 1], [str.len line]
+]
+fn has [str line, str key, str value] bool [
+    str v = value_of line, key
+    if [not v] [ = false ]
+    bool same = str.eq v, value
+    sys.free v
+    = same
+]
+fn read_number [str line, str key, int old] int [
+    str v = value_of line, key
+    if [not v] [ = old ]
+    int n = number v
+    sys.free v
+    = n
+]
+fn read_real [str line, str key, float old] float [
+    str v = value_of line, key
+    if [not v] [ = old ]
+    float n = real v
+    sys.free v
+    = n
+]
+
+# Two numbers in one text, like 30000/1001 or 16:9.
+int above = 0
+int below = 0
+fn read_ratio [str line, str key] bool [
+    str v = value_of line, key
+    if [not v] [ = false ]
+    int i = 0
+    int n = str.len v
+    while [i lt n] [
+        int c = str.at v, i
+        if [c eq 47 or c eq 58] [ break ]
+        i = i add 1
+    ]
+    str second = str.slice v, [m.low n, [i add 1]], n
+    above = number v
+    below = number second
+    sys.free v
+    sys.free second
+    = above gt 0 and below gt 0
+]
+
+fn learn_pixels [int f, str p] int [
+    bool yuv = [str.starts p, 'yuv'] or [str.starts p, 'nv'] or [str.starts p, 'p0'] or [str.starts p, 'uyvy']
+    records[f].yuv = yuv
+    records[f].alpha = [str.starts p, 'yuva'] or [str.starts p, 'gbrap'] or [str.starts p, 'ya'] or [contains p, 'rgba'] or [contains p, 'bgra'] or [str.eq p, 'argb'] or [str.eq p, 'abgr'] or [str.eq p, 'pal8']
+    records[f].deep = [ends_with p, 'le'] or [ends_with p, 'be']
+    if [not yuv] [
+        if [[contains p, '565'] or [contains p, '555'] or [contains p, '444'] or [str.starts p, 'mono']] [ records[f].deep = false ]
+    ]
+    records[f].planar = [str.eq p, 'yuv420p'] or [str.eq p, 'yuvj420p'] or [str.eq p, 'nv12']
+    if [str.starts p, 'yuvj'] [ records[f].full = true ]
+    = 0
+]
+
+# The average rate is right for most files, but it wobbles when the length is
+# not a whole number of frames. Then the base rate is very close to it.
+fn learn_rate [int f, int r, int rd, int a, int ad] int [
+    float base = 0.0
+    float mean = 0.0
+    if [r gt 0 and rd gt 0] [
+        base = r
+        base = base div rd
+    ]
+    if [a gt 0 and ad gt 0] [
+        mean = a
+        mean = mean div ad
+    ]
+    records[f].rate = 25
+    records[f].rate_div = 1
+    if [mean lt 0.01 and base lt 0.01] [ = 0 ]
+    bool use_base = mean lt 0.01
+    if [base gt 0.01 and base lt [mean mul 1.03] and base gt [mean mul 0.97]] [ use_base = true ]
+    # A changing rate with frames left out: the base shows each at its time.
+    if [base lt 61.0 and base gt mean and mean gt [base mul 0.55]] [ use_base = true ]
+    if [use_base] [
+        records[f].rate = r
+        records[f].rate_div = rd
+        mean = base
+    ] else [
+        records[f].rate = a
+        records[f].rate_div = ad
+    ]
+    if [mean gt 240.0] [
+        records[f].rate = 240
+        records[f].rate_div = 1
+    ]
+    = 0
+]
+
+# One stream of the answer while it is being read.
+struct Stream [
+    int index
+    int kind
+    int w
+    int h
+    int turn
+    int rate
+    int rate_div
+    int mean
+    int mean_div
+    int count
+    int sar
+    int sar_div
+    int cover
+    int vp
+    int alpha
+    bool full
+    int matrix
+    float long
+    int sides
+    str pixels
+]
+
+fn learn_video [int f, ptr Stream s] int [
+    int vw = s[0].w
+    int vh = s[0].h
+    # Pixels that are not square: keep the height, change the width.
+    if [s[0].sar ne s[0].sar_div and s[0].sar lt 10000 and s[0].sar_div lt 10000] [
+        float wide = vw
+        wide = wide mul s[0].sar div s[0].sar_div add 0.5
+        if [wide ge 1.0 and wide lt 32768.0] [ vw = wide as int ]
+    ]
+    int turn = s[0].turn
+    if [turn lt 0] [ turn = 0 sub turn ]
+    if [turn eq 90 or turn eq 270] [
+        int other = vw
+        vw = vh
+        vh = other
+    ]
+    records[f].stream = s[0].index
+    records[f].w = vw
+    records[f].h = vh
+    records[f].full = s[0].full
+    if [s[0].pixels] [ learn_pixels f, s[0].pixels ]
+    records[f].vp = 0
+    if [s[0].alpha eq 1 and s[0].vp gt 0] [
+        records[f].vp = s[0].vp
+        records[f].alpha = true
+    ]
+    # Untagged video follows the usual rule: large means HD colours.
+    int matrix = s[0].matrix
+    if [matrix eq 0] [
+        matrix = 601
+        if [vh ge 720 or vw ge 1280] [ matrix = 709 ]
+    ]
+    records[f].matrix = matrix
+    learn_rate f, s[0].rate, s[0].rate_div, s[0].mean, s[0].mean_div
+    records[f].frames = s[0].count
+    = 0
+]
+
+fn learn_line [ptr Stream s, str line] int [
+    s[0].index = read_number line, 'index', s[0].index
+    s[0].w = read_number line, 'width', s[0].w
+    s[0].h = read_number line, 'height', s[0].h
+    s[0].turn = read_number line, 'rotation', s[0].turn
+    s[0].count = read_number line, 'nb_frames', s[0].count
+    s[0].sides = read_number line, 'channels', s[0].sides
+    s[0].cover = read_number line, 'DISPOSITION:attached_pic', s[0].cover
+    s[0].alpha = read_number line, 'TAG:alpha_mode', s[0].alpha
+    s[0].alpha = read_number line, 'TAG:ALPHA_MODE', s[0].alpha
+    s[0].long = read_real line, 'duration', s[0].long
+    if [has line, 'codec_type', 'video'] [ s[0].kind = 1 ]
+    if [has line, 'codec_type', 'audio'] [ s[0].kind = 2 ]
+    if [has line, 'codec_name', 'vp8'] [ s[0].vp = 8 ]
+    if [has line, 'codec_name', 'vp9'] [ s[0].vp = 9 ]
+    if [has line, 'color_range', 'pc'] [ s[0].full = true ]
+    if [has line, 'color_space', 'bt709'] [ s[0].matrix = 709 ]
+    if [has line, 'color_space', 'smpte170m'] [ s[0].matrix = 601 ]
+    if [has line, 'color_space', 'bt470bg'] [ s[0].matrix = 601 ]
+    if [has line, 'color_space', 'bt2020nc'] [ s[0].matrix = 2020 ]
+    if [read_ratio line, 'r_frame_rate'] [
+        s[0].rate = above
+        s[0].rate_div = below
+    ]
+    if [read_ratio line, 'avg_frame_rate'] [
+        s[0].mean = above
+        s[0].mean_div = below
+    ]
+    if [read_ratio line, 'sample_aspect_ratio'] [
+        s[0].sar = above
+        s[0].sar_div = below
+    ]
+    if [str.starts line, 'pix_fmt='] [
+        if [s[0].pixels] [ sys.free s[0].pixels ]
+        s[0].pixels = value_of line, 'pix_fmt'
+    ]
+    = 0
+]
+
+# For a bare stream that does not say how long it is. Reads the whole file.
+fn count_frames [int f] int [
+    sh.begin 'ffprobe'
+    sh.arg2 '-v', 'error'
+    sh.arg '-count_packets'
+    sh.arg2 '-select_streams', 'v:0'
+    sh.arg2 '-show_entries', 'stream=nb_read_packets'
+    sh.arg2 '-of', 'default=nw=1'
+    sh.arg records[f].source
+    if [not [sh.run 60000, 4096]] [ = 1 ]
+    = read_number sh.said, 'nb_read_packets', 1
+]
+
+# Reads the answer of ffprobe into the record.
+fn learn [int f, str said] bool [
+    int none = 0 sub 1
+    int n = str.len said
+    int i = 0
+    ptr Stream s = sys.alloc 1
+    s[0].pixels = null
+    bool inside = false
+    bool still = false
+    float all_long = 0.0
+    float video_long = 0.0
+    records[f].stream = none
+    records[f].voice = none
+    while [i lt n] [
+        int end = i
+        while [end lt n] [
+            if [[str.at said, end] eq 10] [ break ]
+            end = end add 1
+        ]
+        str line = str.slice said, i, end
+        i = end add 1
+        if [str.eq line, '\[STREAM]'] [
+            if [s[0].pixels] [ sys.free s[0].pixels ]
+            s[0] = Stream [none, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 0, 0, 0, false, 0, 0.0, 0, null]
+            inside = true
+        ]
+        if [inside] [ learn_line s, line ]
+        else [
+            all_long = read_real line, 'duration', all_long
+            if [str.starts line, 'format_name='] [
+                still = [str.starts line, 'format_name=image2'] or [ends_with line, '_pipe']
+            ]
+        ]
+        if [str.eq line, '[/STREAM]'] [
+            inside = false
+            if [s[0].kind eq 1 and s[0].cover eq 0 and records[f].stream lt 0 and s[0].w gt 0 and s[0].h gt 0] [
+                learn_video f, s
+                video_long = s[0].long
+            ]
+            if [s[0].kind eq 2 and records[f].voice lt 0] [
+                records[f].voice = s[0].index
+                records[f].mono = s[0].sides eq 1
+            ]
+        ]
+        sys.free line
+    ]
+    if [s[0].pixels] [ sys.free s[0].pixels ]
+    sys.free s
+    records[f].kind = 0
+    if [records[f].stream lt 0 and records[f].voice lt 0] [ = false ]
+    if [records[f].stream lt 0] [
+        # Sound alone counts in hundredths of a second.
+        records[f].kind = m.a_audio
+        records[f].rate = 100
+        records[f].rate_div = 1
+        records[f].w = 0
+        records[f].h = 0
+        records[f].frames = [all_long mul 100.0 add 0.999] as int
+    ] else [
+        records[f].kind = m.a_video
+        if [video_long le 0.0] [ video_long = all_long ]
+        # A changing rate: count what will be shown, not what is stored.
+        int shown = [video_long mul records[f].rate div records[f].rate_div add 0.5] as int
+        if [records[f].frames le 0 or shown gt [records[f].frames mul 11 div 10]] [ records[f].frames = shown ]
+        if [not still and records[f].frames le 0] [ records[f].frames = count_frames f ]
+        if [records[f].voice lt 0 and records[f].frames le 1] [ still = true ]
+        if [still] [
+            records[f].kind = m.a_image
+            records[f].frames = 1
+            records[f].voice = none
+        ]
+    ]
+    if [records[f].frames lt 1] [ records[f].frames = 1 ]
+    = true
+]
+
+fn flag [bool on, int value] int [
+    if [on] [ = value ]
+    = 0
+]
+
+# The record as one line of numbers, so other processes need no ffprobe.
+fn write_info [int f] int [
+    int flags = [flag records[f].alpha, 1] add [flag records[f].deep, 2] add [flag records[f].planar, 4] add [flag records[f].yuv, 8] add [flag records[f].full, 16] add [flag records[f].mono, 32]
+    arr int 12 v = [2, records[f].kind, records[f].w, records[f].h, records[f].rate, records[f].rate_div, records[f].frames, records[f].stream, records[f].voice, flags, records[f].matrix, records[f].vp]
+    str text = str.slice '', 0, 0
+    int i = 0
+    while [i lt 12] [
+        text = onto [onto_int text, v[i]], ' '
+        i = i add 1
+    ]
+    str path = str.concat records[f].folder, '/info'
+    str early = onto_int [str.concat path, '-'], [sh.me []]
+    int done = io.write_text early, text
+    rename early, path
+    sys.free early
+    sys.free path
+    sys.free text
+    = 0
+]
+
+fn read_info [int f] bool [
+    str path = str.concat records[f].folder, '/info'
+    str text = null
+    if [sh.look path] [ text = io.read_text path ]
+    sys.free path
+    if [not text] [ = false ]
+    arr int 12 v = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    int i = 0
+    int at = 0
+    int n = str.len text
+    while [i lt 12 and at lt n] [
+        str rest = str.slice text, at, [m.low n, [at add 14]]
+        v[i] = number rest
+        sys.free rest
+        while [at lt n] [
+            at = at add 1
+            if [[str.at text, [at sub 1]] eq 32] [ break ]
+        ]
+        i = i add 1
+    ]
+    sys.free text
+    if [i lt 12 or v[0] ne 2] [ = false ]
+    records[f].kind = v[1]
+    records[f].w = v[2]
+    records[f].h = v[3]
+    records[f].rate = v[4]
+    records[f].rate_div = m.high v[5], 1
+    records[f].frames = v[6]
+    records[f].stream = v[7]
+    records[f].voice = v[8]
+    records[f].alpha = [v[9] band 1] ne 0
+    records[f].deep = [v[9] band 2] ne 0
+    records[f].planar = [v[9] band 4] ne 0
+    records[f].yuv = [v[9] band 8] ne 0
+    records[f].full = [v[9] band 16] ne 0
+    records[f].mono = [v[9] band 32] ne 0
+    records[f].matrix = v[10]
+    records[f].vp = v[11]
+    = true
+]
+
+# Photos say which side is up in the first frame, not in the stream.
+fn turned_photo [int f] int [
+    sh.begin 'ffprobe'
+    sh.arg2 '-v', 'error'
+    sh.arg2 '-select_streams', 'v:0'
+    sh.arg2 '-read_intervals', '%+#1'
+    sh.arg2 '-show_entries', 'frame_side_data=rotation'
+    sh.arg records[f].source
+    if [not [sh.run 15000, 65536]] [ = 0 ]
+    if [[contains sh.said, 'rotation=-90'] or [contains sh.said, 'rotation=90'] or [contains sh.said, 'rotation=270'] or [contains sh.said, 'rotation=-270']] [
+        int other = records[f].w
+        records[f].w = records[f].h
+        records[f].h = other
+    ]
+    = 0
+]
+
+# Finds out what a file is, from the cache when it has been asked before.
+# WebP with more than one picture: bit 1 of its flags.
+fn moving_webp [str path] bool [
+    ptr char f = fopen path, 'rb'
+    if [not f] [ = false ]
+    ptr char d = sys.alloc 24
+    int n = [fread d, 1, 24, f] as int
+    bool yes = false
+    if [n ge 21] [ yes = d[0] eq 82 and d[8] eq 87 and d[9] eq 69 and d[10] eq 66 and d[11] eq 80 and d[15] eq 88 and [d[20] band 2] eq 2 ]
+    fclose f
+    sys.free d
+    = yes
+]
+
+fn study [int f] bool [
+    if [records[f].known] [
+        if [records[f].bad] [ = fail records[f].bad ]
+        = true
+    ]
+    if [not records[f].there] [
+        if [sh.look records[f].path] [ = fail 'This is not a file.' ]
+        = fail 'The file is missing.'
+    ]
+    if [read_info f] [
+        records[f].known = true
+        = true
+    ]
+    if [records[f].size lt 1.0] [ = fail 'The file is empty.' ]
+    beat []
+    sh.begin 'ffprobe'
+    sh.arg2 '-v', 'error'
+    sh.arg '-show_format'
+    sh.arg '-show_streams'
+    sh.arg records[f].source
+    bool ok = sh.run 15000, 1048576
+    beat []
+    if [sh.result_code eq 127] [ = fail 'FFmpeg is not installed. Galva needs it for pictures, video and sound.' ]
+    if [sh.too_slow] [ = fail 'Reading the file took too long.' ]
+    records[f].known = true
+    if [ok] [
+        str answer = str.concat sh.said, ''
+        ok = learn f, answer
+        sys.free answer
+    ]
+    if [not ok] [
+        records[f].bad = 'This is not a picture, video or sound that can be read.'
+        if [moving_webp records[f].path] [ records[f].bad = 'FFmpeg can not read WebP files that move. Save it as a video or as a GIF.' ]
+        = fail records[f].bad
+    ]
+    if [records[f].kind eq m.a_image] [ turned_photo f ]
+    write_info f
+    = true
+]
+
+# What is in this file? False when it can not be used; `problem` says why.
+pub fn probe [str path] bool [
+    problem = ''
+    kind = 0
+    w = 0
+    h = 0
+    fps = 0.0
+    frames = 0
+    sound = false
+    if [not path] [ = fail 'The file is missing.' ]
+    int f = file_of path
+    # The file may have appeared or changed a moment ago.
+    records[f].seen = 0 sub 100000
+    f = file_of path
+    if [not [study f]] [ = false ]
+    kind = records[f].kind
+    w = records[f].w
+    h = records[f].h
+    fps = records[f].rate
+    fps = fps div records[f].rate_div
+    frames = records[f].frames
+    sound = records[f].voice ge 0
+    = true
+]
+
+# The file of an asset, studied, or -1.
+fn asset_file [int asset] int [
+    if [asset lt 0 or asset ge m.asset_count] [ = 0 sub 1 ]
+    if [not m.assets[asset].used] [ = 0 sub 1 ]
+    int f = file_of m.assets[asset].path
+    m.assets[asset].missing = not records[f].there
+    if [not [study f]] [ = 0 sub 1 ]
+    = f
+]
+
+# Changes when a file that is used was changed, lost or found again.
+pub fn stamp [] int [
+    int sum = 17
+    int i = 0
+    while [i lt m.asset_count] [
+        if [m.assets[i].used] [
+            int f = file_of m.assets[i].path
+            m.assets[i].missing = not records[f].there
+            sum = sum mul 31 add records[f].changed
+            sum = sum mul 31 add records[f].changed_more
+            if [not records[f].there] [ sum = sum add 1 ]
+        ]
+        i = i add 1
+    ]
+    = sum
+]
+
+# Pictures.
+
+# The most pixels a picture keeps; larger ones are made smaller.
+float most_pixels = 40000000.0
+
+# 16 bit red, green, blue and alpha to premultiplied pix values.
+fn from_deep [ptr int from, ptr int to, int n] int [
+    int i = 0
+    while [i lt n] [
+        int rg = from[i mul 2]
+        int ba = from[i mul 2 add 1]
+        int a = [[[ba shr 16] band 65535] mul 8192 add 32768] shr 16
+        int r = [[rg band 65535] mul 8192 add 32768] shr 16
+        int g = [[[rg shr 16] band 65535] mul 8192 add 32768] shr 16
+        int b = [[ba band 65535] mul 8192 add 32768] shr 16
+        to[i mul 4] = [r mul a add 4096] shr 13
+        to[i mul 4 add 1] = [g mul a add 4096] shr 13
+        to[i mul 4 add 2] = [b mul a add 4096] shr 13
+        to[i mul 4 add 3] = a
+        i = i add 1
+    ]
+    = 0
+]
+
+# The same from 8 bit. 4128 is 8192 / 255 / 255 in units of 1/32768.
+fn from_plain [ptr int from, ptr int to, int n] int [
+    int i = 0
+    while [i lt n] [
+        int p = from[i]
+        int a = [p shr 24] band 255
+        to[i mul 4] = [[p band 255] mul a mul 4128 add 16384] shr 15
+        to[i mul 4 add 1] = [[[p shr 8] band 255] mul a mul 4128 add 16384] shr 15
+        to[i mul 4 add 2] = [[[p shr 16] band 255] mul a mul 4128 add 16384] shr 15
+        to[i mul 4 add 3] = [a mul 255 mul 4128 add 16384] shr 15
+        i = i add 1
+    ]
+    = 0
+]
+
+fn begin_ffmpeg [] int [
+    sh.begin 'ffmpeg'
+    sh.arg2 '-nostdin', '-hide_banner'
+    sh.arg2 '-loglevel', 'error'
+    sh.arg '-y'
+    = 0
+]
+
+# The ffmpeg filter for red, green, blue, alpha of this size.
+fn rgb_filter [int f, int vw, int vh, bool deep] str [
+    str t = onto_int [str.concat 'scale=', ''], vw
+    t = onto_int [onto t, ':'], vh
+    if [records[f].yuv] [
+        t = onto_int [onto t, ':in_color_matrix=bt'], records[f].matrix
+        if [records[f].full] [ t = onto t, ':in_range=pc' ]
+        else [ t = onto t, ':in_range=tv' ]
+    ]
+    t = onto t, ':flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp'
+    if [deep] [ = onto t, ',format=rgba64le' ]
+    = onto t, ',format=rgba'
+]
+
+# Decodes a picture into its cache file.
+fn make_image [int f, str path, int iw, int ih] bool [
+    str early = onto_int [str.concat path, '-'], [sh.me []]
+    int total = iw mul ih mul 16
+    int fd = sh.open_both early
+    ptr int out = null
+    if [sh.resize fd, total] [ out = sh.map fd, total, true ]
+    sh.shut fd
+    if [not out] [
+        unlink early
+        sys.free early
+        = fail 'There is no room for the media cache.'
+    ]
+    str wanted = onto_int [str.concat '0:', ''], records[f].stream
+    int each = 4
+    if [records[f].deep] [ each = 8 ]
+    str filter = rgb_filter f, iw, ih, records[f].deep
+    ptr int ends = sys.alloc 2
+    sh.pipe ends
+    begin_ffmpeg []
+    sh.arg2 '-i', records[f].source
+    sh.arg2 '-map', wanted
+    sh.arg2 '-frames:v', '1'
+    sh.arg2 '-vf', filter
+    sh.arg2 '-f', 'rawvideo'
+    sh.arg 'pipe:1'
+    int worker = sh.launch [0 sub 1], ends[1], [0 sub 1], [0 sub 1], null
+    sh.shut ends[1]
+    int row = 0
+    int band_rows = m.high 1, [m.low ih, [262144 div iw]]
+    ptr int part = sys.alloc [band_rows mul iw mul 2]
+    while [row lt ih] [
+        int rows = m.low band_rows, [ih sub row]
+        int need = rows mul iw mul each
+        if [[sh.read_all ends[0], part, need, 60000] lt need] [ break ]
+        if [records[f].deep] [ from_deep part, [sh.at out, [row mul iw mul 4]], [rows mul iw] ]
+        else [ from_plain part, [sh.at out, [row mul iw mul 4]], [rows mul iw] ]
+        beat []
+        row = row add rows
+    ]
+    sh.shut ends[0]
+    sh.stop worker
+    sys.free part
+    sys.free ends
+    sys.free wanted
+    sys.free filter
+    sh.unmap out, total
+    bool ok = row ge ih
+    if [ok] [ rename early, path ]
+    else [ unlink early ]
+    sys.free early
+    if [not ok] [ = fail 'The picture is broken.' ]
+    = true
+]
+
+# Waits for a lock without looking dead. False when told to give up.
+fn hold_lock [int fd] bool [
+    int naps = 0
+    while [not [sh.try_lock fd]] [
+        if [halted []] [ = false ]
+        beat []
+        naps = naps add 1
+        sh.rest [m.low 20000, [naps mul 500]]
+    ]
+    = true
+]
+
+# Opens the cached picture, or makes it, one process at a time.
+fn open_image [int f, int iw, int ih] int [
+    str path = str.concat records[f].folder, '/image'
+    int fd = sh.open_read path
+    if [fd lt 0] [
+        str guard = str.concat records[f].folder, '/lock'
+        int g = sh.open_both guard
+        sys.free guard
+        if [g ge 0] [ if [hold_lock g] [
+            fd = sh.open_read path
+            if [fd lt 0] [
+                if [make_image f, path, iw, ih] [ fd = sh.open_read path ]
+                else [ records[f].bad = problem ]
+            ]
+        ] ]
+        sh.shut g
+    ]
+    sys.free path
+    = fd
+]
+
+# The whole picture of an image asset as a pix slot, or -1. It belongs to the
+# cache: do not change or drop it.
+pub fn image [int asset] int [
+    int none = 0 sub 1
+    int f = asset_file asset
+    if [f lt 0] [ = none ]
+    if [records[f].slot ge 0] [ = records[f].slot ]
+    if [records[f].kind ne m.a_image] [ = none ]
+    int iw = records[f].w
+    int ih = records[f].h
+    float many = iw
+    many = many mul ih
+    if [many gt most_pixels] [
+        float less = sqrt [most_pixels div many]
+        iw = m.high 1, [[iw mul less] as int]
+        ih = m.high 1, [[ih mul less] as int]
+    ]
+    int fd = open_image f, iw, ih
+    if [fd lt 0] [ = none ]
+    int total = iw mul ih mul 16
+    ptr int d = null
+    sh.look_open fd
+    if [sh.size ge total] [ d = sh.map fd, total, false ]
+    sh.shut fd
+    if [not d] [ = none ]
+    int slot = pix.lend d, 0, 0, iw, ih, no_shelf
+    records[f].slot = slot
+    records[f].mapped = total
+    = slot
+]
+# Says that a picture is a file and not on the shelf.
+int no_shelf = 1000000000
+
+# The size that `image_for` returned last, before it was rounded up to whole
+# pixels.
+pub float exact_w = 0.0
+pub float exact_h = 0.0
+
+# The picture of an image asset, large enough to be shown at `s` output pixels
+# for one of the asset's. What is shown small does not need all of a large
+# photo in memory. The steps are the same as in warp.zn, so it looks the same.
+pub fn image_for [int asset, float s] int [
+    int none = 0 sub 1
+    int f = asset_file asset
+    if [f lt 0] [ = none ]
+    if [records[f].kind ne m.a_image] [ = none ]
+    float w = records[f].w
+    float h = records[f].h
+    if [w mul h gt most_pixels] [
+        float less = sqrt [most_pixels div [w mul h]]
+        w = m.high 1, [[w mul less] as int]
+        h = m.high 1, [[h mul less] as int]
+    ]
+    exact_w = w
+    exact_h = h
+    int k = 0
+    float ratio = 1.0
+    if [s gt 0.0] [ ratio = w div [s mul m.high 1, m.assets[asset].w] ]
+    while [ratio ge 2.5001 and k lt 9 and w gt 64.0 and h gt 64.0] [
+        ratio = ratio div 2.0
+        w = w div 2.0
+        h = h div 2.0
+        k = k add 1
+    ]
+    if [k gt 0] [
+        int slot = open_small f, asset, k
+        if [slot ge 0] [
+            exact_w = w
+            exact_h = h
+            = slot
+        ]
+    ]
+    = image asset
+]
+
+fn small_path [int f, int k] str [ = onto_int [str.concat records[f].folder, '/image-'], k ]
+
+# Opens the picture that was halved `k` times. Its file begins with its size.
+fn open_small [int f, int asset, int k] int [
+    int none = 0 sub 1
+    if [records[f].small[k] ge 0] [ = records[f].small[k] ]
+    str path = small_path f, k
+    int fd = sh.open_read path
+    if [fd lt 0] [
+        # One process at a time, the others find it done.
+        str guard = onto_int [str.concat records[f].folder, '/lock-'], k
+        int g = sh.open_both guard
+        sys.free guard
+        if [g ge 0] [ if [hold_lock g] [
+            fd = sh.open_read path
+            if [fd lt 0] [
+                make_small f, asset, k, path
+                fd = sh.open_read path
+            ]
+        ] ]
+        sh.shut g
+    ]
+    sys.free path
+    if [fd lt 0] [ = none ]
+    # The last four numbers say how large it is.
+    sh.look_open fd
+    float words = sh.size div 4.0
+    ptr int d = null
+    int size = 0
+    if [words ge 8.0 and words lt 500000000.0] [
+        size = [words as int] mul 4
+        d = sh.map fd, size, false
+    ]
+    sh.shut fd
+    if [not d] [ = none ]
+    int last = [size div 4] sub 4
+    int w = d[last]
+    int h = d[last add 1]
+    if [w lt 1 or h lt 1 or d[last add 2] ne 7101 or w gt last or h gt last div 4 div w] [
+        sh.unmap d, size
+        = none
+    ]
+    int slot = pix.lend d, 0, 0, w, h, no_shelf
+    records[f].small[k] = slot
+    = slot
+]
+
+fn make_small [int f, int asset, int k, str path] int [
+    # Everything it is made from was closed before and is closed again.
+    bool was_open = records[f].slot ge 0
+    int from = 0 sub 1
+    if [k eq 1] [ from = image asset ]
+    else [
+        was_open = records[f].small[k sub 1] ge 0
+        from = open_small f, asset, [k sub 1]
+    ]
+    if [from lt 0] [ = 0 ]
+    int img = warp.halve from, true
+    if [img ge 0] [
+        str early = onto_int [str.concat path, '-'], [sh.me []]
+        int fd = sh.open_write early
+        ptr int tail = sys.alloc 4
+        tail[0] = pix.imgs[img].w
+        tail[1] = pix.imgs[img].h
+        tail[2] = 7101
+        tail[3] = 0
+        bool ok = fd ge 0
+        if [ok] [ ok = sh.write_all fd, pix.imgs[img].d, [pix.imgs[img].w mul pix.imgs[img].h mul 16] ]
+        if [ok] [ ok = sh.write_all fd, tail, 16 ]
+        sh.shut fd
+        if [ok] [ rename early, path ]
+        else [ unlink early ]
+        sys.free tail
+        sys.free early
+        pix.drop img
+    ]
+    if [not was_open] [
+        if [k eq 1] [ close_image f ] else [ close_small f, [k sub 1] ]
+    ]
+    = 0
+]
+
+# Video.
+#
+# Every frame is a file of its own, written by ffmpeg. Whoever misses one sees
+# whether a decoder is about to reach it, and starts one there if not. At most
+# three decoders run for one size of a video, watched by everybody who uses it
+# through a page of shared memory. A decoder holds a lock file for as long as
+# it lives, so nobody waits for a dead one.
+
+# Pictures in a frame file: 4:2:0 with rows of a multiple of eight, or 8 or 16
+# bit red, green, blue, alpha.
+int as_yuv = 1
+int as_plain = 2
+int as_deep = 3
+
+struct Reel [
+    int file
+    int div
+    str folder
+    ptr int state
+    int w
+    int h
+    int form
+    int bytes
+]
+ptr Reel reels = null
+int reel_count = 0
+int reel_room = 0
+
+# The shared page: word 0 is the number of frames once the end was reached.
+# Each decoder has sixteen words from 16 on.
+int runs = 3
+int r_start = 0
+int r_limit = 1
+int r_head = 2
+int r_wanted = 3
+int r_time = 4
+int r_pid = 5
+int r_held = 6
+int r_moved = 7
+fn word_of [int k, int what] int [ = 16 add [k mul 16] add what ]
+
+# Frames of this process that are ready to use.
+struct Shot [
+    int reel
+    int frame
+    int slot
+    int used
+]
+ptr Shot shots = null
+int shot_count = 0
+int shot_room = 0
+int tick = 0
+# Megabytes of decoded video that one process keeps between two frames.
+pub int keep = 80
+
+# How far ahead of its decoder a frame may be to be worth waiting for.
+int reach = 60
+
+ptr int kids = null
+int kid_count = 0
+
+fn forget_video [int f] int [
+    int i = 0
+    while [i lt reel_count] [
+        if [reels[i].file eq f] [
+            int k = 0
+            while [k lt shot_count] [
+                if [shots[k].reel eq i and shots[k].slot ge 0] [
+                    pix.drop shots[k].slot
+                    shots[k].slot = 0 sub 1
+                ]
+                k = k add 1
+            ]
+            if [reels[i].state] [ sh.unmap reels[i].state, 4096 ]
+            sys.free reels[i].folder
+            reels[i].file = 0 sub 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn less [int n, int div] int [ = m.high 1, [[n add div sub 1] div div] ]
+fn padded [int n, int step] int [ = [n add step sub 1] div step mul step ]
+
+# The reel of a file at a size, or -1 when the cache can not be written.
+fn reel_of [int f, int div] int [
+    int i = 0
+    int empty = 0 sub 1
+    while [i lt reel_count] [
+        if [reels[i].file eq f and reels[i].div eq div] [ = i ]
+        if [reels[i].file lt 0] [ empty = i ]
+        i = i add 1
+    ]
+    str folder = onto_int [str.concat records[f].folder, '/v'], div
+    mkdir folder, 448
+    str path = str.concat folder, '/state'
+    int fd = sh.open_both path
+    sys.free path
+    ptr int state = null
+    if [fd ge 0] [
+        if [sh.resize fd, 4096] [ state = sh.map fd, 4096, true ]
+        sh.shut fd
+    ]
+    if [not state] [
+        sys.free folder
+        fail 'There is no room for the media cache.'
+        = 0 sub 1
+    ]
+    if [empty lt 0] [
+        if [reel_count eq reel_room] [
+            reel_room = reel_room mul 2 add 32
+            if [reels] [ reels = sys.realloc reels, reel_room ]
+            else [ reels = sys.alloc reel_room ]
+        ]
+        empty = reel_count
+        reel_count = reel_count add 1
+    ]
+    int vw = less records[f].w, div
+    int vh = less records[f].h, div
+    int form = as_plain
+    if [not records[f].alpha] [
+        if [records[f].planar or [div gt 1 and records[f].yuv]] [ form = as_yuv ]
+    ]
+    if [records[f].deep and div eq 1] [ form = as_deep ]
+    int size = vw mul vh mul 4
+    if [form eq as_deep] [ size = size mul 2 ]
+    if [form eq as_yuv] [ size = [padded vw, 8] mul [padded vh, 2] mul 3 div 2 ]
+    reels[empty] = Reel [f, div, folder, state, vw, vh, form, size]
+    = empty
+]
+
+fn in_reel [int r, str name, int n] str [
+    str t = str.concat reels[r].folder, name
+    if [n lt 0] [ = t ]
+    = onto_int t, n
+]
+
+fn has_frame [int r, int n] bool [
+    str path = in_reel r, '/', n
+    bool there = sh.look path
+    sys.free path
+    = there
+]
+
+fn alive [int r, int k] bool [
+    str path = in_reel r, '/run', k
+    int fd = sh.open_read path
+    sys.free path
+    if [fd lt 0] [ = false ]
+    bool busy = sh.is_locked fd
+    sh.shut fd
+    = busy
+]
+
+# The last frame in a row that this decoder has finished.
+fn head_of [int r, int k] int [
+    ptr int s = reels[r].state
+    int head = s[word_of k, r_head]
+    int limit = s[word_of k, r_limit]
+    int steps = 0
+    bool moved = false
+    while [head add 1 lt limit and steps lt 400] [
+        if [not [has_frame r, [head add 1]]] [ break ]
+        head = head add 1
+        steps = steps add 1
+        moved = true
+    ]
+    if [moved] [
+        s[word_of k, r_head] = head
+        s[word_of k, r_moved] = sh.now []
+    ]
+    = head
+]
+
+fn wake [int r, int k] int [
+    ptr int s = reels[r].state
+    if [s[word_of k, r_held] ne 0] [
+        s[word_of k, r_held] = 0
+        sh.resume s[word_of k, r_pid]
+    ]
+    = 0
+]
+
+# A living decoder that will reach frame n soon, or -1.
+fn coming [int r, int n] int [
+    ptr int s = reels[r].state
+    int k = 0
+    while [k lt runs] [
+        if [n ge s[word_of k, r_start] and n lt s[word_of k, r_limit]] [
+            int head = head_of r, k
+            if [n gt head and n sub head le reach] [ if [alive r, k] [ = k ] ]
+        ]
+        k = k add 1
+    ]
+    = 0 sub 1
+]
+
+fn reap [] int [
+    int i = 0
+    while [i lt kid_count] [
+        if [sh.ended kids[i]] [
+            kid_count = kid_count sub 1
+            kids[i] = kids[kid_count]
+        ] else [ i = i add 1 ]
+    ]
+    = 0
+]
+fn adopt [int pid] int [
+    if [not kids] [ kids = sys.alloc 4096 ]
+    if [pid gt 0 and kid_count lt 4096] [
+        kids[kid_count] = pid
+        kid_count = kid_count add 1
+    ]
+    = pid
+]
+
+# Seconds with six decimals.
+fn time_text [float t] str [
+    if [t lt 0.0] [ t = 0.0 ]
+    int whole = t as int
+    int part = [[t sub whole] mul 1000000.0] as int
+    str s = onto [onto_int [str.concat '', ''], whole], '.'
+    int unit = 100000
+    while [unit gt 0] [
+        s = onto_int s, [[part div unit] mod 10]
+        unit = unit div 10
+    ]
+    = s
+]
+
+fn frame_filter [int r, float skip] str [
+    int f = reels[r].file
+    str t = onto_int [str.concat 'fps=', ''], records[f].rate
+    t = onto_int [onto t, '/'], records[f].rate_div
+    str from = time_text skip
+    t = onto [onto t, ':start_time='], from
+    sys.free from
+    t = onto t, ':round=near,setpts=N/FR/TB,'
+    if [reels[r].form ne as_yuv] [
+        str rest = rgb_filter f, reels[r].w, reels[r].h, [reels[r].form eq as_deep]
+        t = onto t, rest
+        sys.free rest
+        = t
+    ]
+    t = onto_int [onto t, 'scale='], reels[r].w
+    t = onto_int [onto t, ':'], reels[r].h
+    if [records[f].full] [ t = onto t, ':in_range=pc:out_range=pc' ]
+    else [ t = onto t, ':in_range=tv:out_range=tv' ]
+    if [reels[r].div gt 1] [ t = onto t, ':flags=area+accurate_rnd' ]
+    t = onto t, ',format=yuv420p'
+    int pw = padded reels[r].w, 8
+    int ph = padded reels[r].h, 2
+    if [pw ne reels[r].w or ph ne reels[r].h] [
+        t = onto_int [onto t, ',pad='], pw
+        t = onto_int [onto t, ':'], ph
+    ]
+    = t
+]
+
+# Starts a decoder at a frame. The gate is locked. Returns its number or -1.
+fn begin_run [int r, int start] int [
+    ptr int s = reels[r].state
+    int f = reels[r].file
+    int k = 0
+    int best = 0
+    int best_age = 0 sub 1
+    int t = sh.now []
+    while [k lt runs] [
+        int age = t sub s[word_of k, r_time]
+        if [not [alive r, k]] [ age = 2000000000 ]
+        if [age gt best_age] [
+            best = k
+            best_age = age
+        ]
+        k = k add 1
+    ]
+    k = best
+    if [best_age lt 2000000000] [ sh.hit s[word_of k, r_pid] ]
+    str path = in_reel r, '/run', k
+    int lock = sh.open_both path
+    sys.free path
+    int naps = 0
+    bool mine = false
+    while [lock ge 0 and not mine and naps lt 500] [
+        mine = sh.try_lock lock
+        if [not mine] [
+            reap []
+            sh.rest 1000
+        ]
+        naps = naps add 1
+    ]
+    if [not mine] [
+        sh.shut lock
+        = 0 sub 1
+    ]
+    # Room for a few minutes, less at full size.
+    float room = 6000000000.0
+    if [reels[r].div eq 1] [ room = 1500000000.0 ]
+    int many = m.high 16, [[room div reels[r].bytes] as int]
+    s[word_of k, r_start] = start
+    s[word_of k, r_limit] = start add many
+    s[word_of k, r_head] = start sub 1
+    s[word_of k, r_wanted] = start
+    s[word_of k, r_time] = t
+    s[word_of k, r_moved] = t
+    s[word_of k, r_held] = 0
+    # Aim a little early: not every format can be entered exactly.
+    float at = start
+    at = at mul records[f].rate_div div records[f].rate
+    float skip = 0.25
+    if [at lt skip] [ skip = at ]
+    str seek = time_text [at sub skip]
+    str filter = frame_filter r, skip
+    str wanted = onto_int [str.concat '0:', ''], records[f].stream
+    str log = in_reel r, '/log', k
+    int errors = sh.open_write log
+    sys.free log
+    begin_ffmpeg []
+    sh.arg2 '-progress', 'pipe:2'
+    sh.arg '-nostats'
+    if [records[f].vp eq 8] [ sh.arg2 '-c:v', 'libvpx' ]
+    if [records[f].vp eq 9] [ sh.arg2 '-c:v', 'libvpx-vp9' ]
+    if [at sub skip gt 0.0] [
+        sh.arg '-noaccurate_seek'
+        sh.arg2 '-ss', seek
+    ]
+    sh.arg2 '-i', records[f].source
+    sh.arg2 '-map', wanted
+    sh.arg2 '-vf', filter
+    sh.arg_int '-frames:v', many
+    # Every frame as the filter gives it: FFmpeg 7.1 otherwise makes 25 a second.
+    sh.arg2 '-fps_mode', 'passthrough'
+    sh.arg2 '-c:v', 'rawvideo'
+    sh.arg2 '-f', 'image2'
+    sh.arg2 '-atomic_writing', '1'
+    sh.arg_int '-start_number', start
+    sh.arg '%d'
+    sh.gentle = 5
+    int pid = sh.launch [0 sub 1], [0 sub 1], errors, lock, reels[r].folder
+    sh.gentle = 0
+    s[word_of k, r_pid] = pid
+    adopt pid
+    sh.shut errors
+    sh.shut lock
+    sys.free seek
+    sys.free filter
+    sys.free wanted
+    clean []
+    = k
+]
+
+# Did a decoder come to its end by itself?
+fn finished [str log] bool [
+    str text = null
+    if [sh.look log] [ text = io.read_text log ]
+    if [not text] [ = false ]
+    int n = str.len text
+    str tail = str.slice text, [m.high 0, [n sub 40]], n
+    bool done = contains tail, 'progress=end'
+    sys.free tail
+    sys.free text
+    = done
+]
+
+# Waits for frame n from decoder k. Returns when it is there, or never will be.
+fn attend [int r, int k, int n] int [
+    ptr int s = reels[r].state
+    int start = s[word_of k, r_start]
+    int pid = s[word_of k, r_pid]
+    int naps = 0
+    while [not [has_frame r, n]] [
+        if [halted []] [ = 0 ]
+        naps = naps add 1
+        if [[naps mod 8] eq 0] [
+            beat []
+            if [s[word_of k, r_start] ne start or s[word_of k, r_pid] ne pid] [ = 0 ]
+            if [not [alive r, k]] [ = 0 ]
+            wake r, k
+            head_of r, k
+            if [[sh.now []] sub s[word_of k, r_moved] gt 30000] [ sh.hit pid ]
+        ]
+        sh.rest [m.low 4000, [500 add [naps mul 50]]]
+    ]
+    = 0
+]
+
+# Makes sure the file of frame n is there. False when it can not be had, and
+# `past` when that is because the video ends before it.
+bool past = false
+fn fetch [int r, int n] bool [
+    ptr int s = reels[r].state
+    past = false
+    int tries = 0
+    int from = n
+    # Some frames before it come almost for free and help going backwards.
+    if [n gt 0] [ if [not [has_frame r, [n sub 1]]] [ from = m.high 0, [n sub 8] ] ]
+    while [true] [
+        if [has_frame r, n] [ = true ]
+        if [halted []] [ = false ]
+        str gate = in_reel r, '/gate', [0 sub 1]
+        int g = sh.open_both gate
+        sys.free gate
+        if [g lt 0] [ = fail 'There is no room for the media cache.' ]
+        if [not [hold_lock g]] [
+            sh.shut g
+            = false
+        ]
+        int end = sh.load s
+        if [[has_frame r, n] or [end gt 0 and n ge end]] [
+            sh.shut g
+            past = end gt 0 and n ge end
+            = not past
+        ]
+        int k = coming r, n
+        if [k lt 0 and tries lt 5] [
+            k = begin_run r, from
+            tries = tries add 1
+        ]
+        if [k ge 0] [
+            s[word_of k, r_wanted] = m.high n, s[word_of k, r_wanted]
+            s[word_of k, r_time] = sh.now []
+            wake r, k
+        ]
+        sh.shut g
+        if [k lt 0] [ = fail 'This video can not be decoded here.' ]
+        attend r, k, n
+        if [has_frame r, n] [ = true ]
+        if [halted []] [ = false ]
+        str log = in_reel r, '/log', k
+        if [not [alive r, k]] [ if [finished log] [
+            int head = head_of r, k
+            int start = s[word_of k, r_start]
+            if [head ge start] [
+                if [n lt s[word_of k, r_limit]] [ sh.store s, [head add 1] ]
+            ] else [
+                # Nothing at all: it is shorter than it says. Look further back.
+                if [start eq 0] [ sh.store s, 1 ]
+                if [tries lt 3] [ from = m.high 0, [start sub 100] ]
+                else [ from = 0 ]
+            ]
+        ] ]
+        sys.free log
+    ]
+    = false
+]
+
+# Tells decoders how to go on: pause far ahead of what is needed, stop where
+# the rest is there already or nobody wants more.
+fn mind [int r] int [
+    ptr int s = reels[r].state
+    int k = 0
+    int t = sh.now []
+    while [k lt runs] [
+        if [s[word_of k, r_pid] gt 0] [ if [alive r, k] [
+            int pid = s[word_of k, r_pid]
+            int head = head_of r, k
+            int wanted = s[word_of k, r_wanted]
+            int idle = t sub s[word_of k, r_time]
+            float ahead = head sub wanted
+            ahead = ahead mul reels[r].bytes
+            float most = 2500000000.0
+            if [reels[r].div eq 1] [ most = 400000000.0 ]
+            bool enough = false
+            if [head ge wanted and head lt s[word_of k, r_limit] sub 40] [
+                enough = [has_frame r, [head add 8]] and [has_frame r, [head add 30]]
+            ]
+            if [idle gt 10000 and [s[word_of k, r_held] ne 0 or reels[r].div eq 1]] [ enough = true ]
+            if [enough] [ sh.hit pid ]
+            else [
+                if [ahead gt most and s[word_of k, r_held] eq 0] [
+                    s[word_of k, r_held] = 1
+                    sh.hold pid
+                ]
+                if [ahead lt most mul 0.6] [ wake r, k ]
+            ]
+        ] else [ s[word_of k, r_pid] = 0 ] ]
+        k = k add 1
+    ]
+    = 0
+]
+
+# 4:2:0 to red, green and blue. Colour is known for every second row and
+# column; what lies between is blended, the way the format places it.
+ptr int buffer = null
+int buffer_room = 0
+ptr int lines = null
+int line_room = 0
+
+fn from_yuv [int r, ptr int from, ptr int to] int [
+    int f = reels[r].file
+    int vw = reels[r].w
+    int vh = reels[r].h
+    int pw = padded vw, 8
+    int ph = padded vh, 2
+    int cw = pw div 2
+    int ch = ph div 2
+    if [line_room lt pw add 8] [
+        line_room = pw add 8
+        if [lines] [ sys.free lines ]
+        lines = sys.alloc [line_room mul 5]
+    ]
+    ptr int ys = lines
+    ptr int us = sh.at lines, line_room
+    ptr int vs = sh.at lines, [line_room mul 2]
+    ptr int uu = sh.at lines, [line_room mul 3]
+    ptr int vv = sh.at lines, [line_room mul 4]
+    float kr = 0.299
+    float kb = 0.114
+    if [records[f].matrix eq 709] [
+        kr = 0.2126
+        kb = 0.0722
+    ]
+    if [records[f].matrix eq 2020] [
+        kr = 0.2627
+        kb = 0.0593
+    ]
+    float kg = 1.0 sub kr sub kb
+    float luma = 8192.0 div 219.0
+    float chroma = 8192.0 div 224.0
+    int black = 16
+    if [records[f].full] [
+        luma = 8192.0 div 255.0
+        chroma = luma
+        black = 0
+    ]
+    # Twelve bits after the point; colour comes in eighths.
+    int cy = [luma mul 4096.0 add 0.5] as int
+    int crv = [chroma mul 512.0 mul 2.0 mul [1.0 sub kr] add 0.5] as int
+    int cbu = [chroma mul 512.0 mul 2.0 mul [1.0 sub kb] add 0.5] as int
+    int cgv = [chroma mul 512.0 mul 2.0 mul [1.0 sub kr] mul kr div kg add 0.5] as int
+    int cgu = [chroma mul 512.0 mul 2.0 mul [1.0 sub kb] mul kb div kg add 0.5] as int
+    int u_at = pw mul ph div 4
+    int v_at = u_at add [cw mul ch div 4]
+    int full = pix.one
+    int row = 0
+    while [row lt vh] [
+        int near = row div 2
+        int far = near add 1
+        if [[row mod 2] eq 0] [ far = near sub 1 ]
+        if [far lt 0] [ far = 0 ]
+        if [far ge ch] [ far = ch sub 1 ]
+        int a = u_at add [near mul cw div 4]
+        int b = u_at add [far mul cw div 4]
+        int c = v_at add [near mul cw div 4]
+        int d = v_at add [far mul cw div 4]
+        int i = 0
+        int quarter = cw div 4
+        while [i lt quarter] [
+            int p = from[a add i]
+            int q = from[b add i]
+            uu[i mul 4] = [p band 255] mul 3 add [q band 255]
+            uu[i mul 4 add 1] = [[p shr 8] band 255] mul 3 add [[q shr 8] band 255]
+            uu[i mul 4 add 2] = [[p shr 16] band 255] mul 3 add [[q shr 16] band 255]
+            uu[i mul 4 add 3] = [[p shr 24] band 255] mul 3 add [[q shr 24] band 255]
+            i = i add 1
+        ]
+        i = 0
+        while [i lt quarter] [
+            int p = from[c add i]
+            int q = from[d add i]
+            vv[i mul 4] = [p band 255] mul 3 add [q band 255]
+            vv[i mul 4 add 1] = [[p shr 8] band 255] mul 3 add [[q shr 8] band 255]
+            vv[i mul 4 add 2] = [[p shr 16] band 255] mul 3 add [[q shr 16] band 255]
+            vv[i mul 4 add 3] = [[p shr 24] band 255] mul 3 add [[q shr 24] band 255]
+            i = i add 1
+        ]
+        uu[cw] = uu[cw sub 1]
+        vv[cw] = vv[cw sub 1]
+        i = 0
+        while [i lt cw] [
+            us[i mul 2] = uu[i] mul 2 sub 1024
+            us[i mul 2 add 1] = uu[i] add uu[i add 1] sub 1024
+            vs[i mul 2] = vv[i] mul 2 sub 1024
+            vs[i mul 2 add 1] = vv[i] add vv[i add 1] sub 1024
+            i = i add 1
+        ]
+        i = 0
+        int y_at = row mul pw div 4
+        quarter = pw div 4
+        while [i lt quarter] [
+            int p = from[y_at add i]
+            ys[i mul 4] = [[p band 255] sub black] mul cy add 2048
+            ys[i mul 4 add 1] = [[[p shr 8] band 255] sub black] mul cy add 2048
+            ys[i mul 4 add 2] = [[[p shr 16] band 255] sub black] mul cy add 2048
+            ys[i mul 4 add 3] = [[[p shr 24] band 255] sub black] mul cy add 2048
+            i = i add 1
+        ]
+        ptr int out = sh.at to, [row mul vw mul 4]
+        i = 0
+        while [i lt vw] [
+            int y = ys[i]
+            int u = us[i]
+            int v = vs[i]
+            int red = [y add [v mul crv]] shr 12
+            int green = [y sub [u mul cgu] sub [v mul cgv]] shr 12
+            int blue = [y add [u mul cbu]] shr 12
+            if [red lt 0] [ red = 0 ]
+            if [green lt 0] [ green = 0 ]
+            if [blue lt 0] [ blue = 0 ]
+            if [red gt full] [ red = full ]
+            if [green gt full] [ green = full ]
+            if [blue gt full] [ blue = full ]
+            out[i mul 4] = red
+            out[i mul 4 add 1] = green
+            out[i mul 4 add 2] = blue
+            out[i mul 4 add 3] = full
+            i = i add 1
+        ]
+        row = row add 1
+    ]
+    = 0
+]
+
+# Reads the file of a frame into a new pix slot, or -1.
+fn develop [int r, int n] int [
+    int need = [reels[r].bytes add 3] div 4
+    if [buffer_room lt need] [
+        if [buffer] [ sys.free buffer ]
+        buffer = sys.alloc need
+        buffer_room = need
+    ]
+    str path = in_reel r, '/', n
+    int fd = sh.open_read path
+    int got = 0
+    if [fd ge 0] [
+        got = sh.read_all fd, buffer, reels[r].bytes, 10000
+        sh.touch path
+    ]
+    sh.shut fd
+    sys.free path
+    if [got lt reels[r].bytes] [ = 0 sub 1 ]
+    int slot = pix.take_raw 0, 0, reels[r].w, reels[r].h
+    if [slot lt 0] [ = slot ]
+    ptr int d = pix.imgs[slot].d
+    int many = reels[r].w mul reels[r].h
+    if [reels[r].form eq as_yuv] [ from_yuv r, buffer, d ]
+    if [reels[r].form eq as_plain] [ from_plain buffer, d, many ]
+    if [reels[r].form eq as_deep] [ from_deep buffer, d, many ]
+    = slot
+]
+
+fn shot_bytes [int k] float [
+    float b = pix.imgs[shots[k].slot].room
+    = b mul 4.0
+]
+
+# Lets go of the frames that were used longest ago, down to `most` megabytes,
+# but keeps the newest `safe`.
+fn thin_out [int most, int safe] int [
+    while [true] [
+        float total = 0.0
+        int count = 0
+        int old = 0 sub 1
+        int k = 0
+        while [k lt shot_count] [
+            if [shots[k].slot ge 0] [
+                total = total add [shot_bytes k]
+                count = count add 1
+                if [old lt 0] [ old = k ]
+                else [ if [shots[k].used lt shots[old].used] [ old = k ] ]
+            ]
+            k = k add 1
+        ]
+        if [count le safe or total le [most mul 1000000.0]] [ = 0 ]
+        pix.drop shots[old].slot
+        shots[old].slot = 0 sub 1
+    ]
+    = 0
+]
+
+# Frame `frame` of a video asset, large enough to be shown at `s` output
+# pixels for one of its own. A pix slot of the cache, or -1: do not change or
+# drop it. It stays valid until `tidy`.
+pub fn video [int asset, int frame, float s] int [
+    int none = 0 sub 1
+    int f = asset_file asset
+    if [f lt 0] [ = none ]
+    if [records[f].kind eq m.a_image] [ = image asset ]
+    if [records[f].kind ne m.a_video] [ = none ]
+    int div = 1
+    if [s le 0.5] [ div = 2 ]
+    if [s le 0.25] [ div = 4 ]
+    int r = reel_of f, div
+    if [r lt 0] [ = none ]
+    if [frame lt 0] [ frame = 0 ]
+    if [frame ge records[f].frames] [ frame = records[f].frames sub 1 ]
+    int end = sh.load reels[r].state
+    if [end gt 0 and frame ge end] [ frame = end sub 1 ]
+    tick = tick add 1
+    int k = 0
+    int empty = none
+    while [k lt shot_count] [
+        if [shots[k].slot lt 0] [ empty = k ]
+        else [ if [shots[k].reel eq r and shots[k].frame eq frame] [
+            shots[k].used = tick
+            = shots[k].slot
+        ] ]
+        k = k add 1
+    ]
+    int slot = none
+    int tries = 0
+    while [slot lt 0 and tries lt 3] [
+        if [fetch r, frame] [ slot = develop r, frame ]
+        else [
+            if [not past] [ = none ]
+            frame = [sh.load reels[r].state] sub 1
+        ]
+        tries = tries add 1
+    ]
+    if [slot lt 0] [ = none ]
+    # The decoder must know how far we are even when it is well ahead.
+    int j = 0
+    ptr int state = reels[r].state
+    while [j lt runs] [
+        if [frame ge state[word_of j, r_start] and frame le state[word_of j, r_head]] [
+            state[word_of j, r_wanted] = frame
+            state[word_of j, r_time] = sh.now []
+        ]
+        j = j add 1
+    ]
+    if [empty lt 0] [
+        if [shot_count eq shot_room] [
+            shot_room = shot_room mul 2 add 64
+            if [shots] [ shots = sys.realloc shots, shot_room ]
+            else [ shots = sys.alloc shot_room ]
+        ]
+        empty = shot_count
+        shot_count = shot_count add 1
+    ]
+    shots[empty] = Shot [r, frame, slot, tick]
+    thin_out [keep mul 4], 8
+    = slot
+]
+
+# Closes the files of pictures and lets go of all decoded frames. They are
+# there again as soon as somebody asks. Slots from before are not valid any
+# more.
+pub fn put_away [] int [
+    thin_out 0, 0
+    int f = 0
+    while [f lt file_count] [
+        close_image f
+        int k = 1
+        while [k lt 10] [
+            close_small f, k
+            k = k add 1
+        ]
+        f = f add 1
+    ]
+    = 0
+]
+
+# Call between two frames, and now and then while nothing happens. True while
+# decoders of this process are at work.
+pub fn tidy [] bool [
+    thin_out keep, 0
+    reap []
+    if [kid_count eq 0] [ = false ]
+    int r = 0
+    while [r lt reel_count] [
+        if [reels[r].file ge 0] [ mind r ]
+        r = r add 1
+    ]
+    clean []
+    = true
+]
+
+# Keeping the cache small.
+
+# The most megabytes on the disk.
+pub int most = 20000
+# While exporting, full size frames are thrown away soon after use.
+pub bool brief = false
+int cleaned = 0
+
+fn find_files [ptr Found g, str tail, int flags] int [
+    str base = cache_folder []
+    str pattern = str.slice '', 0, 0
+    int i = 0
+    int n = str.len base
+    while [i lt n] [
+        int c = str.at base, i
+        if [special c] [ pattern = onto pattern, '\\' ]
+        str one = str.slice base, i, [i add 1]
+        pattern = onto pattern, one
+        sys.free one
+        i = i add 1
+    ]
+    pattern = onto pattern, '/????????????????/'
+    pattern = onto pattern, tail
+    glob pattern, flags, null, g
+    sys.free pattern
+    = 0
+]
+
+# May this file be thrown away? Frames and their early forms, pictures and
+# sound. Not the small files that hold everything together.
+fn disposable [str path] bool [
+    int n = str.len path
+    int i = n
+    while [i gt 0] [
+        if [[str.at path, [i sub 1]] eq 47] [ break ]
+        i = i sub 1
+    ]
+    if [i ge n] [ = false ]
+    int c = str.at path, i
+    if [c ge 48 and c le 57] [ = true ]
+    str name = str.slice path, i, n
+    bool ok = [str.starts name, 'image'] or [str.eq name, 'sound']
+    sys.free name
+    = ok
+]
+
+# Removes what was used longest ago when the cache is too large. One process
+# at a time, at most every few seconds.
+pub fn clean [] int [
+    int t = sh.now []
+    int pause = 5000
+    if [brief] [ pause = 2000 ]
+    if [cleaned ne 0 and t sub cleaned lt pause] [ = 0 ]
+    cleaned = t
+    str mark = str.concat [cache_folder []], '/lock'
+    int fd = sh.open_both mark
+    if [fd lt 0] [
+        sys.free mark
+        = 0
+    ]
+    bool mine = sh.try_lock fd
+    int day = sh.today []
+    sh.look mark
+    if [day eq sh.changed] [ mine = false ]
+    if [mine] [
+        sh.touch mark
+        sweep day
+    ]
+    sys.free mark
+    sh.shut fd
+    = 0
+]
+
+fn sweep [int day] int [
+    ptr int disk = sys.alloc 64
+    float free_room = 100000000000.0
+    if [[statvfs [cache_folder []], disk] eq 0] [
+        free_room = disk[8]
+        if [disk[8] lt 0] [ free_room = free_room add 4294967296.0 ]
+        free_room = [free_room add [disk[9] mul 4294967296.0]] mul disk[2]
+    ]
+    sys.free disk
+    ptr Found g = sys.alloc 1
+    g[0].count = 0
+    g[0].paths = null
+    # 4: do not sort, 32: add to what was found.
+    find_files g, 'v?/*', 4
+    find_files g, 'image*', 36
+    find_files g, 'sound', 36
+    int n = g[0].count
+    ptr float sizes = sys.alloc [n add 1]
+    ptr int ages = sys.alloc [n add 1]
+    float total = 0.0
+    int i = 0
+    while [i lt n] [
+        str path = g[0].paths[i]
+        sizes[i] = 0.0
+        ages[i] = 0 sub 1
+        if [disposable path] [ if [sh.look path] [
+            int age = m.high 0, [day sub sh.changed]
+            bool large = contains path, '/v1/'
+            if [large and brief and age gt 10] [ unlink path ]
+            else [
+                if [large] [ age = age add 600 ]
+                sizes[i] = sh.size
+                ages[i] = age
+                total = total add sh.size
+            ]
+        ] ]
+        i = i add 1
+    ]
+    float limit = most mul 1000000.0
+    # Leave the disk at least as much as is used here.
+    if [limit gt [total add free_room] div 2.0] [ limit = [total add free_room] div 2.0 ]
+    if [total gt limit] [
+        # The age from which on enough goes away.
+        int young = 5
+        int old = 2000000000
+        while [old sub young gt 1] [
+            int middle = young add [[old sub young] div 2]
+            float gone = 0.0
+            i = 0
+            while [i lt n] [
+                if [ages[i] ge middle] [ gone = gone add sizes[i] ]
+                i = i add 1
+            ]
+            if [total sub gone le [limit mul 0.9]] [ young = middle ]
+            else [ old = middle ]
+        ]
+        i = 0
+        while [i lt n] [
+            if [ages[i] ge young] [ unlink g[0].paths[i] ]
+            i = i add 1
+        ]
+    ]
+    sys.free sizes
+    sys.free ages
+    globfree g
+    sys.free g
+    = 0
+]
+
+# Sound.
+
+# Room for three hours, as a file may grow while it is mapped.
+int sound_map = 2147479552
+
+fn in_folder [int f, str name] str [ = str.concat records[f].folder, name ]
+
+fn sound_running [int f] bool [
+    str path = in_folder f, '/sound-run'
+    int fd = sh.open_read path
+    sys.free path
+    if [fd lt 0] [ = false ]
+    bool busy = sh.is_locked fd
+    sh.shut fd
+    = busy
+]
+
+fn begin_sound [int f] int [
+    str path = in_folder f, '/sound-run'
+    int lock = sh.open_both path
+    sys.free path
+    if [lock lt 0] [ = 0 ]
+    if [not [sh.try_lock lock]] [
+        # Somebody else is faster.
+        sh.shut lock
+        = 0
+    ]
+    path = in_folder f, '/sound-log'
+    int errors = sh.open_write path
+    sys.free path
+    path = in_folder f, '/sound'
+    int out = sh.open_write path
+    sys.free path
+    str wanted = onto_int [str.concat '0:', ''], records[f].voice
+    begin_ffmpeg []
+    sh.arg2 '-progress', 'pipe:2'
+    sh.arg '-nostats'
+    sh.arg2 '-i', records[f].source
+    sh.arg2 '-map', wanted
+    # Starts where the picture starts, and fills holes with silence.
+    if [records[f].mono] [ sh.arg2 '-af', 'aresample=48000:async=1:first_pts=0,pan=stereo|c0=c0|c1=c0' ]
+    else [ sh.arg2 '-af', 'aresample=48000:async=1:first_pts=0' ]
+    sh.arg2 '-ac', '2'
+    sh.arg2 '-t', '11000'
+    sh.arg2 '-f', 's16le'
+    sh.arg 'pipe:1'
+    sh.gentle = 5
+    adopt [sh.launch [0 sub 1], out, errors, lock, null]
+    sh.gentle = 0
+    sys.free wanted
+    sh.shut out
+    sh.shut errors
+    sh.shut lock
+    = 0
+]
+
+# Maps the sound and sees how much there is by now.
+fn hear [int f] int [
+    if [records[f].voice_done] [ = 0 ]
+    bool running = sound_running f
+    str log = in_folder f, '/sound-log'
+    str path = in_folder f, '/sound'
+    bool there = sh.look path
+    bool done = false
+    if [not running] [
+        if [there] [ done = finished log ]
+        if [not done and records[f].voice_tries lt 3] [
+            records[f].voice_tries = records[f].voice_tries add 1
+            records[f].voice_count = 0
+            records[f].peak_count = 0
+            begin_sound f
+            there = sh.look path
+        ] else [ records[f].voice_done = true ]
+    ]
+    # Reading the log changed what `look` said last.
+    if [there] [ there = sh.look path ]
+    if [there] [
+        if [not records[f].voices] [
+            int fd = sh.open_read path
+            records[f].voices = sh.map fd, sound_map, false
+            sh.shut fd
+        ]
+        if [sh.size gt 2147479552.0] [ sh.size = 2147479552.0 ]
+        records[f].voice_count = [sh.size div 4.0] as int
+        if [done] [ sh.touch path ]
+    ]
+    sys.free path
+    sys.free log
+    = 0
+]
+
+fn sound_file [int asset] int [
+    int f = asset_file asset
+    if [f lt 0] [ = f ]
+    if [records[f].voice lt 0] [ = 0 sub 1 ]
+    hear f
+    if [patient] [
+        while [not records[f].voice_done] [
+            if [halted []] [ = 0 sub 1 ]
+            beat []
+            sh.rest 5000
+            reap []
+            hear f
+        ]
+    ]
+    = f
+]
+
+# The sound of an asset, stereo at 48 kHz, 16 bits a side in one int with the
+# left side in the low half. Null when there is none yet. Only the first
+# `sample_count` may be read; it grows while the file is being decoded, and
+# `sound_ready` says when that is all.
+pub fn samples [int asset] ptr int [
+    int f = sound_file asset
+    if [f lt 0] [ = null ]
+    if [records[f].voice_count eq 0] [ = null ]
+    = records[f].voices
+]
+pub fn sample_count [int asset] int [
+    int f = asset_file asset
+    if [f lt 0] [ = 0 ]
+    = records[f].voice_count
+]
+pub fn sound_ready [int asset] bool [
+    int f = asset_file asset
+    if [f lt 0] [ = true ]
+    = records[f].voice_done or records[f].voice lt 0
+]
+
+fn loudest [ptr int d, int from, int to] int [
+    int top = 0
+    int i = from
+    while [i lt to] [
+        int v = d[i]
+        int right = v shr 16
+        int left = [v shl 16] shr 16
+        if [left lt 0] [ left = 0 sub left ]
+        if [right lt 0] [ right = 0 sub right ]
+        if [left gt top] [ top = left ]
+        if [right gt top] [ top = right ]
+        i = i add 1
+    ]
+    = top
+]
+
+# The loudest value of every hundredth of a second, 0 to 1000. Null when there
+# is no sound yet; `peak_count` of them are known so far.
+pub fn peaks [int asset] ptr int [
+    int f = sound_file asset
+    if [f lt 0] [ = null ]
+    int want = records[f].voice_count div 480
+    if [records[f].voice_done and [records[f].voice_count mod 480] gt 0] [ want = want add 1 ]
+    if [want gt records[f].peak_room] [
+        int room = want mul 3 div 2 add 1000
+        if [records[f].peaks] [ records[f].peaks = sys.realloc records[f].peaks, room ]
+        else [ records[f].peaks = sys.alloc room ]
+        records[f].peak_room = room
+    ]
+    int i = records[f].peak_count
+    # A minute of sound at a time keeps the window fluid.
+    if [not patient and want gt i add 6000] [ want = i add 6000 ]
+    while [i lt want] [
+        int from = i mul 480
+        int top = loudest records[f].voices, from, [m.low [from add 480], records[f].voice_count]
+        records[f].peaks[i] = m.low 1000, [top mul 1000 div 32767]
+        i = i add 1
+    ]
+    if [i gt records[f].peak_count] [ records[f].peak_count = i ]
+    if [records[f].peak_count eq 0] [ = null ]
+    = records[f].peaks
+]
+# Whether somebody has already asked for them. Looking starts nothing.
+pub fn has_peaks [int asset] bool [
+    int f = asset_file asset
+    if [f lt 0] [ = false ]
+    = records[f].peak_count gt 0
+]
+pub fn peak_count [int asset] int [
+    int f = asset_file asset
+    if [f lt 0] [ = 0 ]
+    = records[f].peak_count
+]

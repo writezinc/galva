@@ -1,0 +1,785 @@
+# Blurring and sharpening.
+use './pix.zn' as pix
+use './fx_base.zn' as b
+
+pub fn gaussian [int img] int [
+    float sigma = b.long 'amount' mul 0.3
+    int way = b.pick 'direction'
+    bool repeat = b.on 'repeat'
+    if [sigma lt 0.01] [ = img ]
+    float sx = sigma
+    float sy = sigma
+    if [way eq 1] [ sy = 0.0 ]
+    if [way eq 2] [ sx = 0.0 ]
+    = b.blur_image img, sx, sy, repeat
+]
+
+pub fn box [int img] int [
+    float radius = b.long 'radius'
+    int passes = [b.num 'iterations' add 0.5] as int
+    int way = b.pick 'direction'
+    bool repeat = b.on 'repeat'
+    if [radius lt 0.01] [ = img ]
+    float rx = radius
+    float ry = radius
+    if [way eq 1] [ ry = 0.0 ]
+    if [way eq 2] [ rx = 0.0 ]
+    if [not repeat] [
+        float x = passes mul [rx add 1.0]
+        float y = passes mul [ry add 1.0]
+        if [rx eq 0.0] [ x = 0.0 ]
+        if [ry eq 0.0] [ y = 0.0 ]
+        img = b.spread img, x, y, x, y
+    ]
+    b.boxes pix.imgs[img].d, pix.imgs[img].x, pix.imgs[img].y, pix.imgs[img].w, pix.imgs[img].h, 4, rx, ry, passes, repeat
+    = img
+]
+
+# Averages the picture with itself, moved four times by a multiple of (dx, dy).
+fn four [int img, float dx, float dy] int [
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int to = pix.take_raw pix.imgs[img].x, pix.imgs[img].y, w, h
+    int sums = pix.take_raw 0, 0, w, 2
+    ptr float sum = pix.imgs[sums].d as ptr float
+    ptr int d = pix.imgs[img].d
+    ptr int o = pix.imgs[to].d
+    int row = w mul 4
+    int y = 0
+    while [y lt h] [
+        int i = 0
+        while [i lt row] [
+            sum[i] = 0.5
+            i = i add 1
+        ]
+        int c = 0
+        while [c lt 16] [
+            float at = [c div 4] sub 1.5
+            float x = at mul dx
+            float v = at mul dy
+            float fx = b.floor x
+            float fy = b.floor v
+            int ox = fx as int
+            int oy = fy as int
+            fx = x sub fx
+            fy = v sub fy
+            float part = 0.25
+            if [c band 1 eq 1] [
+                part = part mul fx
+                ox = ox add 1
+            ] else [ part = part mul [1.0 sub fx] ]
+            if [c band 2 eq 2] [
+                part = part mul fy
+                oy = oy add 1
+            ] else [ part = part mul [1.0 sub fy] ]
+            int from = y add oy
+            if [part gt 0.0001 and from ge 0 and from lt h] [
+                int first = 0
+                int last = w
+                if [ox lt 0] [ first = 0 sub ox ]
+                if [ox gt 0] [ last = w sub ox ]
+                int base = [from mul w add ox] mul 4
+                i = first mul 4
+                int end = last mul 4
+                while [i lt end] [
+                    sum[i] = sum[i] add [d[base add i] mul part]
+                    i = i add 1
+                ]
+            ]
+            c = c add 1
+        ]
+        int out = y mul row
+        i = 0
+        while [i lt row] [
+            o[out add i] = sum[i] as int
+            i = i add 1
+        ]
+        y = y add 1
+    ]
+    pix.drop sums
+    pix.drop img
+    = to
+]
+
+# A soft streak through every pixel, reaching (dx, dy) pixels to both sides.
+pub fn streak [int img, float dx, float dy] int [
+    float far = b.sqrt [dx mul dx add [dy mul dy]]
+    if [far lt 0.02] [ = img ]
+    int passes = 1
+    float all = 3.0
+    float power = 1.0
+    while [passes lt 8 and 2.0 mul far div all gt 1.25] [
+        power = power mul 3.0
+        all = all add [3.0 mul power]
+        passes = passes add 1
+    ]
+    float x = 2.0 mul dx div all
+    float y = 2.0 mul dy div all
+    while [passes gt 0] [
+        img = four img, x, y
+        x = x mul 3.0
+        y = y mul 3.0
+        passes = passes sub 1
+    ]
+    = img
+]
+
+pub fn directional [int img] int [
+    float angle = b.turn 'angle'
+    float far = b.long 'length'
+    float dx = b.sin angle mul far
+    float dy = b.cos angle mul [0.0 sub far]
+    if [far lt 0.02] [ = img ]
+    # straight ones stay exactly straight
+    if [b.fabs dx lt 0.001] [ dx = 0.0 ]
+    if [b.fabs dy lt 0.001] [ dy = 0.0 ]
+    float x = b.fabs dx add 1.0
+    float y = b.fabs dy add 1.0
+    if [dx eq 0.0] [ x = 0.0 ]
+    if [dy eq 0.0] [ y = 0.0 ]
+    img = b.spread img, x, y, x, y
+    = streak img, dx, dy
+]
+
+# Adds pixels `from` to `until` of one row of a turned and scaled picture to a sum: the place of pixel x is
+# (u + x * ux, v + x * vx) in the picture's own pixels. `count` learns how much
+# was there. What lies outside counts as nothing, or not at all when `skip`.
+fn lay_row [ptr int d, int dw, int dh, ptr float sum, ptr float count, int from, int until, float u, float v, float ux, float vx, float part, bool skip] int [
+    u = u sub 0.5
+    v = v sub 0.5
+    int x = from
+    while [x lt until] [
+        float cu = u add [x mul ux]
+        float cv = v add [x mul vx]
+        if [cu gt [0.0 sub 1.0] and cv gt [0.0 sub 1.0] and cu lt dw and cv lt dh] [
+            float fu = b.floor cu
+            float fv = b.floor cv
+            int ix = fu as int
+            int iy = fv as int
+            fu = cu sub fu
+            fv = cv sub fv
+            int o = x mul 4
+            if [ix ge 0 and iy ge 0 and ix lt dw sub 1 and iy lt dh sub 1] [
+                float k11 = fu mul fv mul part
+                float k10 = fu mul part sub k11
+                float k01 = fv mul part sub k11
+                float k00 = part sub k10 sub k01 sub k11
+                int p = [iy mul dw add ix] mul 4
+                int q = p add [dw mul 4]
+                sum[o] = sum[o] add [d[p] mul k00 add [d[p add 4] mul k10] add [d[q] mul k01] add [d[q add 4] mul k11]]
+                sum[o add 1] = sum[o add 1] add [d[p add 1] mul k00 add [d[p add 5] mul k10] add [d[q add 1] mul k01] add [d[q add 5] mul k11]]
+                sum[o add 2] = sum[o add 2] add [d[p add 2] mul k00 add [d[p add 6] mul k10] add [d[q add 2] mul k01] add [d[q add 6] mul k11]]
+                sum[o add 3] = sum[o add 3] add [d[p add 3] mul k00 add [d[p add 7] mul k10] add [d[q add 3] mul k01] add [d[q add 7] mul k11]]
+                count[x] = count[x] add part
+            ] else [
+                int c = 0
+                float seen = 0.0
+                while [c lt 4] [
+                    int jx = ix add [c band 1]
+                    int jy = iy add [c shr 1]
+                    if [jx ge 0 and jy ge 0 and jx lt dw and jy lt dh] [
+                        float kx = fu
+                        float ky = fv
+                        if [c band 1 eq 0] [ kx = 1.0 sub fu ]
+                        if [c shr 1 eq 0] [ ky = 1.0 sub fv ]
+                        float k = kx mul ky mul part
+                        int p = [jy mul dw add jx] mul 4
+                        sum[o] = sum[o] add [d[p] mul k]
+                        sum[o add 1] = sum[o add 1] add [d[p add 1] mul k]
+                        sum[o add 2] = sum[o add 2] add [d[p add 2] mul k]
+                        sum[o add 3] = sum[o add 3] add [d[p add 3] mul k]
+                        seen = seen add k
+                    ]
+                    c = c add 1
+                ]
+                if [not skip] [ seen = part ]
+                count[x] = count[x] add seen
+            ]
+        ] else [ if [not skip] [ count[x] = count[x] add part ] ]
+        x = x add 1
+    ]
+    = 0
+]
+
+# The same as lay_row for all four copies at once, where nothing has to be
+# asked any more. Writes the finished pixels. The sums are made in the same
+# order, so both ways give the same numbers. The pixels are structs here: with
+# numbers beside each other in one struct LLVM works on all four at once.
+struct Dot [
+    int r
+    int g
+    int b
+    int a
+]
+fn lay_inside [ptr int from_d, int dw, ptr int to_d, int row, int from, int until, ptr float us, ptr float vs, ptr float cs, ptr float ss, ptr float ps, float parts] int [
+    ptr Dot d = from_d as ptr Dot
+    ptr Dot o = to_d as ptr Dot
+    float f = parts
+    if [f lt 0.0001] [ f = 0.0001 ]
+    f = 1.0 div f
+    float u0 = us[0] sub 0.5
+    float v0 = vs[0] sub 0.5
+    float c0 = cs[0]
+    float s0 = ss[0]
+    float p0 = ps[0]
+    float u1 = us[1] sub 0.5
+    float v1 = vs[1] sub 0.5
+    float c1 = cs[1]
+    float s1 = ss[1]
+    float p1 = ps[1]
+    float u2 = us[2] sub 0.5
+    float v2 = vs[2] sub 0.5
+    float c2 = cs[2]
+    float s2 = ss[2]
+    float p2 = ps[2]
+    float u3 = us[3] sub 0.5
+    float v3 = vs[3] sub 0.5
+    float c3 = cs[3]
+    float s3 = ss[3]
+    float p3 = ps[3]
+    int x = from
+    while [x lt until] [
+        float x0 = u0 add [x mul c0]
+        float y0 = v0 add [x mul s0]
+        int ix0 = x0 as int
+        int iy0 = y0 as int
+        float fu0 = x0 sub ix0
+        float fv0 = y0 sub iy0
+        float d0 = fu0 mul fv0 mul p0
+        float b0 = fu0 mul p0 sub d0
+        float e0 = fv0 mul p0 sub d0
+        float a0 = p0 sub b0 sub e0 sub d0
+        int n0 = iy0 mul dw add ix0
+        int m0 = n0 add dw
+        float r = d[n0].r mul a0 add [d[n0 add 1].r mul b0] add [d[m0].r mul e0] add [d[m0 add 1].r mul d0]
+        float g = d[n0].g mul a0 add [d[n0 add 1].g mul b0] add [d[m0].g mul e0] add [d[m0 add 1].g mul d0]
+        float bb = d[n0].b mul a0 add [d[n0 add 1].b mul b0] add [d[m0].b mul e0] add [d[m0 add 1].b mul d0]
+        float a = d[n0].a mul a0 add [d[n0 add 1].a mul b0] add [d[m0].a mul e0] add [d[m0 add 1].a mul d0]
+        float x1 = u1 add [x mul c1]
+        float y1 = v1 add [x mul s1]
+        int ix1 = x1 as int
+        int iy1 = y1 as int
+        float fu1 = x1 sub ix1
+        float fv1 = y1 sub iy1
+        float d1 = fu1 mul fv1 mul p1
+        float b1 = fu1 mul p1 sub d1
+        float e1 = fv1 mul p1 sub d1
+        float a1 = p1 sub b1 sub e1 sub d1
+        int n1 = iy1 mul dw add ix1
+        int m1 = n1 add dw
+        r = r add [d[n1].r mul a1 add [d[n1 add 1].r mul b1] add [d[m1].r mul e1] add [d[m1 add 1].r mul d1]]
+        g = g add [d[n1].g mul a1 add [d[n1 add 1].g mul b1] add [d[m1].g mul e1] add [d[m1 add 1].g mul d1]]
+        bb = bb add [d[n1].b mul a1 add [d[n1 add 1].b mul b1] add [d[m1].b mul e1] add [d[m1 add 1].b mul d1]]
+        a = a add [d[n1].a mul a1 add [d[n1 add 1].a mul b1] add [d[m1].a mul e1] add [d[m1 add 1].a mul d1]]
+        float x2 = u2 add [x mul c2]
+        float y2 = v2 add [x mul s2]
+        int ix2 = x2 as int
+        int iy2 = y2 as int
+        float fu2 = x2 sub ix2
+        float fv2 = y2 sub iy2
+        float d2 = fu2 mul fv2 mul p2
+        float b2 = fu2 mul p2 sub d2
+        float e2 = fv2 mul p2 sub d2
+        float a2 = p2 sub b2 sub e2 sub d2
+        int n2 = iy2 mul dw add ix2
+        int m2 = n2 add dw
+        r = r add [d[n2].r mul a2 add [d[n2 add 1].r mul b2] add [d[m2].r mul e2] add [d[m2 add 1].r mul d2]]
+        g = g add [d[n2].g mul a2 add [d[n2 add 1].g mul b2] add [d[m2].g mul e2] add [d[m2 add 1].g mul d2]]
+        bb = bb add [d[n2].b mul a2 add [d[n2 add 1].b mul b2] add [d[m2].b mul e2] add [d[m2 add 1].b mul d2]]
+        a = a add [d[n2].a mul a2 add [d[n2 add 1].a mul b2] add [d[m2].a mul e2] add [d[m2 add 1].a mul d2]]
+        float x3 = u3 add [x mul c3]
+        float y3 = v3 add [x mul s3]
+        int ix3 = x3 as int
+        int iy3 = y3 as int
+        float fu3 = x3 sub ix3
+        float fv3 = y3 sub iy3
+        float d3 = fu3 mul fv3 mul p3
+        float b3 = fu3 mul p3 sub d3
+        float e3 = fv3 mul p3 sub d3
+        float a3 = p3 sub b3 sub e3 sub d3
+        int n3 = iy3 mul dw add ix3
+        int m3 = n3 add dw
+        r = r add [d[n3].r mul a3 add [d[n3 add 1].r mul b3] add [d[m3].r mul e3] add [d[m3 add 1].r mul d3]]
+        g = g add [d[n3].g mul a3 add [d[n3 add 1].g mul b3] add [d[m3].g mul e3] add [d[m3 add 1].g mul d3]]
+        bb = bb add [d[n3].b mul a3 add [d[n3 add 1].b mul b3] add [d[m3].b mul e3] add [d[m3 add 1].b mul d3]]
+        a = a add [d[n3].a mul a3 add [d[n3 add 1].a mul b3] add [d[m3].a mul e3] add [d[m3 add 1].a mul d3]]
+        int j = row add x
+        o[j].r = [r mul f add 0.5] as int
+        o[j].g = [g mul f add 0.5] as int
+        o[j].b = [bb mul f add 0.5] as int
+        o[j].a = [a mul f add 0.5] as int
+        x = x add 1
+    ]
+    = 0
+]
+
+# The pixels of a row of which all four copies lie well inside the picture:
+# from `in_from` up to `in_until`. Along a row the places go one way only, so it
+# is enough to look at both ends.
+int in_from = 0
+int in_until = 0
+fn well_inside [float at, int most] bool [ = at ge 0.0 and at lt [most sub 1.0] ]
+fn narrow [float at, float step, int most] int [
+    if [[b.fabs step] gt 0.000000001] [
+        float x0 = [0.0 sub at] div step
+        float x1 = [most sub 1.0 sub at] div step
+        if [x0 gt x1] [
+            float t = x0
+            x0 = x1
+            x1 = t
+        ]
+        if [x0 gt in_from] [ in_from = [b.low x0, [in_until mul 1.0]] as int ]
+        if [x1 lt in_until] [ in_until = [b.high [x1 add 2.0], 0.0] as int ]
+        if [in_until gt in_most] [ in_until = in_most ]
+    ]
+    while [in_from lt in_until] [
+        if [[well_inside [at add [in_from mul step]], most]] [ break ]
+        in_from = in_from add 1
+    ]
+    while [in_from lt in_until] [
+        if [[well_inside [at add [[in_until sub 1] mul step]], most]] [ break ]
+        in_until = in_until sub 1
+    ]
+    in_most = in_until
+    = 0
+]
+int in_most = 0
+
+# The average of four copies, each turned by `angle` and scaled by `scale`
+# once more around (cx, cy). The first is `start` steps away from the picture.
+# `keep` is the strength of each copy compared to the one before.
+pub fn four_around [int img, float cx, float cy, float angle, float grow, float start, float keep, bool skip] int [
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    float ox = pix.imgs[img].x
+    float oy = pix.imgs[img].y
+    int to = pix.take_raw pix.imgs[img].x, pix.imgs[img].y, w, h
+    int sums = pix.take_raw 0, 0, w, 3
+    ptr float sum = pix.imgs[sums].d as ptr float
+    ptr float us = sys.alloc 4
+    ptr float vs = sys.alloc 4
+    ptr float cs = sys.alloc 4
+    ptr float ss = sys.alloc 4
+    ptr float ps = sys.alloc 4
+    b.rows w
+    ptr float count = b.k
+    ptr int d = pix.imgs[img].d
+    ptr int o = pix.imgs[to].d
+    int y = 0
+    while [y lt h] [
+        in_from = 0
+        in_until = w
+        in_most = w
+        int c = 0
+        float part = 1.0
+        float parts = 0.0
+        while [c lt 4] [
+            float at = start add c
+            float size = b.exp [grow mul at]
+            float co = b.cos [angle mul at] mul size
+            float si = b.sin [angle mul at] mul size
+            float rx = ox add 0.5 sub cx
+            float ry = oy add y add 0.5 sub cy
+            float u = cx add [rx mul co] sub [ry mul si] sub ox
+            float v = cy add [rx mul si] add [ry mul co] sub oy
+            us[c] = u
+            vs[c] = v
+            cs[c] = co
+            ss[c] = si
+            ps[c] = part
+            parts = parts add part
+            narrow [u sub 0.5], co, w
+            narrow [v sub 0.5], si, h
+            part = part mul keep
+            c = c add 1
+        ]
+        int out = y mul w mul 4
+        # From a0 to a1 everything is inside, the rest is done with care.
+        int a0 = in_from
+        int a1 = in_until
+        if [a1 sub a0 lt 8] [
+            a0 = w
+            a1 = w
+        ]
+        int i = 0
+        while [i lt w] [
+            if [i eq a0] [
+                i = a1
+                if [i ge w] [ break ]
+            ]
+            count[i] = 0.0
+            sum[i mul 4] = 0.0
+            sum[i mul 4 add 1] = 0.0
+            sum[i mul 4 add 2] = 0.0
+            sum[i mul 4 add 3] = 0.0
+            i = i add 1
+        ]
+        c = 0
+        while [c lt 4] [
+            lay_row d, w, h, sum, count, 0, a0, us[c], vs[c], cs[c], ss[c], ps[c], skip
+            lay_row d, w, h, sum, count, a1, w, us[c], vs[c], cs[c], ss[c], ps[c], skip
+            c = c add 1
+        ]
+        if [a1 gt a0] [ lay_inside d, w, o, [y mul w], a0, a1, us, vs, cs, ss, ps, parts ]
+        i = 0
+        while [i lt w] [
+            if [i eq a0] [
+                i = a1
+                if [i ge w] [ break ]
+            ]
+            float f = count[i]
+            if [f lt 0.0001] [ f = 0.0001 ]
+            f = 1.0 div f
+            int j = i mul 4
+            o[out add j] = [sum[j] mul f add 0.5] as int
+            o[out add j add 1] = [sum[j add 1] mul f add 0.5] as int
+            o[out add j add 2] = [sum[j add 2] mul f add 0.5] as int
+            o[out add j add 3] = [sum[j add 3] mul f add 0.5] as int
+            i = i add 1
+        ]
+        y = y add 1
+    ]
+    pix.drop sums
+    pix.drop img
+    sys.free us
+    sys.free vs
+    sys.free cs
+    sys.free ss
+    sys.free ps
+    = to
+]
+
+pub fn radial [int img] int [
+    int kind = b.pick 'kind'
+    float amount = b.num 'amount'
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    if [amount lt 0.001] [ = img ]
+    # half of the way each pixel is smeared, in radians or as part of its
+    # distance from the center
+    float half = amount mul 0.005
+    if [kind eq 0] [ half = amount mul b.pi div 360.0 ]
+    float far = farthest img, cx, cy
+    img = b.spread img, [far mul half add 1.0], [far mul half add 1.0], [far mul half add 1.0], [far mul half add 1.0]
+    if [b.bounded] [ img = inside_layer img ]
+    int passes = 1
+    float all = 3.0
+    float power = 1.0
+    while [passes lt 6 and 2.0 mul far mul half div all gt 1.5] [
+        power = power mul 3.0
+        all = all add [3.0 mul power]
+        passes = passes add 1
+    ]
+    float one = 2.0 mul half div all
+    while [passes gt 0] [
+        if [kind eq 0] [ img = four_around img, cx, cy, one, 0.0, [0.0 sub 1.5], 1.0, b.bounded ]
+        else [ img = four_around img, cx, cy, 0.0, one, [0.0 sub 1.5], 1.0, b.bounded ]
+        one = one mul 3.0
+        passes = passes sub 1
+    ]
+    = img
+]
+
+# How far the farthest corner of a picture is from a place.
+pub fn farthest [int img, float cx, float cy] float [
+    float x0 = b.fabs [pix.imgs[img].x sub cx]
+    float x1 = b.fabs [pix.imgs[img].x add pix.imgs[img].w sub cx]
+    float y0 = b.fabs [pix.imgs[img].y sub cy]
+    float y1 = b.fabs [pix.imgs[img].y add pix.imgs[img].h sub cy]
+    float x = b.high x0, x1
+    float y = b.high y0, y1
+    = b.sqrt [x mul x add [y mul y]]
+]
+
+# Cuts what was added outside the layer's own rectangle.
+fn inside_layer [int img] int [
+    int x0 = b.round_down [b.lx add 0.01]
+    int y0 = b.round_down [b.ly add 0.01]
+    int x1 = b.round_up [b.lx add b.lw sub 0.01]
+    int y1 = b.round_up [b.ly add b.lh sub 0.01]
+    int ax = pix.imgs[img].x
+    int ay = pix.imgs[img].y
+    int bx = ax add pix.imgs[img].w
+    int by = ay add pix.imgs[img].h
+    if [ax ge x0 and ay ge y0 and bx le x1 and by le y1] [ = img ]
+    if [ax lt x0] [ ax = x0 ]
+    if [ay lt y0] [ ay = y0 ]
+    if [bx gt x1] [ bx = x1 ]
+    if [by gt y1] [ by = y1 ]
+    if [bx le ax or by le ay] [ = img ]
+    int to = pix.fit img, ax, ay, [bx sub ax], [by sub ay]
+    pix.drop img
+    = to
+]
+
+# Lens blur: the average over a disc or a polygon. Running totals along each
+# row make a row of the shape as cheap as two pixels.
+
+# Where the shape begins and ends in the row `dy` below its middle: b.k, b.k2.
+fn spans [int reach, float radius, int sides, float angle] float [
+    float all = 0.0
+    int row = 0
+    while [row le reach mul 2] [
+        float left = 0.0
+        float right = 0.0
+        int i = 0
+        while [i lt 8] [
+            float y = row sub reach sub 0.5 add [[i add 0.5] div 8.0]
+            float x0 = 0.0 sub radius
+            float x1 = radius
+            if [sides eq 0] [
+                float in = radius mul radius sub [y mul y]
+                x1 = 0.0
+                if [in gt 0.0] [ x1 = b.sqrt in ]
+                x0 = 0.0 sub x1
+            ] else [
+                float edge = radius mul 1.16 mul b.cos [b.pi div sides]
+                x0 = 0.0 sub [radius mul 2.0]
+                x1 = radius mul 2.0
+                int e = 0
+                while [e lt sides] [
+                    float turn = angle add [b.tau mul [e add 0.5] div sides]
+                    float nx = b.sin turn
+                    float left_over = edge add [y mul b.cos turn]
+                    if [nx gt 0.0001] [ x1 = b.low x1, [left_over div nx] ]
+                    else [
+                        if [nx lt [0.0 sub 0.0001]] [ x0 = b.high x0, [left_over div nx] ]
+                        else [ if [left_over lt 0.0] [ x1 = x0 ] ]
+                    ]
+                    e = e add 1
+                ]
+                if [x1 lt x0] [
+                    x0 = 0.0
+                    x1 = 0.0
+                ]
+            ]
+            left = left add x0
+            right = right add x1
+            i = i add 1
+        ]
+        b.k[row] = left div 8.0
+        b.k2[row] = right div 8.0
+        all = all add [[right sub left] div 8.0]
+        row = row add 1
+    ]
+    = all
+]
+
+fn aperture [ptr int d, int w, int h, float radius, int sides, float angle, bool repeat] int [
+    int reach = b.round_up [radius mul 1.2 add 0.5]
+    b.rows [reach mul 2 add 1]
+    float all = spans reach, radius, sides, angle
+    if [all lt 0.01] [ = 0 ]
+    float part = 1.0 div all
+    int margin = reach add 2
+    int many = reach mul 2 add 1
+    int long = [w add [margin mul 2] add 1] mul 4
+    int rings = pix.take_raw 0, 0, [long div 2], [many add 1]
+    ptr float ring = pix.imgs[rings].d as ptr float
+    int copy = pix.take_raw 0, 0, w, h
+    ptr int o = pix.imgs[copy].d
+    ptr float left = b.k
+    ptr float right = b.k2
+    int made = 0
+    int y = 0
+    int row = w mul 4
+    while [y lt h] [
+        while [made lt h and made le y add reach] [
+            # running totals of a row
+            int at = [made mod many] mul long
+            int from = made mul row
+            int c = 0
+            while [c lt 4] [
+                float sum = 0.0
+                ring[at add c] = 0.0
+                int x = 0
+                while [x lt w add [margin mul 2]] [
+                    int i = x sub margin
+                    if [i ge 0 and i lt w] [ sum = sum add d[from add [i mul 4] add c] ]
+                    else [
+                        if [repeat] [
+                            if [i lt 0] [ i = 0 ] else [ i = w sub 1 ]
+                            sum = sum add d[from add [i mul 4] add c]
+                        ]
+                    ]
+                    ring[at add [[x add 1] mul 4] add c] = sum
+                    x = x add 1
+                ]
+                c = c add 1
+            ]
+            made = made add 1
+        ]
+        ptr float sum = ring
+        int base = many mul long
+        int i = 0
+        while [i lt row] [
+            sum[base add i] = 0.5
+            i = i add 1
+        ]
+        int n = 0
+        while [n lt many] [
+            int from = y add n sub reach
+            if [repeat] [
+                if [from lt 0] [ from = 0 ]
+                if [from ge h] [ from = h sub 1 ]
+            ]
+            if [from ge 0 and from lt h and right[n] gt left[n]] [
+                float r = right[n] add 0.5 add margin
+                float l = left[n] add 0.5 add margin
+                int ri = r as int
+                int li = l as int
+                float r1 = [r sub ri] mul part
+                float l1 = [l sub li] mul part
+                float r0 = part sub r1
+                float l0 = part sub l1
+                int at = [from mod many] mul long
+                int rp = at add [ri mul 4]
+                int lp = at add [li mul 4]
+                i = 0
+                while [i lt row] [
+                    sum[base add i] = sum[base add i] add [ring[rp add i] mul r0] add [ring[rp add 4 add i] mul r1] sub [ring[lp add i] mul l0] sub [ring[lp add 4 add i] mul l1]
+                    i = i add 1
+                ]
+            ]
+            n = n add 1
+        ]
+        int out = y mul row
+        i = 0
+        while [i lt row] [
+            o[out add i] = sum[base add i] as int
+            i = i add 1
+        ]
+        y = y add 1
+    ]
+    int i = 0
+    int count = row mul h
+    while [i lt count] [
+        d[i] = o[i]
+        i = i add 1
+    ]
+    pix.drop copy
+    = pix.drop rings
+]
+
+# Bright places shine more, so that they show the shape of the lens.
+fn boost [int img, float amount, float threshold] int [
+    int n = pix.imgs[img].w mul pix.imgs[img].h
+    ptr int d = pix.imgs[img].d
+    float scale = 1.0 div b.high [1.0 sub threshold], 0.02
+    float cap = b.cap
+    int i = 0
+    while [i lt n] [
+        int p = i mul 4
+        int most = d[p]
+        if [d[p add 1] gt most] [ most = d[p add 1] ]
+        if [d[p add 2] gt most] [ most = d[p add 2] ]
+        int al = d[p add 3]
+        if [al lt 1] [ al = 1 ]
+        float x = [[most mul 1.0] div al sub threshold] mul scale
+        if [x lt 0.0] [ x = 0.0 ]
+        if [x gt 1.0] [ x = 1.0 ]
+        float f = 1.0 add [x mul x mul amount]
+        float r = d[p] mul f
+        float g = d[p add 1] mul f
+        float u = d[p add 2] mul f
+        if [r gt cap] [ r = cap ]
+        if [g gt cap] [ g = cap ]
+        if [u gt cap] [ u = cap ]
+        d[p] = r as int
+        d[p add 1] = g as int
+        d[p add 2] = u as int
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn lens [int img] int [
+    float radius = b.long 'radius'
+    int shape = b.pick 'shape'
+    float angle = b.turn 'angle'
+    float amount = b.part_of 'highlights' mul 5.0
+    float threshold = b.part_of 'threshold'
+    bool repeat = b.on 'repeat'
+    if [radius lt 0.05] [ = img ]
+    int sides = 0
+    if [shape gt 0] [ sides = shape add 2 ]
+    float far = radius mul 1.2 add 2.0
+    if [not repeat] [ img = b.spread img, far, far, far, far ]
+    if [amount gt 0.0] [ boost img, amount, threshold ]
+    int f = b.coarser radius, 9.0
+    ptr int d = pix.imgs[img].d
+    int x = pix.imgs[img].x
+    int y = pix.imgs[img].y
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    if [f eq 1] [
+        aperture d, w, h, radius, sides, angle, repeat
+        = img
+    ]
+    int small = b.shrink d, x, y, w, h, 4, f, f, repeat
+    aperture pix.imgs[small].d, b.small_w, b.small_h, [radius div f], sides, angle, repeat
+    b.enlarge d, x, y, w, h, 4, small, f, f
+    pix.drop small
+    = img
+]
+
+# Adds the difference to a blurred copy. Straight colour is compared, so the
+# edges of the layer do not get a rim.
+fn crisp [int img, float sigma, float amount, float threshold] int [
+    int soft = b.blurred img, sigma, true
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    b.rows w
+    ptr float r = b.r
+    ptr float g = b.g
+    ptr float u = b.b
+    ptr float a = b.a
+    ptr int e = pix.imgs[soft].d
+    ptr int d = pix.imgs[img].d
+    int y = 0
+    while [y lt h] [
+        b.open_row img, y
+        int at = y mul w mul 4
+        int x = 0
+        while [x lt w] [
+            int i = at add [x mul 4]
+            int al = e[i add 3]
+            if [al lt 1] [ al = 1 ]
+            float f = 1.0 div al
+            float dr = r[x] sub [e[i] mul f]
+            float dg = g[x] sub [e[i add 1] mul f]
+            float du = u[x] sub [e[i add 2] mul f]
+            float k = amount
+            if [threshold gt 0.0] [
+                float size = [b.fabs dr add b.fabs dg add b.fabs du] div 3.0
+                float x1 = [size sub threshold] div threshold add 1.0
+                if [x1 lt 0.0] [ x1 = 0.0 ]
+                if [x1 gt 1.0] [ x1 = 1.0 ]
+                k = amount mul x1 mul x1
+            ]
+            r[x] = r[x] add [dr mul k]
+            g[x] = g[x] add [dg mul k]
+            u[x] = u[x] add [du mul k]
+            x = x add 1
+        ]
+        b.close_row img, y
+        y = y add 1
+    ]
+    pix.drop soft
+    = img
+]
+
+pub fn sharpen [int img] int [
+    float amount = b.part_of 'amount'
+    if [amount lt 0.0001] [ = img ]
+    = crisp img, [b.s mul 1.1], [amount mul 1.5], 0.0
+]
+
+pub fn unsharp [int img] int [
+    float amount = b.part_of 'amount'
+    float radius = b.long 'radius'
+    float threshold = b.part_of 'threshold'
+    if [amount lt 0.0001 or radius lt 0.01] [ = img ]
+    = crisp img, [radius mul 0.5], amount, [threshold mul 0.4]
+]

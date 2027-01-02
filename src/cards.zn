@@ -1,0 +1,174 @@
+# The moving pictures of the examples on the cards of the welcome window.
+#
+# assets/examples.jpg has a row for each example with twelve frames of it.
+# ffmpeg opens it next to us while the window is shown, and it is let go of
+# when the window closes. Without ffmpeg there are no pictures, only names.
+use 'rve' as rve
+use './kit.zn' as kit
+use './kit_core.zn' as core
+use './theme.zn' as theme
+use './shared.zn' as sh
+use './model.zn' as m
+extern fn getpid [] int
+extern fn unlink [str path] int
+extern fn sqrt [float x] float
+
+pub str folder = ''
+
+# The size of a frame in pixels of the screen. ffmpeg makes them just as large
+# as they are shown, which looks better than doing it while painting.
+int cell_w = 240
+int cell_h = 135
+int across = 12
+int rows = 3
+# The frame that stands for each of them while the mouse is elsewhere.
+fn still [int row] int [
+    = match row [
+        is 0 [ 5 ]
+        is 1 [ 9 ]
+        else [ 3 ]
+    ]
+]
+
+int nothing = 0
+int working = 1
+int there = 2
+int failed = 3
+int stage = 0
+int worker = 0
+int image = 0
+str file = ''
+
+fn begin [] int [
+    stage = failed
+    if [[str.len file] eq 0] [
+        str pid = int.str [getpid []]
+        file = str.concat '/tmp/galva-cards-', pid
+        sys.free pid
+    ]
+    str from = path.join folder, 'examples.jpg'
+    if [[sh.look from]] [
+        sh.begin 'ffmpeg'
+        sh.arg2 '-v', 'error'
+        sh.arg '-nostdin'
+        sh.arg2 '-i', from
+        str w = int.str [cell_w mul across]
+        str h = int.str [cell_h mul rows]
+        str size = str.concat w, 'x'
+        str all = str.concat size, h
+        sh.arg2 '-frames:v', '1'
+        sh.arg2 '-sws_flags', 'lanczos'
+        sh.arg2 '-s', all
+        sh.arg2 '-f', 'rawvideo'
+        sh.arg2 '-pix_fmt', 'bgra'
+        sh.arg2 '-y', file
+        sys.free w
+        sys.free h
+        sys.free size
+        sys.free all
+        worker = sh.launch [0 sub 1], [0 sub 1], [0 sub 1], [0 sub 1], null
+        if [worker gt 0] [ stage = working ]
+    ]
+    sys.free from
+    = 0
+]
+
+# Cuts the corners of every frame, as round as those of the card.
+fn cut_corners [ptr int d, float radius] int [
+    int size = [radius add 1.0] as int
+    int wide = cell_w mul across
+    int y = 0
+    while [y lt size] [
+        int x = 0
+        while [x lt size] [
+            float dx = radius sub x sub 0.5
+            float dy = radius sub y sub 0.5
+            float out = 0.0
+            if [dx gt 0.0 and dy gt 0.0] [ out = [sqrt [dx mul dx add [dy mul dy]]] sub radius add 0.5 ]
+            if [out gt 0.0] [
+                if [out gt 1.0] [ out = 1.0 ]
+                int alpha = [[1.0 sub out] mul 255.0] as int
+                int k = 0
+                while [k lt rows mul across] [
+                    int left = [k mod across] mul cell_w
+                    int top = [k div across] mul cell_h
+                    int j = 0
+                    while [j lt 4] [
+                        int px = left add x
+                        int py = top add y
+                        if [[j band 1] eq 1] [ px = left add cell_w sub 1 sub x ]
+                        if [j ge 2] [ py = top add cell_h sub 1 sub y ]
+                        int at = py mul wide add px
+                        d[at] = [d[at] band 16777215] bor [alpha shl 24]
+                        j = j add 1
+                    ]
+                    k = k add 1
+                ]
+            ]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = 0
+]
+
+fn finish [float radius] int [
+    stage = failed
+    int n = cell_w mul across mul cell_h mul rows
+    int fd = sh.open_read file
+    if [fd lt 0] [ = 0 ]
+    ptr int d = sys.alloc n
+    if [[sh.read_all fd, d, [n mul 4], 200] eq [n mul 4]] [
+        cut_corners d, radius
+        if [image le 0] [ image = rve.image_new 0, 0 ]
+        if [[rve.image_put image, d, [cell_w mul across], [cell_h mul rows]]] [ stage = there ]
+    ]
+    sys.free d
+    sh.shut fd
+    unlink file
+    = 0
+]
+
+# Example `row` in this rectangle with corners of `radius`. It plays while
+# `lively`. An empty card until the pictures are open. False without pictures.
+pub fn show [int row, float x, float y, float w, float h, float radius, bool lively] bool [
+    float scale = rve.stage_scale []
+    int pw = [w mul scale add 0.5] as int
+    int ph = [h mul scale add 0.5] as int
+    if [stage eq there and [pw ne cell_w or ph ne cell_h]] [ stage = nothing ]
+    if [stage eq nothing] [
+        cell_w = m.high 8, pw
+        cell_h = m.high 8, ph
+        begin []
+    ]
+    if [stage eq working] [
+        if [[sh.ended worker]] [
+            worker = 0
+            if [sh.result_code eq 0] [ finish [radius mul cell_w div w] ]
+            else [ stage = failed ]
+        ] else [
+            kit.later 20
+            kit.box x, y, w, h, radius, theme.s2
+            = true
+        ]
+    ]
+    if [stage eq there] [ if [[rve.image_lost image]] [ stage = nothing ] ]
+    if [stage ne there] [ = false ]
+    int at = still row
+    if [lively] [
+        at = [still row add [kit.now div 125]] mod across
+        kit.later [125 sub [kit.now mod 125]]
+    ]
+    rve.paint_image_part image, [at mul cell_w mul 1.0], [row mul cell_h mul 1.0], [cell_w mul 1.0], [cell_h mul 1.0], [[[x mul scale add 0.5] as int] div scale], [[[y mul scale add 0.5] as int] div scale], [cell_w div scale], [cell_h div scale], [core.part_of 1.0], true
+    = true
+]
+
+# The window is closed: nothing of it stays in memory.
+pub fn let_go [] int [
+    if [worker gt 0] [ sh.stop worker ]
+    worker = 0
+    if [image gt 0] [ rve.image_free image ]
+    image = 0
+    stage = nothing
+    = 0
+]

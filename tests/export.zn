@@ -1,0 +1,104 @@
+# One export of each kind, looked at with ffprobe, then a cancelled one.
+use '../src/model.zn' as m
+use '../src/render.zn' as render
+use '../src/export.zn' as export
+use '../src/media.zn' as media
+use '../src/shared.zn' as sh
+extern fn getpid [] int
+extern fn mkdir [str path, int mode] int
+int bad = 0
+str place = ''
+str project = ''
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn test_export [int c, str name, bool see_through, str wanted] int [
+    str path = str.concat place, name
+    export.clear = see_through
+    if [not [export.start project, c, 5, 25, 1, 80, true, path]] [
+        io.print export.problem
+        = check false, name
+    ]
+    while [export.stage eq export.st_running] [
+        export.pump []
+        sh.rest 5000
+    ]
+    if [export.stage ne export.st_finished] [ io.print export.problem ]
+    check [export.done eq 20], 'all frames'
+    sh.begin 'ffprobe'
+    sh.arg2 '-v', 'error'
+    sh.arg '-count_frames'
+    # How many packets a WAV is cut into depends on the FFmpeg version, so count its samples.
+    if [str.starts wanted, 'pcm'] [
+        sh.arg2 '-show_entries', 'stream=codec_name,duration_ts'
+    ] else [
+        sh.arg2 '-show_entries', 'stream=codec_name,width,height,pix_fmt,nb_read_frames'
+        sh.arg2 '-select_streams', 'v:0'
+    ]
+    sh.arg2 '-of', 'csv=p=0'
+    sh.arg path
+    sh.run 20000, 4000
+    if [not [str.eq sh.said, wanted]] [ io.print sh.said ]
+    = check [str.eq sh.said, wanted], name
+]
+fn main [] int [
+    int none = 0 sub 1
+    m.init []
+    render.init []
+    str pid = int.str [getpid []]
+    place = str.concat '/tmp/galva-export-', pid
+    mkdir place, 448
+    place = str.concat place, '/'
+    int c = m.new_comp 'Test', 161, 91, 29.97, 400
+    int l = m.new_layer c, m.l_solid, 'Box', none
+    int p = m.prop l, none, 'position'
+    m.add_key p, 0.0
+    m.set p, 30.0, 200.0, 50.0, 0.0, 0.0
+    project = m.save_text []
+    test_export c, 'a %d \'b\'.mp4', false, 'h264,162,92,yuv420p,20
+'
+    export.hevc = true
+    test_export c, 'h.mp4', false, 'hevc,162,92,yuv420p,20
+'
+    export.hevc = false
+    test_export c, 'a.webm', false, 'vp9,162,92,yuv420p,20
+'
+    test_export c, 'a.mov', false, 'prores,162,92,yuv422p10le,20
+'
+    test_export c, 'b.mov', true, 'prores,162,92,yuva444p12le,20
+'
+    test_export c, 'a.gif', false, 'gif,161,91,bgra,20
+'
+    test_export c, 'a.wav', false, 'pcm_s16le,32032
+'
+    check [export.command_render project, c, 0, 3, 1, 80, false, [str.concat place, 'p.png']], 'pictures'
+    check [sh.look [str.concat place, 'p-00002.png']], 'numbered pictures'
+    check [export.command_frame project, c, 7, [str.concat place, 'one.png']], 'one picture'
+    check [media.probe [str.concat place, 'one.png']], 'opens again'
+    check [media.w eq 161 and media.h eq 91], 'size of the picture'
+    check [not [export.command_frame project, c, 7, '/nowhere/one.png']], 'missing folder'
+    check [not [export.start project, c, 0, 5, 1, 80, true, 'x.abc']], 'unknown kind'
+
+    # Cancelled: nothing stays behind.
+    str path = str.concat place, 'cancel.mp4'
+    export.start project, c, 0, 400, 1, 80, true, path
+    sh.rest 150000
+    export.cancel []
+    check [export.stage eq export.st_cancelled], 'cancelled'
+    check [not [sh.look path]], 'no half file'
+    sh.begin 'find'
+    sh.arg2 place, '-name'
+    sh.arg '.galva*'
+    sh.run 5000, 1000
+    check [[str.len sh.said] eq 0], 'no temporary files'
+
+    sh.begin 'rm'
+    sh.arg2 '-r', place
+    sh.run 5000, 100
+    if [bad eq 0] [ io.print 'export ok' ]
+    = bad
+]

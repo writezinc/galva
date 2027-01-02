@@ -1,0 +1,272 @@
+# Texts that are much like each other, kept in little memory: the steps of undo.
+#
+# Some are kept whole. The others say how they come out of a whole one: take so
+# many bytes from there, then these that are new, and so on. None builds on one
+# that is not whole, so every text is there again in one go. When all that was
+# written about a whole text is as long as the text, the next one is kept whole.
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+extern fn memcmp [ptr int a, ptr int b, long n] int
+use './shared.zn' as sh
+
+struct Kept [
+    bool used
+    int base
+    int length
+    # How many others build on it, and whether it is still wanted itself.
+    int users
+    bool wanted
+    # The whole text or the new bytes, with their number.
+    bytes own
+    # Pairs: where to take from, below zero for the new bytes, and how many.
+    ptr int moves
+    int move_count
+]
+ptr Kept kept = null
+int kept_count = 0
+int kept_room = 0
+int base_now = -1
+int spent = 0
+
+# How many bytes all of it takes.
+pub int size = 0
+
+fn slot [] int [
+    int i = 0
+    while [i lt kept_count] [
+        if [not kept[i].used] [ = i ]
+        i = i add 1
+    ]
+    if [kept_count eq kept_room] [
+        kept_room = kept_room mul 2 add 32
+        if [kept] [ kept = sys.realloc kept, kept_room ]
+        else [ kept = sys.alloc kept_room ]
+    ]
+    kept_count = kept_count add 1
+    = kept_count sub 1
+]
+
+fn part_of [bytes b, int from] ptr int [ = sh.byte_at [[bytes.ptr b] as ptr int], from ]
+
+fn same [bytes a, int i, bytes b, int j, int n] bool [
+    = [memcmp [part_of a, i], [part_of b, j], n] eq 0
+]
+
+# What is being written: moves and the new bytes.
+ptr int moves = null
+int move_count = 0
+int move_room = 0
+bytes fresh = null
+int fresh_count = 0
+int fresh_room = 0
+
+fn move [int from, int n] int [
+    if [n le 0] [ = 0 ]
+    if [move_count gt 0] [
+        int last = move_count mul 2 sub 2
+        bool goes_on = from lt 0 and moves[last] lt 0
+        if [from ge 0 and moves[last] ge 0] [ goes_on = [moves[last] add moves[last add 1]] eq from ]
+        if [goes_on] [
+            moves[last add 1] = moves[last add 1] add n
+            = 0
+        ]
+    ]
+    if [move_count eq move_room] [
+        move_room = move_room mul 2 add 64
+        if [moves] [ moves = sys.realloc moves, [move_room mul 2] ]
+        else [ moves = sys.alloc [move_room mul 2] ]
+    ]
+    moves[move_count mul 2] = from
+    moves[move_count mul 2 add 1] = n
+    move_count = move_count add 1
+    = 0
+]
+
+fn write_new [bytes text, int from, int n] int [
+    if [n le 0] [ = 0 ]
+    if [fresh_count add n gt fresh_room] [
+        fresh_room = fresh_count add n mul 2 add 256
+        bytes more = bytes.alloc fresh_room
+        if [fresh] [
+            memcpy [part_of more, 0], [part_of fresh, 0], fresh_count
+            bytes.free fresh
+        ]
+        fresh = more
+    ]
+    memcpy [part_of fresh, fresh_count], [part_of text, from], n
+    fresh_count = fresh_count add n
+    = move [0 sub 1], n
+]
+
+# The end of the line that begins here, after its line feed.
+int mark = 0
+fn line_end [bytes b, int from, int to] int [
+    int h = 5381
+    while [from lt to] [
+        int c = bytes.at b, from
+        h = [h mul 33 add c] band 268435455
+        from = from add 1
+        if [c eq 10] [ break ]
+    ]
+    mark = h
+    = from
+]
+
+# Where the lines of the old text are, by a number made of their letters.
+ptr int places = null
+int place_room = 0
+
+fn compare [bytes old, int old_length, bytes text, int length] int [
+    move_count = 0
+    fresh_count = 0
+    int least = old_length
+    if [length lt least] [ least = length ]
+    int head = 0
+    while [head add 4096 le least] [
+        if [not [same old, head, text, head, 4096]] [ break ]
+        head = head add 4096
+    ]
+    while [head lt least] [
+        if [[bytes.at old, head] ne [bytes.at text, head]] [ break ]
+        head = head add 1
+    ]
+    int tail = 0
+    while [tail lt [least sub head]] [
+        if [[bytes.at old, [old_length sub tail sub 1]] ne [bytes.at text, [length sub tail sub 1]]] [ break ]
+        tail = tail add 1
+    ]
+    move 0, head
+    int old_end = old_length sub tail
+    int end = length sub tail
+    if [head eq old_end or head eq end] [
+        write_new text, head, [end sub head]
+        = move old_end, tail
+    ]
+    int lines = 1
+    int i = head
+    while [i lt old_end] [
+        if [[bytes.at old, i] eq 10] [ lines = lines add 1 ]
+        i = i add 1
+    ]
+    int room = 64
+    while [room lt [lines mul 2]] [ room = room mul 2 ]
+    if [room gt place_room] [
+        if [places] [ sys.free places ]
+        places = sys.alloc room
+        place_room = room
+    ]
+    i = 0
+    while [i lt room] [ places[i] = 0 i = i add 1 ]
+    # Places count from 1. Of lines that are the same, the first stands there.
+    i = head
+    while [i lt old_end] [
+        int next = line_end old, i, old_end
+        int at = [mark mul 7 add [mark shr 11]] band [room sub 1]
+        bool there = false
+        while [places[at] ne 0 and not there] [
+            int other = places[at] sub 1
+            if [other add next sub i le old_end] [ there = same old, other, old, i, [next sub i] ]
+            if [not there] [ at = [at add 1] band [room sub 1] ]
+        ]
+        if [not there] [ places[at] = i add 1 ]
+        i = next
+    ]
+    i = head
+    # Where the last piece ended in the old text.
+    int going = head
+    while [i lt end] [
+        int next = line_end text, i, end
+        int n = next sub i
+        int from = 0 sub 1
+        if [going add n le old_end] [ if [same old, going, text, i, n] [ from = going ] ]
+        if [from lt 0] [
+            int at = [mark mul 7 add [mark shr 11]] band [room sub 1]
+            while [places[at] ne 0 and from lt 0] [
+                int other = places[at] sub 1
+                if [other add n le old_end] [ if [same old, other, text, i, n] [ from = other ] ]
+                at = [at add 1] band [room sub 1]
+            ]
+        ]
+        if [from ge 0] [
+            move from, n
+            going = from add n
+        ] else [ write_new text, i, n ]
+        i = next
+    ]
+    = move old_end, tail
+]
+
+fn cost [int k] int [ = kept[k].move_count mul 8 add [bytes.len kept[k].own] ]
+
+# Keeps a copy of a text and returns its number.
+pub fn keep [str words] int [
+    bytes text = bytes.from_str words
+    int length = bytes.len text
+    int k = slot []
+    int none = 0 sub 1
+    if [base_now ge 0 and spent lt kept[base_now].length] [
+        compare kept[base_now].own, kept[base_now].length, text, length
+        int need = move_count mul 8 add fresh_count
+        if [need lt [length div 2]] [
+            ptr int copy = sys.alloc [move_count mul 2 add 1]
+            memcpy copy, moves, [move_count mul 8]
+            bytes piece = bytes.alloc fresh_count
+            if [fresh_count gt 0] [ memcpy [part_of piece, 0], [part_of fresh, 0], fresh_count ]
+            bytes.free text
+            kept[k] = Kept [true, base_now, length, 0, true, piece, copy, move_count]
+            kept[base_now].users = kept[base_now].users add 1
+            spent = spent add need
+            size = size add need
+            = k
+        ]
+    ]
+    kept[k] = Kept [true, none, length, 0, true, text, null, 0]
+    base_now = k
+    spent = 0
+    size = size add length
+    = k
+]
+
+# The text again. The caller frees it.
+pub fn text_of [int k] str [
+    if [kept[k].base lt 0] [ = bytes.to_str kept[k].own ]
+    bytes old = kept[kept[k].base].own
+    bytes out = bytes.alloc kept[k].length
+    int at = 0
+    int new = 0
+    int i = 0
+    while [i lt kept[k].move_count] [
+        int from = kept[k].moves[i mul 2]
+        int n = kept[k].moves[i mul 2 add 1]
+        if [from lt 0] [
+            memcpy [part_of out, at], [part_of kept[k].own, new], n
+            new = new add n
+        ] else [ memcpy [part_of out, at], [part_of old, from], n ]
+        at = at add n
+        i = i add 1
+    ]
+    str text = bytes.to_str out
+    bytes.free out
+    = text
+]
+
+fn free [int k] int [
+    size = size sub [cost k]
+    bytes.free kept[k].own
+    if [kept[k].moves] [ sys.free kept[k].moves ]
+    kept[k].used = false
+    if [base_now eq k] [ base_now = 0 sub 1 ]
+    = 0
+]
+
+# The text is no longer needed. A whole one stays while others build on it.
+pub fn drop [int k] int [
+    kept[k].wanted = false
+    if [kept[k].users gt 0] [ = 0 ]
+    int base = kept[k].base
+    free k
+    if [base ge 0] [
+        kept[base].users = kept[base].users sub 1
+        if [kept[base].users eq 0 and not kept[base].wanted] [ free base ]
+    ]
+    = 0
+]

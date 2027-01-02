@@ -1,0 +1,198 @@
+# What the example projects are built with. They are made of the same layers,
+# keyframes and effects that people use, so every part can be opened and changed.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './session.zn' as s
+use './presets.zn' as presets
+extern fn cos [float x] float
+extern fn sin [float x] float
+extern fn sqrt [float x] float
+
+# Easings, by their place in the presets.
+pub int linear = 0
+pub int easy = 1
+pub int slow_down = 3
+pub int gentle = 5
+pub int snappy = 6
+pub int fast = 7
+pub int leave = 8
+pub int back = 9
+pub int back_in = 10
+
+# The composition that is being built, and the layer itself instead of a part.
+pub int c = 0
+pub int own = 0
+
+# Setting things. `l` is a layer, `part` one of its parts or `own` for the layer
+# itself. Times are seconds of the composition.
+
+pub fn minus [float x] float [ = 0.0 sub x ]
+pub fn frame [float seconds] float [ = seconds mul m.comps[c].fps ]
+
+pub fn set [int l, int part, str key, float a, float b, float d] int [
+    int p = m.prop l, part, key
+    if [p lt 0] [ = 0 ]
+    m.props[p].v[0] = a
+    m.props[p].v[1] = b
+    m.props[p].v[2] = d
+    = 0
+]
+pub fn one [int l, int part, str key, float a] int [ = set l, part, key, a, 0.0, 0.0 ]
+pub fn color [int l, int part, str key, float r, float g, float b] int [
+    set l, part, key, r, g, b
+    m.props[m.prop l, part, key].v[3] = 1.0
+    = 0
+]
+
+pub fn add_key [int p, int l, float seconds, float a, float b, float d] int [
+    float t = m.to_layer l, [frame seconds]
+    m.add_key p, t
+    m.set p, t, a, b, d, 0.0
+    = m.key_at p, t
+]
+
+# From one value to another. The same way again adds to what is there.
+pub fn go3 [int l, int part, str key, float t0, float a0, float b0, float d0, float t1, float a1, float b1, float d1, int ease] int [
+    int p = m.prop l, part, key
+    if [p lt 0] [ = 0 ]
+    int i = add_key p, l, t0, a0, b0, d0
+    int j = add_key p, l, t1, a1, b1, d1
+    presets.ease_apply p, i, j, ease
+    = 0
+]
+pub fn go [int l, int part, str key, float t0, float a, float t1, float b, int ease] int [
+    = go3 l, part, key, t0, a, 0.0, 0.0, t1, b, 0.0, 0.0, ease
+]
+pub fn go2 [int l, int part, str key, float t0, float a0, float b0, float t1, float a1, float b1, int ease] int [
+    = go3 l, part, key, t0, a0, b0, 0.0, t1, a1, b1, 0.0, ease
+]
+pub fn size_to [int l, int part, float t0, float a, float t1, float b, int ease] int [
+    = go3 l, part, 'scale', t0, a, a, a, t1, b, b, b, ease
+]
+
+pub fn comp_of [str name, int w, int h, float fps, float seconds] int [
+    own = 0 sub 1
+    c = s.new_comp w, h, fps, [[seconds mul fps add 0.5] as int]
+    sys.free m.comps[c].name
+    m.comps[c].name = m.own name
+    m.main_comp = c
+    = c
+]
+
+# New layers lie on top of the ones before.
+pub fn layer [int kind, str name, float from, float to] int [
+    int l = m.new_layer c, kind, name, [0 sub 1]
+    m.layers[l].first = [frame from add 0.5] as int
+    m.layers[l].last = [frame to add 0.5] as int
+    = l
+]
+pub fn shape [int l, str key] int [ = m.new_part l, [cat.find_entry cat.in_shape, key] ]
+pub fn effect [int l, str key] int [ = m.new_part l, [cat.find_entry cat.in_effect, key] ]
+pub fn animator [int l] int [ = m.new_part l, [cat.find_entry cat.in_animator, 'animator'] ]
+pub fn place [int l, float x, float y] int [
+    float z = m.props[m.prop l, own, 'position'].v[2]
+    = set l, own, 'position', x, y, z
+]
+pub fn deep [int l, float x, float y, float z] int [
+    m.layers[l].three = true
+    = set l, own, 'position', x, y, z
+]
+
+# The parent's middle becomes this layer's origin.
+pub fn hang [int l, int parent] int [
+    m.layers[l].parent = parent
+    = 0
+]
+
+pub fn words [str text, str name, float from, float to, float size, int weight] int [
+    int l = layer m.l_text, name, from, to
+    m.set_words [m.prop l, own, 'source'], 0.0, text
+    one l, own, 'size', size
+    one l, own, 'weight', weight
+    = l
+]
+
+# A colour as it is written everywhere else: red, green and blue, 0 to 255.
+pub fn dye [int l, int part, str key, int r, int g, int b] int [ = color l, part, key, [r div 255.0], [g div 255.0], [b div 255.0] ]
+
+# From one colour to another.
+pub fn go_color [int l, int part, str key, float t0, int r0, int g0, int b0, float t1, int r1, int g1, int b1, int ease] int [
+    go3 l, part, key, t0, [r0 div 255.0], [g0 div 255.0], [b0 div 255.0], t1, [r1 div 255.0], [g1 div 255.0], [b1 div 255.0], ease
+    int p = m.prop l, part, key
+    int i = 0
+    while [i lt m.props[p].count] [
+        m.props[p].keys[i].v[3] = 1.0
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn face [int l, str family, int weight] int [
+    m.set_words [m.prop l, own, 'font'], 0.0, family
+    = one l, own, 'weight', weight
+]
+
+# An expression.
+pub fn says [int l, int part, str key, str text] int [
+    m.set_expr [m.prop l, part, key], text, true
+    = 0
+]
+
+# Another composition as a layer.
+pub fn nested [int of, str name, float from, float to] int [
+    int l = m.new_layer c, m.l_comp, name, of
+    m.layers[l].first = [frame from add 0.5] as int
+    m.layers[l].last = [frame to add 0.5] as int
+    = l
+]
+
+# A plain colour over everything.
+pub fn sheet [str name, float from, float to, int r, int g, int b] int [
+    int l = layer m.l_solid, name, from, to
+    dye l, own, 'color', r, g, b
+    = l
+]
+
+pub fn stroke [int l, int part, float width] int [
+    one l, part, 'fill_kind', 0.0
+    one l, part, 'stroke_on', 1.0
+    = one l, part, 'stroke_width', width
+]
+
+# The mark of Galva: an open ring that ends in a bar, and a keyframe in it.
+# `size` is how many pixels one of its 24 units has.
+pub fn mark_ring [int l, float size] int [
+    int p = shape l, 'path'
+    int slot = m.edit_path [m.prop l, p, 'path'], 0.0
+    int steps = 5
+    m.size_path slot, [steps add 2]
+    m.paths[slot].closed = false
+    float r = 8.6 mul size
+    float to = 0.0174532925
+    float from = minus 41.98
+    float turn = [minus 318.02] div steps
+    float arm = r mul 4.0 div 3.0 mul [sin [turn mul to div 4.0]] div [cos [turn mul to div 4.0]]
+    int i = 0
+    while [i le steps] [
+        float a = [from add [turn mul i]] mul to
+        float hx = [minus arm] mul [sin a]
+        float hy = arm mul [cos a]
+        float in_part = 1.0
+        float out_part = 1.0
+        if [i eq 0] [ in_part = 0.0 ]
+        if [i eq steps] [ out_part = 0.0 ]
+        m.set_point slot, i, [r mul [cos a]], [r mul [sin a]], [minus hx mul in_part], [minus hy mul in_part], [hx mul out_part], [hy mul out_part]
+        i = i add 1
+    ]
+    m.set_point slot, [steps add 1], [2.0 mul size], 0.0, 0.0, 0.0, 0.0, 0.0
+    stroke l, p, [4.0 mul size]
+    = p
+]
+pub fn mark_key [int l, float size] int [
+    int p = shape l, 'rect'
+    set l, p, 'size', [7.07 mul size], [7.07 mul size], 0.0
+    one l, p, 'round', [1.5 mul size]
+    set l, p, 'position', [0.2 mul size], 0.0, 0.0
+    one l, p, 'rotation', 45.0
+    = p
+]

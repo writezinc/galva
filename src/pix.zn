@@ -1,0 +1,231 @@
+# Pictures in memory while a frame is made. A pixel is four ints: red, green,
+# blue and alpha, premultiplied, where `one` (8192) is full. That leaves room
+# above white for glows and keeps soft gradients free of steps.
+#
+# A picture knows where it lies: its first pixel is at (x, y), in pixels of the
+# space it was drawn in, so cropped pictures and blurs that grow line up.
+extern fn memset [ptr int to, int byte, long n] ptr int
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+
+use './shared.zn' as sh
+
+pub int one = 8192
+
+pub struct Img [
+    pub bool used
+    pub int x
+    pub int y
+    pub int w
+    pub int h
+    pub int room
+    pub ptr int d
+    # Above zero when the pixels belong to somebody else, see shelf.zn.
+    pub int lent
+    # When it was given back.
+    int since
+]
+
+pub ptr Img imgs = null
+pub int img_count = 0
+int img_room = 0
+# Buffers nobody uses are kept for the next picture, up to this many ints in
+# all. More is given back, or every render process would hold its busiest
+# moment for ever.
+pub int idle_most = 12000000
+int idle = 0
+int clock = 0
+
+# A place for a picture without pixels, never -1.
+fn new_slot [] int [
+    int i = 0
+    while [i lt img_count] [
+        if [not imgs[i].used and not imgs[i].d] [ = i ]
+        i = i add 1
+    ]
+    if [img_count eq img_room] [
+        img_room = img_room mul 2 add 32
+        if [imgs] [ imgs = sys.realloc imgs, img_room ]
+        else [ imgs = sys.alloc img_room ]
+    ]
+    img_count = img_count add 1
+    = i
+]
+
+# A picture whose pixels are somebody else's. `who` is above zero. `hand_back`
+# ends it.
+pub fn lend [ptr int d, int x, int y, int w, int h, int who] int [
+    int i = new_slot []
+    imgs[i] = Img [true, x, y, w, h, 0, d, who, 0]
+    = i
+]
+pub fn hand_back [int i] int [
+    imgs[i].used = false
+    imgs[i].d = null
+    imgs[i].room = 0
+    imgs[i].lent = 0
+    = 0
+]
+
+# A picture of this size with unknown contents. Returns its slot, never -1
+# unless memory runs out. Give it back with `drop`; buffers are used again, but
+# only for pictures of about their size, or small ones would hold large ones.
+pub fn take_raw [int x, int y, int w, int h] int [
+    if [w lt 1] [ w = 1 ]
+    if [h lt 1] [ h = 1 ]
+    # More than two gigabytes would not fit an int, and nobody needs them.
+    if [w gt 130000000 div h] [ = 0 sub 1 ]
+    int need = w mul h mul 4
+    int most = need add need add 4096
+    int best = 0 sub 1
+    int i = 0
+    while [i lt img_count] [
+        if [not imgs[i].used and imgs[i].room ge need and imgs[i].room le most] [
+            if [best lt 0] [ best = i ]
+            else [ if [imgs[i].room lt imgs[best].room] [ best = i ] ]
+        ]
+        i = i add 1
+    ]
+    if [best lt 0] [
+        best = new_slot []
+        imgs[best].lent = 0
+        imgs[best].room = need
+        imgs[best].d = sys.alloc need
+        if [not imgs[best].d] [
+            # What is kept for later may be all that is missing.
+            trim []
+            imgs[best].d = sys.alloc need
+        ]
+        if [imgs[best].d] [ sh.in_large_pages imgs[best].d, need ]
+        if [not imgs[best].d] [
+            imgs[best].room = 0
+            imgs[best].used = false
+            = 0 sub 1
+        ]
+    ] else [ idle = idle sub imgs[best].room ]
+    imgs[best].used = true
+    imgs[best].x = x
+    imgs[best].y = y
+    imgs[best].w = w
+    imgs[best].h = h
+    = best
+]
+
+pub fn wipe [int i] int [
+    int n = imgs[i].w mul imgs[i].h mul 4
+    ptr int d = imgs[i].d
+    int k = 0
+    while [k lt n] [
+        d[k] = 0
+        k = k add 1
+    ]
+    = i
+]
+
+# The same, all transparent.
+pub fn take [int x, int y, int w, int h] int [
+    int i = take_raw x, y, w, h
+    if [i lt 0] [ = i ]
+    = wipe i
+]
+
+pub fn drop [int i] int [
+    if [i lt 0 or i ge img_count] [ = 0 ]
+    if [not imgs[i].used or imgs[i].lent gt 0] [ = 0 ]
+    clock = clock add 1
+    imgs[i].used = false
+    imgs[i].since = clock
+    idle = idle add imgs[i].room
+    # What has been waiting longest goes first.
+    while [idle gt idle_most] [
+        int old = 0 sub 1
+        int k = 0
+        while [k lt img_count] [
+            if [not imgs[k].used and imgs[k].room gt 0] [
+                if [old lt 0] [ old = k ]
+                else [ if [imgs[k].since lt imgs[old].since] [ old = k ] ]
+            ]
+            k = k add 1
+        ]
+        if [old lt 0] [
+            idle = 0
+            break
+        ]
+        let_go old
+    ]
+    = 0
+]
+
+fn let_go [int i] int [
+    sys.free imgs[i].d
+    idle = idle sub imgs[i].room
+    imgs[i].d = null
+    imgs[i].room = 0
+    = 0
+]
+
+# The numbers in all buffers that are kept for later.
+pub fn waiting [] int [ = idle ]
+
+# Frees every buffer that is not in use.
+pub fn trim [] int [
+    int i = 0
+    while [i lt img_count] [
+        if [not imgs[i].used and imgs[i].d] [ let_go i ]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn copy [int from] int [
+    int to = take_raw imgs[from].x, imgs[from].y, imgs[from].w, imgs[from].h
+    if [to lt 0] [ = to ]
+    int n = imgs[from].w mul imgs[from].h mul 4
+    ptr int a = imgs[from].d
+    ptr int b = imgs[to].d
+    int k = 0
+    while [k lt n] [
+        b[k] = a[k]
+        k = k add 1
+    ]
+    = to
+]
+
+# A new picture covering another rectangle, with whatever `from` has there and
+# nothing around it. `from` stays.
+pub fn fit [int from, int x, int y, int w, int h] int [
+    int to = take x, y, w, h
+    if [to lt 0] [ = to ]
+    w = imgs[to].w
+    h = imgs[to].h
+    int row = 0
+    int left = imgs[from].x sub x
+    int first = 0
+    int last = w
+    if [left gt 0] [ first = left ]
+    if [left add imgs[from].w lt w] [ last = left add imgs[from].w ]
+    ptr int a = imgs[from].d
+    ptr int b = imgs[to].d
+    while [row lt h] [
+        int other = row add y sub imgs[from].y
+        if [other ge 0 and other lt imgs[from].h] [
+            int k = first mul 4
+            int end = last mul 4
+            int ra = other mul imgs[from].w mul 4 sub [left mul 4]
+            int rb = row mul w mul 4
+            while [k lt end] [
+                b[rb add k] = a[ra add k]
+                k = k add 1
+            ]
+        ]
+        row = row add 1
+    ]
+    = to
+]
+
+# Room around a picture, for effects that spread. Gives `from` back.
+pub fn grow [int from, int left, int top, int right, int bottom] int [
+    if [left le 0 and top le 0 and right le 0 and bottom le 0] [ = from ]
+    int to = fit from, [imgs[from].x sub left], [imgs[from].y sub top], [imgs[from].w add left add right], [imgs[from].h add top add bottom]
+    if [to ge 0] [ drop from ]
+    = to
+]

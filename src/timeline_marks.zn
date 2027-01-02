@@ -1,0 +1,245 @@
+# Markers in the timeline: those of the composition in a lane of the ruler,
+# those of a layer on its bar. All can be dragged; what else they can do is in
+# their menu.
+use 'rve' as rve
+use './model.zn' as m
+use './session.zn' as s
+use './kit.zn' as kit
+use './theme.zn' as theme
+use './timeline_view.zn' as tv
+use './timeline_menus.zn' as menus
+
+int g_mark = 5441
+int none = -1
+
+# The lane is only there when the composition has markers.
+float lane_h = 19.0
+pub fn lane [] float [
+    if [s.has_comp []] [ if [[m.next_marker none, s.comp, none] ge 0] [ = lane_h ] ]
+    = 0.0
+]
+
+# Everything here counts in frames of the composition.
+fn long_of [int i] float [
+    int l = m.markers[i].layer
+    if [l ge 0] [ = m.markers[i].long mul m.layers[l].stretch div 100.0 ]
+    = m.markers[i].long
+]
+
+# Dragging. Selected ones go together, `held` is the one under the mouse.
+int held = -1
+float held_at = 0.0
+float held_long = 0.0
+float gone = 0.0
+bool longer = false
+bool was_picked = false
+
+fn press [int i, bool length] int [
+    was_picked = m.markers[i].picked
+    if [not was_picked] [
+        if [not kit.shift] [ s.clear_selection [] ]
+        m.markers[i].picked = true
+    ]
+    held = i
+    held_at = s.marker_at i
+    held_long = long_of i
+    gone = 0.0
+    longer = length or kit.alt
+    = 0
+]
+fn move_all [float by] int [
+    int i = 0
+    while [i lt m.marker_count] [
+        if [m.markers[i].picked] [ s.put_marker i, [s.marker_at i add by] ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Once a frame, before anything is drawn.
+pub fn drag [] int [
+    if [held lt 0] [ = 0 ]
+    if [held ge m.marker_count] [
+        held = none
+        = 0
+    ]
+    if [not kit.held g_mark and not kit.let_go g_mark] [
+        held = none
+        = 0
+    ]
+    bool ends = kit.let_go g_mark
+    if [not kit.moved] [
+        if [ends] [
+            if [was_picked] [
+                if [kit.shift] [ m.markers[held].picked = false ]
+                else [
+                    s.clear_selection []
+                    m.markers[held].picked = true
+                ]
+            ]
+            held = none
+        ]
+        = 0
+    ]
+    if [kit.key eq kit.key_escape] [
+        kit.use_key []
+        if [longer] [ stretch_to held_long ]
+        else [ move_all [0.0 sub gone] ]
+        kit.drop_hold []
+        held = none
+        = s.live []
+    ]
+    tv.push kit.mx
+    float by = tv.round [kit.move_x div tv.px]
+    if [longer] [
+        float end = held_at add held_long add by
+        if [tv.snapping []] [ end = tv.round [tv.snap end] ]
+        stretch_to [tv.largest 0.0, [end sub held_at]]
+    ] else [
+        float to = held_at add by
+        if [tv.snapping []] [ to = tv.round [tv.snap to] ]
+        if [m.markers[held].layer lt 0] [ to = tv.between to, 0.0, [tv.frames [] sub 1.0] ]
+        by = to sub held_at
+        move_all [by sub gone]
+        gone = by
+    ]
+    s.live []
+    if [not ends] [ = 0 ]
+    held = none
+    m.sort_markers []
+    if [longer] [ = s.done 'Change marker', 0 ]
+    = s.done 'Move marker', 0
+]
+fn stretch_to [float long] int [
+    int l = m.markers[held].layer
+    if [l ge 0] [ long = long mul 100.0 div m.layers[l].stretch ]
+    m.markers[held].long = long
+    = 0
+]
+
+# Places to snap to, for markers and for everything else.
+pub fn snaps [] int [
+    int i = 0
+    while [i lt m.marker_count] [
+        int l = m.markers[i].layer
+        bool here = m.markers[i].comp eq s.comp
+        if [l ge 0] [ here = m.layers[l].comp eq s.comp ]
+        if [here and not m.markers[i].picked] [
+            tv.snap_add [s.marker_at i]
+            if [m.markers[i].long gt 0.0] [ tv.snap_add [s.marker_at i add long_of i] ]
+        ]
+        i = i add 1
+    ]
+    = i
+]
+
+# True when a press on it began just now.
+fn answer [int i, float x, float y, float w, float h, float tail] bool [
+    if [kit.over x, y, w, h] [
+        str text = m.markers[i].words
+        if [[str.len text] eq 0] [ text = 'Marker without words' ]
+        kit.tip_on x, y, w, h, text, ''
+    ]
+    if [kit.right_click x, y, w, h] [
+        if [not m.markers[i].picked] [
+            s.clear_selection []
+            m.markers[i].picked = true
+        ]
+        menus.marker_menu i
+        = false
+    ]
+    if [kit.double_click x, y, w, h] [
+        s.clear_selection []
+        m.markers[i].picked = true
+        menus.send 'edit-marker'
+        = false
+    ]
+    if [tail gt 0.0 and [kit.over tail, y, 6.0, h]] [ kit.cursor rve.cursor_ew ]
+    if [not [kit.touch g_mark, x, y, w, h]] [ = false ]
+    press i, [tail gt 0.0 and kit.mx ge tail]
+    = true
+]
+
+# The lane of the composition's markers.
+pub fn lane_row [float y] bool [
+    bool began = false
+    float h = lane_h sub 4.0
+    float to_right = tv.x add tv.w add 7.0
+    int after = m.next_marker none, s.comp, none
+    while [after ge 0] [
+        int i = after
+        after = m.next_marker i, s.comp, none
+        float x = tv.x_of [s.marker_at i]
+        float room = to_right sub x
+        if [after ge 0] [ room = tv.x_of [s.marker_at after] sub x sub 2.0 ]
+        float long = m.markers[i].long mul tv.px
+        str text = m.markers[i].words
+        float wide = 8.0
+        if [[str.len text] gt 0] [ wide = kit.width text, 11.0, 500 add 14.0 ]
+        wide = tv.least wide, [tv.largest room, 8.0]
+        float all = tv.largest wide, long
+        if [x gt to_right or [x add all] lt [tv.x sub 10.0]] [ continue ]
+        int tint = theme.label m.markers[i].tint
+        bool hot = kit.over x, y, all, h
+        bool on = m.markers[i].picked
+        int ground = kit.mix theme.s1, tint, 0.26
+        int ink = theme.tx
+        if [hot] [ ground = kit.mix theme.s1, tint, 0.38 ]
+        if [on] [
+            ground = tint
+            ink = theme.label_ink
+        ]
+        if [long gt wide] [ kit.box x, y, long, h, 5.0, [kit.mix theme.s1, tint, 0.16] ]
+        kit.box x, y, wide, h, 5.0, ground
+        if [not on] [
+            kit.clip x, y, 3.0, h
+            kit.box x, y, wide, h, 5.0, tint
+            kit.unclip []
+        ]
+        if [long gt 0.0] [ rve.paint_round x, [y add h add 1.0], long, 2.0, 1.0, tint, 230 ]
+        if [wide gt 16.0] [ kit.words [x add 8.0], y, [wide sub 11.0], h, text, 11.0, 500, ink, 0 ]
+        float tail = 0.0
+        if [long ge 14.0] [ tail = x add long sub 6.0 ]
+        if [answer i, x, y, all, h, tail] [ began = true ]
+    ]
+    = began
+]
+
+# Markers on a bar. `quiet` when keyframes are drawn there too: then their words
+# only show under the mouse.
+pub fn under [int l, float y] int [
+    int i = m.next_marker none, 0, l
+    while [i ge 0] [
+        if [kit.over [tv.x_of [s.marker_at i] sub 5.0], y, 10.0, 11.0] [ = i ]
+        i = m.next_marker i, 0, l
+    ]
+    = none
+]
+pub fn on_bar [int l, float y, float h, float end, int ink, bool quiet] bool [
+    bool began = false
+    int after = m.next_marker none, 0, l
+    while [after ge 0] [
+        int i = after
+        after = m.next_marker i, 0, l
+        float x = tv.x_of [s.marker_at i]
+        if [x lt [tv.x sub 20.0] or x gt [tv.x add tv.w add 10.0]] [ if [m.markers[i].long eq 0.0] [ continue ] ]
+        int tint = theme.label m.markers[i].tint
+        bool hot = kit.over [x sub 5.0], y, 10.0, 11.0
+        if [m.markers[i].long gt 0.0] [ rve.paint_round x, y, [[long_of i] mul tv.px], 3.0, 1.5, tint, 230 ]
+        # A tag with a stem, with an edge around it so it stays apart from the bar.
+        rve.paint_round [x sub 1.75], y, 3.5, h, 1.75, theme.s1, 255
+        rve.paint_round [x sub 5.5], [y sub 1.0], 11.0, 11.0, 4.0, theme.s1, 255
+        rve.paint_round [x sub 0.75], [y add 1.0], 1.5, [h sub 2.0], 0.75, tint, 255
+        int face = tint
+        if [hot or m.markers[i].picked] [ face = theme.tx ]
+        kit.box [x sub 4.5], y, 9.0, 9.0, 3.0, face
+        str text = m.markers[i].words
+        if [not quiet and [str.len text] gt 0] [
+            float room = end sub x sub 14.0
+            if [after ge 0] [ room = tv.least room, [tv.x_of [s.marker_at after] sub x sub 16.0] ]
+            if [room gt 18.0] [ kit.words [x add 9.0], y, room, h, text, 11.0, 500, ink, 0 ]
+        ]
+        if [not m.layers[l].locked] [ if [answer i, [x sub 5.0], y, 10.0, 11.0, 0.0] [ began = true ] ]
+    ]
+    = began
+]

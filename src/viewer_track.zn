@@ -1,0 +1,186 @@
+# The boxes of track points: the pattern that is looked for, the part of the
+# picture where it is looked for, and the way it went.
+use 'rve' as rve
+use './model.zn' as m
+use './value.zn' as value
+use './space.zn' as space
+use './session.zn' as s
+use './theme.zn' as look
+use './track.zn' as track
+use './viewer_eye.zn' as eye
+
+# What `box_near` found: the point's part, and 1 for the pattern or 2 for where
+# it is looked for.
+pub int box_part = 0
+pub int box_kind = 0
+
+# The point's numbers now.
+float mid_x = 0.0
+float mid_y = 0.0
+float half = 0.0
+float around = 0.0
+
+fn shown [int part] bool [
+    if [not m.parts[part].used or not m.parts[part].on] [ = false ]
+    int l = m.parts[part].layer
+    if [m.layers[l].comp ne s.comp or not m.layers[l].picked or m.layers[l].locked or not m.layers[l].fx] [ = false ]
+    if [not [track.is_point part]] [ = false ]
+    float t = s.playhead
+    if [not [space.visible l, t]] [ = false ]
+    = read part
+]
+fn read [int part] bool [
+    int l = m.parts[part].layer
+    float own = s.now l
+    value.at [m.prop l, part, 'wide'], own
+    half = value.r0 div 2.0
+    value.at [m.prop l, part, 'reach'], own
+    around = half add value.r0
+    value.at [m.prop l, part, 'point'], own
+    mid_x = value.r0
+    mid_y = value.r1
+    float t = s.playhead
+    = space.layer_matrix l, t
+]
+
+arr float 4 sx = [0.0, 0.0, 0.0, 0.0]
+arr float 4 sy = [0.0, 0.0, 0.0, 0.0]
+# The corners of a box on the screen, in the order of a clock.
+fn corners [float size] bool [
+    int i = 0
+    while [i lt 4] [
+        float dx = size
+        float dy = size
+        if [i eq 0 or i eq 3] [ dx = 0.0 sub size ]
+        if [i lt 2] [ dy = 0.0 sub size ]
+        space.map [mid_x add dx], [mid_y add dy]
+        if [space.pw le 0.0] [ = false ]
+        sx[i] = eye.across space.px
+        sy[i] = eye.down_at space.py
+        i = i add 1
+    ]
+    = true
+]
+
+pub fn box_near [float x, float y] bool [
+    int part = 0
+    box_kind = 0
+    while [part lt m.part_count] [
+        if [shown part] [
+            int kind = 1
+            while [kind le 2] [
+                float size = half
+                if [kind eq 2] [ size = around ]
+                if [corners size] [
+                    int i = 0
+                    while [i lt 4] [
+                        if [eye.distance x, y, sx[i], sy[i] lt 8.0] [
+                            box_part = part
+                            box_kind = kind
+                            = true
+                        ]
+                        i = i add 1
+                    ]
+                ]
+                kind = kind add 1
+            ]
+        ]
+        part = part add 1
+    ]
+    = false
+]
+
+# A corner goes to this place of the composition.
+pub fn box_drag [float x, float y] int [
+    if [not [read box_part]] [ = 0 ]
+    if [not space.inverse []] [ = 0 ]
+    space.unmap x, y
+    if [space.pw le 0.0] [ = 0 ]
+    float size = eye.most [eye.magnitude [space.px sub mid_x]], [eye.magnitude [space.py sub mid_y]]
+    int l = m.parts[box_part].layer
+    float own = s.now l
+    if [box_kind eq 1] [
+        m.set [m.prop l, box_part, 'wide'], own, [eye.within [eye.nearest_whole [size mul 2.0]], 8.0, 1000.0], 0.0, 0.0, 0.0
+    ] else [
+        m.set [m.prop l, box_part, 'reach'], own, [eye.within [eye.nearest_whole [size sub half]], 2.0, 1000.0], 0.0, 0.0, 0.0
+    ]
+    = s.live []
+]
+pub fn box_words [] str [
+    if [box_kind eq 1] [ = 'Pattern' ]
+    = 'Search'
+]
+
+# Where the point was and will be, for some seconds around the playhead.
+fn paint_way [int part, int color] int [
+    int l = m.parts[part].layer
+    int p = m.prop l, part, 'point'
+    if [m.props[p].count lt 2] [ = 0 ]
+    float own = s.now l
+    float far = m.comps[s.comp].fps mul 3.0
+    eye.line_start []
+    int i = 0
+    int n = 0
+    while [i lt m.props[p].count] [
+        float off = m.props[p].keys[i].t sub own
+        if [off gt [0.0 sub far] and off lt far] [
+            space.map m.props[p].keys[i].v[0], m.props[p].keys[i].v[1]
+            if [space.pw gt 0.0] [
+                eye.line_to [eye.across space.px], [eye.down_at space.py]
+                n = n add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    if [n lt 2] [ = 0 ]
+    eye.line_paint false, 3.0, 0, 60
+    = eye.line_paint false, 1.4, color, 200
+]
+
+pub fn boxes_paint [int hot_part, int hot_kind] int [
+    int part = 0
+    while [part lt m.part_count] [
+        if [shown part] [
+            int color = look.ac
+            int alpha = 150
+            if [m.parts[part].picked] [ alpha = 255 ]
+            paint_way part, color
+            int kind = 2
+            while [kind ge 1] [
+                float size = half
+                float thick = 1.6
+                int strong = alpha
+                if [kind eq 2] [
+                    size = around
+                    thick = 1.1
+                    strong = alpha mul 2 div 3
+                ]
+                if [corners size] [
+                    eye.line_start []
+                    int i = 0
+                    while [i lt 4] [
+                        eye.line_to sx[i], sy[i]
+                        i = i add 1
+                    ]
+                    eye.line_paint true, [thick add 1.8], 0, [strong div 3]
+                    eye.line_paint true, thick, eye.grip_white, strong
+                    if [m.parts[part].picked and not track.running] [
+                        i = 0
+                        while [i lt 4] [
+                            bool hot = hot_part eq part and hot_kind eq kind
+                            eye.dot_mark sx[i], sy[i], [3.4 sub [0.6 mul kind]], color, hot
+                            i = i add 1
+                        ]
+                    ]
+                ]
+                kind = kind sub 1
+            ]
+        ]
+        part = part add 1
+    ]
+    = 0
+]
+pub fn box_step [] str [
+    if [box_kind eq 1] [ = 'Change pattern' ]
+    = 'Change search area'
+]

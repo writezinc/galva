@@ -1,0 +1,1993 @@
+# What is open, what is selected, and everything the editor can do to the
+# project. Panels and shortcuts call these functions; nothing here draws.
+#
+# After changing the project call `done 'What happened', tag`: it becomes one
+# step to undo. While something is dragged call `live` instead, and `done` when
+# it is let go. Steps with the same tag (not 0) in quick succession are one.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './media.zn' as media
+use './lottie.zn' as lottie
+use './past.zn' as past
+extern fn getenv [str name] str
+extern fn mkdir [str path, int mode] int
+extern fn getpid [] int
+extern fn floor [float x] float
+extern fn clock_gettime [int clock, ptr int out] int
+
+# Tools.
+pub int tool_select = 0
+pub int tool_hand = 1
+pub int tool_zoom = 2
+pub int tool_rotate = 3
+pub int tool_anchor = 4
+pub int tool_rect = 5
+pub int tool_ellipse = 6
+pub int tool_star = 7
+pub int tool_polygon = 8
+pub int tool_pen = 9
+pub int tool_text = 10
+pub int tool_camera = 11
+
+# What the timeline lists under an open layer (Layer.shown), 0 for everything.
+pub int rows_anchor = 1
+pub int rows_position = 2
+pub int rows_scale = 4
+pub int rows_rotation = 8
+pub int rows_opacity = 16
+pub int rows_animated = 32
+pub int rows_changed = 64
+pub int rows_effects = 128
+pub int rows_masks = 256
+pub int rows_expressions = 512
+pub int rows_audio = 1024
+pub int rows_remap = 2048
+pub int rows_picked = 4096
+
+pub int none = 0
+
+pub int comp = 0
+pub int playhead = 0
+pub int tool = 0
+pub bool playing = false
+# Someone pressed Use tracking; the dialogs open it.
+pub bool wants_tracking = false
+pub bool looping = true
+pub bool graph = false
+pub bool hide_shy = false
+pub bool snapping = true
+# 0 picks the preview size by itself, else 1, 2, 3 or 4.
+pub int quality = 0
+# The property whose controls or graph have the focus, or -1.
+pub int focus = 0
+# Text being edited in the viewer: a text layer, or -1.
+pub int editing = 0
+# The letters that were selected there last, from one to before another, in this
+# layer. None when both are the same.
+pub int chosen_in = 0
+pub int chosen_from = 0
+pub int chosen_to = 0
+
+# Compositions open as tabs.
+pub ptr int tabs = null
+pub int tab_count = 0
+ptr int tab_heads = null
+
+pub str file = ''
+pub str folder = ''
+# A short message for the person, shown once; `notice_bad` when it failed.
+pub str notice = ''
+pub bool notice_bad = false
+pub int notice_count = 0
+
+pub fn say [str words, bool bad] int [
+    if [notice_count gt 0] [ sys.free notice ]
+    notice = m.own words
+    notice_bad = bad
+    notice_count = notice_count add 1
+    = 0
+]
+
+ptr int stamp = null
+# Milliseconds that only go up, starting over after some days.
+pub fn ticks [] int [
+    if [not stamp] [ stamp = sys.alloc 4 ]
+    clock_gettime 1, stamp
+    = [stamp[0] mod 1000000] mul 1000 add [stamp[2] div 1000000]
+]
+
+pub fn has_comp [] bool [
+    if [comp lt 0 or comp ge m.comp_count] [ = false ]
+    = m.comps[comp].used
+]
+
+# Undo. Every step is the whole project as text, without its media. past.zn
+# keeps them as what is different from one step to another.
+
+struct Step [
+    # The number of its text in past.zn.
+    int text
+    str label
+    int comp
+    int playhead
+]
+ptr Step steps = null
+int step_count = 0
+int step_now = 0
+# The text of that step.
+str text_now = null
+int step_room = 400
+int last_tag = 0
+int last_time = 0
+int saved_step = 0
+bool saved_known = true
+
+fn free_step [int i] int [
+    past.drop steps[i].text
+    sys.free steps[i].label
+    = 0
+]
+fn now_is [str text] int [
+    if [text_now] [ sys.free text_now ]
+    text_now = text
+    = 0
+]
+
+# Counts the projects that were opened or begun. Compositions have the same
+# numbers in each, so whoever remembers something about one looks at this.
+pub int work = 0
+
+pub fn restart_history [] int [
+    work = work add 1
+    if [not steps] [ steps = sys.alloc [step_room add 1] ]
+    int i = 0
+    while [i lt step_count] [
+        free_step i
+        i = i add 1
+    ]
+    now_is [m.save_text []]
+    steps[0] = Step [[past.keep text_now], [m.own ''], comp, playhead]
+    step_count = 1
+    step_now = 0
+    last_tag = 0
+    saved_step = 0
+    saved_known = true
+    = 0
+]
+
+# Shows a change that is still going on.
+pub fn live [] int [ = m.touch [] ]
+
+# How many steps there have ever been.
+pub int steps_made = 0
+pub fn done [str label, int tag] int [
+    m.touch []
+    str text = m.save_text []
+    if [str.eq text, text_now] [
+        sys.free text
+        = 0
+    ]
+    int now = ticks []
+    int since = now sub last_time
+    last_time = now
+    bool same = tag ne 0 and tag eq last_tag and since ge 0 and since lt 900 and step_now eq [step_count sub 1] and step_now gt 0
+    last_tag = tag
+    if [same] [
+        past.drop steps[step_now].text
+        steps[step_now].text = past.keep text
+        now_is text
+        if [saved_step eq step_now] [ saved_known = false ]
+        = 1
+    ]
+    while [step_count gt [step_now add 1]] [
+        step_count = step_count sub 1
+        free_step step_count
+        if [saved_step eq step_count] [ saved_known = false ]
+    ]
+    if [step_count eq step_room] [
+        free_step 0
+        int i = 1
+        while [i lt step_count] [
+            steps[i sub 1] = steps[i]
+            i = i add 1
+        ]
+        step_count = step_count sub 1
+        if [saved_step eq 0] [ saved_known = false ]
+        saved_step = saved_step sub 1
+    ]
+    steps[step_count] = Step [[past.keep text], [m.own label], comp, playhead]
+    now_is text
+    step_now = step_count
+    step_count = step_count add 1
+    steps_made = steps_made add 1
+    = 1
+]
+
+pub fn changed [] bool [
+    if [not saved_known] [ = true ]
+    = step_now ne saved_step
+]
+pub fn can_undo [] bool [ = step_now gt 0 ]
+pub fn can_redo [] bool [ = step_now lt [step_count sub 1] ]
+pub fn undo_label [] str [
+    if [can_undo []] [ = steps[step_now].label ]
+    = ''
+]
+pub fn redo_label [] str [
+    if [can_redo []] [ = steps[step_now add 1].label ]
+    = ''
+]
+
+# Selection and open rows belong to the interface, so undo leaves them alone.
+ptr int marks = null
+int mark_room = 0
+
+fn keep_marks [] int [
+    int need = m.layer_count add m.part_count add m.prop_count
+    if [need gt mark_room] [
+        if [marks] [ sys.free marks ]
+        mark_room = need mul 2
+        marks = sys.alloc mark_room
+    ]
+    int i = 0
+    int at = 0
+    while [i lt m.layer_count] [
+        int f = 0
+        if [m.layers[i].used] [
+            f = m.layers[i].shown mul 4
+            if [m.layers[i].picked] [ f = f add 1 ]
+            if [m.layers[i].open] [ f = f add 2 ]
+        ]
+        marks[at] = f
+        at = at add 1
+        i = i add 1
+    ]
+    i = 0
+    while [i lt m.part_count] [
+        int f = 2
+        if [m.parts[i].used] [
+            f = 0
+            if [m.parts[i].picked] [ f = f add 1 ]
+            if [m.parts[i].open] [ f = f add 2 ]
+        ]
+        marks[at] = f
+        at = at add 1
+        i = i add 1
+    ]
+    i = 0
+    while [i lt m.prop_count] [
+        marks[at] = 0
+        if [m.props[i].used and m.props[i].picked] [ marks[at] = 1 ]
+        at = at add 1
+        i = i add 1
+    ]
+    = 0
+]
+
+fn put_marks [int layers, int parts, int props] int [
+    int i = 0
+    while [i lt layers and i lt m.layer_count] [
+        if [m.layers[i].used] [
+            int f = marks[i]
+            m.layers[i].picked = [f band 1] ne 0
+            m.layers[i].open = [f band 2] ne 0
+            m.layers[i].shown = f div 4
+        ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt parts and i lt m.part_count] [
+        if [m.parts[i].used] [
+            int f = marks[layers add i]
+            m.parts[i].picked = [f band 1] ne 0
+            m.parts[i].open = [f band 2] ne 0
+        ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt props and i lt m.prop_count] [
+        if [m.props[i].used] [ m.props[i].picked = marks[layers add parts add i] eq 1 ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn load_step [int i] int [
+    int layers = m.layer_count
+    int parts = m.part_count
+    int props = m.prop_count
+    keep_marks []
+    step_now = i
+    last_tag = 0
+    now_is [past.text_of steps[i].text]
+    m.load_text text_now
+    put_marks layers, parts, props
+    tidy []
+    = 0
+]
+
+# After the project changed as a whole: nothing may point at what is gone.
+fn tidy [] int [
+    if [not has_comp []] [ comp = first_comp [] ]
+    if [focus ge m.prop_count] [ focus = 0 sub 1 ]
+    if [focus ge 0] [ if [not m.props[focus].used] [ focus = 0 sub 1 ] ]
+    if [editing ge m.layer_count] [ editing = 0 sub 1 ]
+    if [editing ge 0] [ if [not m.layers[editing].used] [ editing = 0 sub 1 ] ]
+    int i = 0
+    while [i lt tab_count] [
+        int c = tabs[i]
+        bool gone = c ge m.comp_count
+        if [not gone] [ gone = not m.comps[c].used ]
+        if [gone] [ close_tab i ] else [ i = i add 1 ]
+    ]
+    if [has_comp []] [
+        if [playhead ge m.comps[comp].frames] [ playhead = m.comps[comp].frames sub 1 ]
+    ]
+    = 0
+]
+
+pub fn undo [] int [
+    if [not can_undo []] [ = 0 ]
+    # Shows the composition the change was made in; if undoing takes that away,
+    # the one that was open before.
+    int to = steps[step_now].comp
+    int before = steps[step_now sub 1].comp
+    load_step [step_now sub 1]
+    if [not [there to]] [ to = before ]
+    = follow_comp to
+]
+fn there [int c] bool [
+    if [c lt 0 or c ge m.comp_count] [ = false ]
+    = m.comps[c].used
+]
+
+pub fn redo [] int [
+    if [not can_redo []] [ = 0 ]
+    int to = steps[step_now add 1].comp
+    load_step [step_now add 1]
+    = follow_comp to
+]
+
+fn follow_comp [int c] int [
+    if [c ge 0 and c lt m.comp_count and c ne comp] [
+        if [m.comps[c].used] [ open_comp c ]
+    ]
+    = 1
+]
+
+# Compositions and tabs.
+
+fn first_comp [] int [
+    if [m.main_comp ge 0 and m.main_comp lt m.comp_count] [
+        if [m.comps[m.main_comp].used] [ = m.main_comp ]
+    ]
+    int i = 0
+    while [i lt m.comp_count] [
+        if [m.comps[i].used] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn close_tab [int i] int [
+    while [i lt [tab_count sub 1]] [
+        tabs[i] = tabs[i add 1]
+        tab_heads[i] = tab_heads[i add 1]
+        i = i add 1
+    ]
+    tab_count = tab_count sub 1
+    = 0
+]
+
+pub fn close_comp [int c] int [
+    int i = 0
+    while [i lt tab_count] [
+        if [tabs[i] eq c] [
+            close_tab i
+            if [comp eq c and tab_count gt 0] [ open_comp tabs[m.low i, [tab_count sub 1]] ]
+            = 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Shows a composition. Each tab remembers its own playhead.
+pub fn open_comp [int c] int [
+    if [not tabs] [
+        tabs = sys.alloc 64
+        tab_heads = sys.alloc 64
+    ]
+    int i = 0
+    int found = 0 sub 1
+    while [i lt tab_count] [
+        if [tabs[i] eq comp] [ tab_heads[i] = playhead ]
+        if [tabs[i] eq c] [ found = i ]
+        i = i add 1
+    ]
+    if [found lt 0] [
+        if [tab_count eq 64] [ close_tab 0 ]
+        found = tab_count
+        tabs[found] = c
+        tab_heads[found] = 0
+        tab_count = tab_count add 1
+    ]
+    if [c ne comp] [
+        comp = c
+        playhead = tab_heads[found]
+        editing = 0 sub 1
+        focus = 0 sub 1
+        playing = false
+    ]
+    if [has_comp []] [ go playhead ]
+    = found
+]
+
+pub fn go [int frame] int [
+    if [not has_comp []] [ = 0 ]
+    if [frame lt 0] [ frame = 0 ]
+    if [frame ge m.comps[comp].frames] [ frame = m.comps[comp].frames sub 1 ]
+    playhead = frame
+    = frame
+]
+
+# A new composition with free name "Comp 1", opened.
+pub fn new_comp [int w, int h, float fps, int frames] int [
+    str name = free_name 'Comp'
+    int c = m.new_comp name, w, h, fps, frames
+    sys.free name
+    open_comp c
+    = c
+]
+
+# A name with a number that no composition or layer list entry has yet.
+fn free_name [str base] str [
+    int n = 1
+    while [true] [
+        str number = int.str n
+        str start = str.concat base, ' '
+        str name = str.concat start, number
+        sys.free number
+        sys.free start
+        bool taken = false
+        int i = 0
+        while [i lt m.comp_count] [
+            if [m.comps[i].used] [ if [str.eq m.comps[i].name, name] [ taken = true ] ]
+            i = i add 1
+        ]
+        if [has_comp []] [
+            i = 0
+            while [i lt m.comps[comp].count] [
+                if [str.eq m.layers[m.comps[comp].order[i]].name, name] [ taken = true ]
+                i = i add 1
+            ]
+        ]
+        if [not taken] [ = name ]
+        sys.free name
+        n = n add 1
+    ]
+    = ''
+]
+
+pub fn remove_comp [int c] int [
+    close_comp c
+    int i = 0
+    while [i lt m.layer_count] [
+        if [m.layers[i].used and m.layers[i].kind eq m.l_comp and m.layers[i].asset eq c] [ m.free_layer i ]
+        i = i add 1
+    ]
+    m.free_comp c
+    if [comp eq c] [
+        comp = first_comp []
+        if [has_comp []] [ open_comp comp ]
+    ]
+    = done 'Delete composition', 0
+]
+
+pub fn remove_asset [int a] int [
+    int i = 0
+    while [i lt m.layer_count] [
+        if [m.layers[i].used and m.layers[i].asset eq a] [
+            int kind = m.layers[i].kind
+            if [kind eq m.l_image or kind eq m.l_video or kind eq m.l_audio] [ m.free_layer i ]
+        ]
+        i = i add 1
+    ]
+    m.free_asset a
+    = done 'Delete file from project', 0
+]
+
+# Selection.
+
+pub fn clear_keys [] int [
+    int i = 0
+    while [i lt m.marker_count] [
+        m.markers[i].picked = false
+        i = i add 1
+    ]
+    i = 0
+    while [i lt m.prop_count] [
+        if [m.props[i].used] [
+            int k = 0
+            while [k lt m.props[i].count] [
+                m.props[i].keys[k].picked = false
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn clear_rows [] int [
+    int i = 0
+    while [i lt m.prop_count] [
+        m.props[i].picked = false
+        i = i add 1
+    ]
+    i = 0
+    while [i lt m.part_count] [
+        m.parts[i].picked = false
+        i = i add 1
+    ]
+    = clear_keys []
+]
+
+pub fn clear_selection [] int [
+    int i = 0
+    while [i lt m.layer_count] [
+        m.layers[i].picked = false
+        i = i add 1
+    ]
+    = clear_rows []
+]
+
+# mode 0 selects only this layer, 1 adds or removes it, 2 selects everything
+# from the last one to it.
+int anchor_layer = 0
+pub fn pick_layer [int l, int mode] int [
+    if [mode eq 1] [
+        m.layers[l].picked = not m.layers[l].picked
+        anchor_layer = l
+        = 0
+    ]
+    if [mode eq 2] [
+        int a = 0 sub 1
+        if [anchor_layer lt m.layer_count] [
+            if [m.layers[anchor_layer].used and m.layers[anchor_layer].comp eq m.layers[l].comp] [ a = m.layer_index anchor_layer ]
+        ]
+        int b = m.layer_index l
+        if [a lt 0] [ a = b ]
+        int c = m.layers[l].comp
+        int i = m.low a, b
+        while [i le [m.high a, b]] [
+            m.layers[m.comps[c].order[i]].picked = true
+            i = i add 1
+        ]
+        = 0
+    ]
+    if [not m.layers[l].picked] [ clear_selection [] ]
+    else [
+        int i = 0
+        while [i lt m.layer_count] [
+            m.layers[i].picked = i eq l
+            i = i add 1
+        ]
+    ]
+    m.layers[l].picked = true
+    anchor_layer = l
+    = 0
+]
+
+pub fn picked_count [] int [
+    if [not has_comp []] [ = 0 ]
+    int n = 0
+    int i = 0
+    while [i lt m.comps[comp].count] [
+        if [m.layers[m.comps[comp].order[i]].picked] [ n = n add 1 ]
+        i = i add 1
+    ]
+    = n
+]
+
+# The topmost selected layer, or -1.
+pub fn first_picked [] int [
+    if [not has_comp []] [ = 0 sub 1 ]
+    int i = 0
+    while [i lt m.comps[comp].count] [
+        int l = m.comps[comp].order[i]
+        if [m.layers[l].picked] [ = l ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+pub fn picked_keys [] int [
+    int n = 0
+    int i = 0
+    while [i lt m.prop_count] [
+        if [m.props[i].used] [
+            int k = 0
+            while [k lt m.props[i].count] [
+                if [m.props[i].keys[k].picked] [ n = n add 1 ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = n
+]
+
+pub fn picked_parts [] int [
+    int n = 0
+    int i = 0
+    while [i lt m.part_count] [
+        if [m.parts[i].used and m.parts[i].picked] [ n = n add 1 ]
+        i = i add 1
+    ]
+    = n
+]
+
+pub fn pick_all [] int [
+    if [not has_comp []] [ = 0 ]
+    int i = 0
+    while [i lt m.comps[comp].count] [
+        m.layers[m.comps[comp].order[i]].picked = true
+        i = i add 1
+    ]
+    = 0
+]
+
+# Selects the layer above (-1) or below (1) the selected one.
+pub fn pick_next [int way] int [
+    if [not has_comp []] [ = 0 ]
+    if [m.comps[comp].count eq 0] [ = 0 ]
+    int l = first_picked []
+    int i = 0
+    if [l ge 0] [ i = [m.layer_index l] add way ]
+    if [i lt 0] [ i = 0 ]
+    if [i ge m.comps[comp].count] [ i = m.comps[comp].count sub 1 ]
+    int next = m.comps[comp].order[i]
+    clear_selection []
+    = pick_layer next, 0
+]
+
+# Every selected layer of the open composition from the top. Call with 0, 1, 2
+# and so on until it is -1. Do not add or remove layers in between.
+pub fn picked_layer [int index] int [
+    if [not has_comp []] [ = 0 sub 1 ]
+    int i = 0
+    while [i lt m.comps[comp].count] [
+        int l = m.comps[comp].order[i]
+        if [m.layers[l].picked] [
+            if [index eq 0] [ = l ]
+            index = index sub 1
+        ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+# Values.
+
+# The playhead in the layer's own time.
+pub fn now [int l] float [ = m.to_layer l, playhead ]
+
+# A number the person changed. With several layers selected all of them get
+# it, as far as they have the same property.
+pub fn edit [int p, float a, float b, float c, float d] int [
+    int l = m.props[p].layer
+    m.set p, [now l], a, b, c, d
+    if [m.layers[l].picked and m.props[p].part lt 0] [
+        str key = m.key_name p
+        int i = 0
+        while [true] [
+            int other = picked_layer i
+            if [other lt 0] [ break ]
+            if [other ne l and not m.layers[other].locked] [
+                int q = m.prop other, [0 sub 1], key
+                if [q ge 0] [ m.set q, [now other], a, b, c, d ]
+            ]
+            i = i add 1
+        ]
+    ]
+    = live []
+]
+
+pub fn edit_words [int p, str words] int [
+    m.set_words p, [now m.props[p].layer], words
+    = live []
+]
+
+# The stopwatch: starts animating with a keyframe here, or stops and keeps the
+# value of this moment.
+pub fn toggle_animation [int p] int [
+    float t = now m.props[p].layer
+    if [m.props[p].count gt 0] [
+        m.clear_keys p, t
+        = done 'Stop animating', 0
+    ]
+    m.add_key p, t
+    m.props[p].keys[0].picked = true
+    = done 'Animate', 0
+]
+
+pub fn toggle_key [int p] int [
+    float t = now m.props[p].layer
+    int i = m.key_at p, t
+    if [i ge 0] [
+        m.remove_key p, i
+        = done 'Delete keyframe', 0
+    ]
+    m.add_key p, t
+    = done 'Add keyframe', 0
+]
+
+# The nearest keyframe before (-1) or after (1) the playhead. Returns its frame
+# in the composition, or -1.
+pub fn next_key_of [int p, int way] int [
+    int l = m.props[p].layer
+    int best = 0 sub 1
+    int i = 0
+    while [i lt m.props[p].count] [
+        int f = [floor [[m.to_comp l, m.props[p].keys[i].t] add 0.5]] as int
+        if [way gt 0 and f gt playhead and [best lt 0 or f lt best]] [ best = f ]
+        if [way lt 0 and f lt playhead and f gt best] [ best = f ]
+        i = i add 1
+    ]
+    = best
+]
+
+fn closer [int best, int f, int way] int [
+    if [f lt 0] [ = best ]
+    if [way gt 0 and f gt playhead and [best lt 0 or f lt best]] [ = f ]
+    if [way lt 0 and f lt playhead and f gt best] [ = f ]
+    = best
+]
+
+# To the next keyframe, marker, layer edge or work area edge of the selected layers, or
+# of all when none is selected.
+pub fn jump [int way] int [
+    if [not has_comp []] [ = 0 ]
+    bool some = picked_count [] gt 0
+    int best = 0 sub 1
+    best = closer best, m.comps[comp].work_first, way
+    best = closer best, [m.comps[comp].work_last sub 1], way
+    int i = 0
+    while [i lt m.marker_count] [
+        int l = m.markers[i].layer
+        bool counts = m.markers[i].comp eq comp
+        if [l ge 0] [ counts = m.layers[l].comp eq comp and [not some or m.layers[l].picked] ]
+        if [counts] [ best = closer best, [[floor [marker_at i add 0.5]] as int], way ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt m.comps[comp].count] [
+        int l = m.comps[comp].order[i]
+        if [not some or m.layers[l].picked] [
+            best = closer best, m.layers[l].first, way
+            best = closer best, [m.layers[l].last sub 1], way
+            int k = 0
+            while [k lt m.layers[l].count] [
+                best = closer best, [next_key_of m.layers[l].props[k], way], way
+                k = k add 1
+            ]
+            k = 0
+            while [k lt m.layers[l].parts] [
+                int part = m.layers[l].part[k]
+                int j = 0
+                while [j lt m.parts[part].count] [
+                    best = closer best, [next_key_of m.parts[part].props[j], way], way
+                    j = j add 1
+                ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    if [best ge 0] [ go best ]
+    = best
+]
+
+# Markers. Where one is, in frames of the composition.
+pub fn marker_at [int i] float [
+    int l = m.markers[i].layer
+    if [l ge 0] [ = m.to_comp l, m.markers[i].t ]
+    = m.markers[i].t
+]
+pub fn put_marker [int i, float at] int [
+    int l = m.markers[i].layer
+    if [l ge 0] [ at = m.to_layer l, at ]
+    if [l lt 0 and at lt 0.0] [ at = 0.0 ]
+    m.markers[i].t = at
+    = 0
+]
+pub fn picked_marker [] int [
+    int i = 0
+    while [i lt m.marker_count] [
+        if [m.markers[i].picked] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+# One at the playhead on the selected layers, or on the composition when none is
+# selected. Playing goes on, so it can be tapped to music. Selects nothing new.
+pub fn add_markers [] int [
+    if [not has_comp []] [ = 0 ]
+    int none = 0 sub 1
+    int n = 0
+    int i = 0
+    while [i lt m.comps[comp].count] [
+        int l = m.comps[comp].order[i]
+        i = i add 1
+        if [not m.layers[l].picked or m.layers[l].locked] [ continue ]
+        int tint = 2
+        if [m.layers[l].tint mod 12 eq 2] [ tint = 0 ]
+        if [[marked none, l] lt 0] [ m.new_marker none, l, [now l], 0.0, tint, '' ]
+        n = n add 1
+    ]
+    if [n eq 0] [ if [[marked comp, none] lt 0] [ m.new_marker comp, none, playhead, 0.0, 2, '' ] ]
+    = done 'Add marker', 0
+]
+# The one at the playhead, -1 when there is none.
+pub fn marked [int c, int l] int [
+    int i = 0
+    while [i lt m.marker_count] [
+        if [m.marker_of i, c, l] [
+            float off = marker_at i sub playhead
+            if [off lt 0.5 and off gt -0.5] [ = i ]
+        ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+fn delete_markers [] int [
+    int n = 0
+    int i = m.marker_count sub 1
+    while [i ge 0] [
+        if [m.markers[i].picked] [
+            m.free_marker i
+            n = n add 1
+        ]
+        i = i sub 1
+    ]
+    = n
+]
+# Those of the selected layers, or of the composition when none is selected.
+pub fn clear_markers [] int [
+    if [not has_comp []] [ = 0 ]
+    int before = m.marker_count
+    int i = 0
+    bool some = false
+    int one = picked_marker []
+    if [one ge 0] [ if [m.markers[one].layer ge 0] [ m.layers[m.markers[one].layer].picked = true ] ]
+    while [picked_layer i ge 0] [
+        m.free_markers 0, [picked_layer i]
+        some = true
+        i = i add 1
+    ]
+    if [not some] [ m.free_markers comp, [0 sub 1] ]
+    if [m.marker_count eq before] [ = 0 ]
+    = done 'Remove markers', 0
+]
+
+# Which: 1 arriving, 2 leaving, 3 both. `kind` is a model.k_... value.
+pub fn set_ease [int kind, int which] int [
+    int n = 0
+    int i = 0
+    while [i lt m.prop_count] [
+        if [m.props[i].used] [
+            int k = 0
+            while [k lt m.props[i].count] [
+                if [m.props[i].keys[k].picked and [cat.blends [m.kind_of i]]] [
+                    if [kind eq m.k_bezier] [ m.ease_key i, k, [[which band 1] ne 0], [[which band 2] ne 0] ]
+                    else [
+                        if [[which band 1] ne 0 and kind le m.k_hold] [ m.props[i].keys[k].in_kind = kind ]
+                        if [[which band 2] ne 0] [ m.props[i].keys[k].out_kind = kind ]
+                    ]
+                    n = n add 1
+                ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    if [n eq 0] [ = 0 ]
+    = done 'Change easing', 0
+]
+
+pub fn delete_keys [] int [
+    int n = 0
+    int i = 0
+    while [i lt m.prop_count] [
+        if [m.props[i].used] [
+            int k = m.props[i].count sub 1
+            while [k ge 0] [
+                if [m.props[i].keys[k].picked] [
+                    m.remove_key i, k
+                    n = n add 1
+                ]
+                k = k sub 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = n
+]
+
+# Moves the selected keyframes and markers by frames of the composition.
+pub fn nudge_keys [float by] int [
+    int n = 0
+    int i = 0
+    while [i lt m.marker_count] [
+        if [m.markers[i].picked] [
+            put_marker i, [marker_at i add by]
+            n = n add 1
+        ]
+        i = i add 1
+    ]
+    if [n gt 0] [ m.sort_markers [] ]
+    i = 0
+    while [i lt m.prop_count] [
+        if [m.props[i].used] [
+            int count = m.props[i].count
+            float step = by mul 100.0 div m.layers[m.props[i].layer].stretch
+            # Those in front first, so they do not land on each other.
+            int k = 0
+            while [k lt count] [
+                int at = k
+                if [step gt 0.0] [ at = count sub 1 sub k ]
+                if [at lt m.props[i].count] [
+                    if [m.props[i].keys[at].picked] [
+                        m.move_key i, at, [m.props[i].keys[at].t add step]
+                        n = n add 1
+                    ]
+                ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = n
+]
+
+# Plays the selected keyframes backwards.
+pub fn reverse_keys [] int [
+    int i = 0
+    int n = 0
+    while [i lt m.prop_count] [
+        if [m.props[i].used] [
+            int first = 0 sub 1
+            int last = 0 sub 1
+            int k = 0
+            while [k lt m.props[i].count] [
+                if [m.props[i].keys[k].picked] [
+                    if [first lt 0] [ first = k ]
+                    last = k
+                ]
+                k = k add 1
+            ]
+            if [last gt first] [
+                float sum = m.props[i].keys[first].t add m.props[i].keys[last].t
+                int a = first
+                int b = last
+                while [a le b] [
+                    m.Key x = m.props[i].keys[a]
+                    m.Key y = m.props[i].keys[b]
+                    m.props[i].keys[a] = m.turned_key y, sum
+                    m.props[i].keys[b] = m.turned_key x, sum
+                    a = a add 1
+                    b = b sub 1
+                ]
+                n = n add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    if [n eq 0] [ = 0 ]
+    = done 'Reverse keyframes', 0
+]
+
+# Layers.
+
+# The number of a label color for new layers: by kind.
+fn add_layer [int kind, str base, int asset] int [
+    if [not has_comp []] [ = 0 sub 1 ]
+    int above = first_picked []
+    str name = free_name base
+    int l = m.new_layer comp, kind, name, asset
+    sys.free name
+    # It is on top now, so all others come up by one when it leaves.
+    if [above ge 0] [ m.move_layer l, [m.layer_index above sub 1] ]
+    clear_selection []
+    pick_layer l, 0
+    = l
+]
+
+pub fn add_solid [float r, float g, float b] int [
+    int l = add_layer m.l_solid, 'Solid', [0 sub 1]
+    if [l lt 0] [ = l ]
+    int p = m.prop l, [0 sub 1], 'color'
+    m.props[p].v[0] = r
+    m.props[p].v[1] = g
+    m.props[p].v[2] = b
+    done 'Add solid', 0
+    = l
+]
+pub fn add_null [] int [
+    int l = add_layer m.l_null, 'Null', [0 sub 1]
+    done 'Add null', 0
+    = l
+]
+pub fn add_adjustment [] int [
+    int l = add_layer m.l_adjust, 'Adjustment', [0 sub 1]
+    done 'Add adjustment layer', 0
+    = l
+]
+pub fn add_camera [] int [
+    int l = add_layer m.l_camera, 'Camera', [0 sub 1]
+    done 'Add camera', 0
+    = l
+]
+pub fn add_light [] int [
+    int l = add_layer m.l_light, 'Light', [0 sub 1]
+    if [l lt 0] [ = l ]
+    done 'Add light', 0
+    bool any = false
+    int i = 0
+    while [i lt m.comps[comp].count] [
+        int other = m.comps[comp].order[i]
+        if [m.layers[other].three and not [m.looks_on m.layers[other].kind]] [ any = true ]
+        i = i add 1
+    ]
+    if [not any] [ say 'Lights shine on 3D layers. Switch 3D on for the layers to light.', false ]
+    = l
+]
+pub fn add_text [str words] int [
+    int l = add_layer m.l_text, 'Text', [0 sub 1]
+    if [l lt 0] [ = l ]
+    m.set_words [m.prop l, [0 sub 1], 'source'], 0.0, words
+    done 'Add text', 0
+    = l
+]
+# A shape layer holding one shape: 'rect', 'ellipse', 'star', 'polygon', 'path'.
+pub fn add_shape [str key] int [
+    int entry = cat.find_entry cat.in_shape, key
+    int l = add_layer m.l_shape, cat.entries[entry].label, [0 sub 1]
+    if [l lt 0] [ = l ]
+    m.new_part l, entry
+    done 'Add shape', 0
+    = l
+]
+
+# Puts a file of the project or another composition into the open one.
+pub fn add_asset [int a] int [
+    int kind = m.l_image
+    if [m.assets[a].kind eq m.a_video] [ kind = m.l_video ]
+    if [m.assets[a].kind eq m.a_audio] [ kind = m.l_audio ]
+    int l = add_layer kind, m.assets[a].name, a
+    if [l lt 0] [ = l ]
+    rename_plain l, m.assets[a].name
+    shift l, playhead
+    done 'Add to composition', 0
+    = l
+]
+pub fn add_comp [int c] int [
+    if [not has_comp []] [ = 0 sub 1 ]
+    if [m.shows c, comp] [
+        say 'A composition can not be inside itself.', true
+        = 0 sub 1
+    ]
+    int l = add_layer m.l_comp, m.comps[c].name, c
+    rename_plain l, m.comps[c].name
+    shift l, playhead
+    done 'Add to composition', 0
+    = l
+]
+fn rename_plain [int l, str name] int [
+    str mine = m.own name
+    sys.free m.layers[l].name
+    m.layers[l].name = mine
+    = 0
+]
+pub fn rename_layer [int l, str name] int [
+    if [[str.len name] eq 0] [ = 0 ]
+    rename_plain l, name
+    = done 'Rename', 0
+]
+
+# Moves a whole layer in time.
+pub fn shift [int l, int by] int [
+    m.layers[l].first = m.layers[l].first add by
+    m.layers[l].last = m.layers[l].last add by
+    m.layers[l].start = m.layers[l].start add by
+    = 0
+]
+
+pub fn shift_picked [int by] int [
+    int i = 0
+    while [picked_layer i ge 0] [
+        if [not m.layers[picked_layer i].locked] [ shift [picked_layer i], by ]
+        i = i add 1
+    ]
+    = i
+]
+
+# [ and ]: the start or end of the selected layers comes to the playhead.
+pub fn layer_to_playhead [bool end] int [
+    int i = 0
+    while [picked_layer i ge 0] [
+        int l = picked_layer i
+        if [not m.layers[l].locked] [
+            if [end] [ shift l, [playhead add 1 sub m.layers[l].last] ]
+            else [ shift l, [playhead sub m.layers[l].first] ]
+        ]
+        i = i add 1
+    ]
+    if [i eq 0] [ = 0 ]
+    = done 'Move layer in time', 0
+]
+
+# Alt with [ and ]: cuts off what is before or after the playhead.
+pub fn trim_to_playhead [bool end] int [
+    int i = 0
+    while [picked_layer i ge 0] [
+        int l = picked_layer i
+        if [not m.layers[l].locked] [
+            if [end] [ if [playhead ge m.layers[l].first] [ m.layers[l].last = playhead add 1 ] ]
+            else [ if [playhead lt m.layers[l].last] [ m.layers[l].first = playhead ] ]
+        ]
+        i = i add 1
+    ]
+    if [i eq 0] [ = 0 ]
+    = done 'Trim layer', 0
+]
+
+pub fn split [] int [
+    int n = 0
+    int i = 0
+    while [i lt m.comps[comp].count] [
+        int l = m.comps[comp].order[i]
+        if [m.layers[l].picked and not m.layers[l].locked and m.layers[l].first lt playhead and m.layers[l].last gt playhead] [
+            int upper = m.duplicate_layer l
+            m.layers[upper].first = playhead
+            m.layers[l].last = playhead
+            m.layers[l].picked = false
+            n = n add 1
+            i = i add 1
+        ]
+        i = i add 1
+    ]
+    if [n eq 0] [ = 0 ]
+    = done 'Split layer', 0
+]
+
+pub fn duplicate [] int [
+    if [picked_parts [] gt 0] [
+        int k = 0
+        int end = m.part_count
+        while [k lt end] [
+            if [m.parts[k].used and m.parts[k].picked] [
+                int copy = m.duplicate_part k
+                if [copy ge 0 and copy lt end] [
+                    # A free slot in front was used: do not copy the copy.
+                    m.parts[copy].picked = false
+                ]
+            ]
+            k = k add 1
+        ]
+        = done 'Duplicate', 0
+    ]
+    str text = copy_layers []
+    if [not text] [ = 0 ]
+    int top = m.layer_index [first_picked []]
+    clear_selection []
+    m.paste_text text, comp, top
+    sys.free text
+    = done 'Duplicate layer', 0
+]
+
+fn copy_layers [] str [
+    if [picked_count [] eq 0] [ = null ]
+    m.write_start []
+    int i = 0
+    while [i lt m.comps[comp].count] [
+        int l = m.comps[comp].order[i]
+        if [m.layers[l].picked] [ m.write_layer l ]
+        i = i add 1
+    ]
+    = m.write_text []
+]
+
+# Delete: the most precise thing that is selected goes first.
+pub fn delete [] int [
+    if [not has_comp []] [ = 0 ]
+    if [delete_markers [] gt 0] [ = done 'Delete marker', 0 ]
+    if [delete_keys [] gt 0] [ = done 'Delete keyframes', 0 ]
+    if [picked_parts [] gt 0] [
+        int k = 0
+        while [k lt m.part_count] [
+            if [m.parts[k].used and m.parts[k].picked] [ m.free_part k ]
+            k = k add 1
+        ]
+        = done 'Delete', 0
+    ]
+    int n = 0
+    int i = m.comps[comp].count sub 1
+    while [i ge 0] [
+        int l = m.comps[comp].order[i]
+        if [m.layers[l].picked and not m.layers[l].locked] [
+            m.free_layer l
+            n = n add 1
+        ]
+        i = i sub 1
+    ]
+    if [n eq 0] [ = 0 ]
+    focus = 0 sub 1
+    editing = 0 sub 1
+    = done 'Delete layer', 0
+]
+
+# Moves the selected layers up (-1), down (1), to the top (-2) or bottom (2).
+pub fn reorder [int way] int [
+    int n = m.comps[comp].count
+    int i = 0
+    if [way lt 0] [
+        int free = 0
+        while [i lt n] [
+            int l = m.comps[comp].order[i]
+            if [m.layers[l].picked] [
+                if [way eq [0 sub 2]] [ m.move_layer l, free ]
+                else [ if [i gt free] [ m.move_layer l, [i sub 1] ] ]
+                free = [m.layer_index l] add 1
+            ]
+            i = i add 1
+        ]
+    ] else [
+        int free = n sub 1
+        i = n sub 1
+        while [i ge 0] [
+            int l = m.comps[comp].order[i]
+            if [m.layers[l].picked] [
+                if [way eq 2] [ m.move_layer l, free ]
+                else [ if [i lt free] [ m.move_layer l, [i add 1] ] ]
+                free = [m.layer_index l] sub 1
+            ]
+            i = i sub 1
+        ]
+    ]
+    = done 'Move layer', 0
+]
+
+# Puts the selected layers into a composition of their own and shows it in
+# their place.
+pub fn precompose [str name] int [
+    str text = copy_layers []
+    if [not text] [ = 0 ]
+    int top = m.layer_index [first_picked []]
+    int inner = m.new_comp name, m.comps[comp].w, m.comps[comp].h, m.comps[comp].fps, m.comps[comp].frames
+    m.paste_text text, inner, 0
+    sys.free text
+    int i = 0
+    while [i lt m.comps[inner].count] [
+        m.layers[m.comps[inner].order[i]].picked = false
+        i = i add 1
+    ]
+    i = m.comps[comp].count sub 1
+    while [i ge 0] [
+        int l = m.comps[comp].order[i]
+        if [m.layers[l].picked] [ m.free_layer l ]
+        i = i sub 1
+    ]
+    int l = m.new_layer comp, m.l_comp, name, inner
+    m.move_layer l, top
+    clear_selection []
+    pick_layer l, 0
+    done 'Put in a composition', 0
+    = inner
+]
+
+# Copy and paste. The text also goes to the system clipboard, so layers and
+# keyframes can move between two windows of Galva.
+pub str clip = ''
+bool clip_owned = false
+pub int clip_count = 0
+
+pub fn set_clip [str text] int [
+    if [clip_owned] [ sys.free clip ]
+    clip = m.own text
+    clip_owned = true
+    = 0
+]
+
+pub fn copy [] int [
+    if [not has_comp []] [ = 0 ]
+    str text = m.copy_keys comp
+    if [not text] [ text = m.copy_parts [] ]
+    if [not text] [ text = copy_layers [] ]
+    if [not text] [ = 0 ]
+    set_clip text
+    sys.free text
+    clip_count = clip_count add 1
+    = 1
+]
+
+pub fn cut [] int [
+    if [copy [] eq 0] [ = 0 ]
+    = delete []
+]
+
+pub fn paste [] int [
+    if [not has_comp []] [ = 0 ]
+    if [not str.starts clip, 'galva 1'] [ = 0 ]
+    if [str.starts clip, 'galva 1
+keys'] [
+        clear_keys []
+        if [m.paste_keys clip, comp, playhead eq 0] [
+            say 'Select a layer that has the same property.', true
+            = 0
+        ]
+        = done 'Paste keyframes', 0
+    ]
+    if [str.starts clip, 'galva 1
+part'] [
+        int i = 0
+        clear_rows []
+        while [picked_layer i ge 0] [
+            m.paste_parts clip, [picked_layer i]
+            i = i add 1
+        ]
+        if [i eq 0] [
+            say 'Select a layer to paste on.', true
+            = 0
+        ]
+        = done 'Paste', 0
+    ]
+    int top = 0
+    if [first_picked [] ge 0] [ top = m.layer_index [first_picked []] ]
+    clear_selection []
+    m.paste_text clip, comp, top
+    = done 'Paste layer', 0
+]
+
+# Effects and other parts on every selected layer.
+pub fn add_part [int entry] int [
+    int i = 0
+    int made = 0 sub 1
+    clear_rows []
+    while [picked_layer i ge 0] [
+        int l = picked_layer i
+        if [m.layers[l].kind ne m.l_audio and not [m.looks_on m.layers[l].kind]] [
+            made = m.new_part l, entry
+            m.parts[made].picked = true
+        ]
+        i = i add 1
+    ]
+    if [made lt 0] [
+        say 'Select a layer first.', true
+        = made
+    ]
+    done [cat.entries[entry].label], 0
+    = made
+]
+
+# A layer as track matte for another. It is hidden, as only its shape counts.
+pub fn set_matte [int l, int kind, int from] int [
+    m.layers[l].matte = kind
+    m.layers[l].matte_layer = from
+    if [kind eq 0] [ m.layers[l].matte_layer = 0 sub 1 ]
+    if [kind ne 0 and from ge 0] [ m.layers[from].visible = false ]
+    = done 'Change track matte', 0
+]
+
+# P, S, R, T, A, U and friends. With `add` the rows are added or taken away.
+pub fn show_rows [int what, bool add] int [
+    int i = 0
+    bool some = picked_count [] gt 0
+    bool same = true
+    while [i lt m.comps[comp].count] [
+        int l = m.comps[comp].order[i]
+        if [not some or m.layers[l].picked] [
+            if [not m.layers[l].open or m.layers[l].shown ne what] [ same = false ]
+        ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt m.comps[comp].count] [
+        int l = m.comps[comp].order[i]
+        if [not some or m.layers[l].picked] [
+            if [add and m.layers[l].open and m.layers[l].shown ne 0] [
+                m.layers[l].shown = m.layers[l].shown bxor what
+                if [m.layers[l].shown eq 0] [ m.layers[l].open = false ]
+            ] else [
+                m.layers[l].shown = what
+                m.layers[l].open = not same
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Should this property be listed under its open layer?
+pub fn row_shown [int p] bool [
+    int l = m.props[p].layer
+    int what = m.layers[l].shown
+    if [what eq 0] [ = true ]
+    str key = m.key_name p
+    int part = m.props[p].part
+    if [[what band rows_animated] ne 0] [
+        if [m.props[p].count gt 0 or m.props[p].expr] [ = true ]
+    ]
+    if [[what band rows_expressions] ne 0 and m.props[p].expr] [ = true ]
+    if [[what band rows_picked] ne 0 and m.props[p].picked] [ = true ]
+    if [[what band rows_changed] ne 0] [ if [is_changed p] [ = true ] ]
+    if [part ge 0] [
+        int space = m.part_space part
+        if [space eq cat.in_effect] [ = [what band rows_effects] ne 0 ]
+        if [space eq cat.in_mask] [ = [what band rows_masks] ne 0 ]
+        = false
+    ]
+    if [[what band rows_position] ne 0 and str.starts key, 'position'] [ = true ]
+    if [[what band rows_scale] ne 0 and str.eq key, 'scale'] [ = true ]
+    if [[what band rows_rotation] ne 0 and [str.starts key, 'rotation' or str.eq key, 'orientation']] [ = true ]
+    if [[what band rows_opacity] ne 0 and str.eq key, 'opacity'] [ = true ]
+    if [[what band rows_anchor] ne 0 and str.eq key, 'anchor'] [ = true ]
+    if [[what band rows_audio] ne 0 and str.eq key, 'level'] [ = true ]
+    if [[what band rows_remap] ne 0 and str.eq key, 'remap'] [ = true ]
+    = false
+]
+
+pub fn is_changed [int p] bool [
+    if [m.props[p].count gt 0 or m.props[p].expr] [ = true ]
+    int param = m.props[p].param
+    int dims = cat.params[param].dims
+    str key = cat.params[param].key
+    if [m.props[p].words] [ = not str.eq m.props[p].words, cat.params[param].words ]
+    if [m.props[p].part lt 0 and [str.eq key, 'anchor' or str.starts key, 'position']] [
+        # These start where the composition puts them.
+        int l = m.props[p].layer
+        float x = 0.0
+        float y = 0.0
+        if [str.eq key, 'anchor'] [
+            if [not m.centered l] [
+                x = [m.layer_w l] div 2.0
+                y = [m.layer_h l] div 2.0
+            ]
+        ] else [
+            x = m.comps[m.layers[l].comp].w div 2.0
+            y = m.comps[m.layers[l].comp].h div 2.0
+        ]
+        if [str.eq key, 'position_y'] [ x = y ]
+        if [str.eq key, 'position_z'] [ x = 0.0 ]
+        if [dims gt 1] [ = m.props[p].v[0] ne x or m.props[p].v[1] ne y or m.props[p].v[2] ne 0.0 ]
+        = m.props[p].v[0] ne x
+    ]
+    if [dims gt 0 and m.props[p].v[0] ne cat.params[param].d0] [ = true ]
+    if [dims gt 1 and m.props[p].v[1] ne cat.params[param].d1] [ = true ]
+    if [dims gt 2 and m.props[p].v[2] ne cat.params[param].d2] [ = true ]
+    if [dims gt 3 and m.props[p].v[3] ne cat.params[param].d3] [ = true ]
+    if [m.kind_of p eq cat.t_path] [ = true ]
+    = false
+]
+
+# Files.
+
+pub fn new_project [] int [
+    m.clear []
+    comp = 0 sub 1
+    playhead = 0
+    tab_count = 0
+    focus = 0 sub 1
+    editing = 0 sub 1
+    playing = false
+    set_file ''
+    = restart_history []
+]
+
+fn set_file [str path] int [
+    if [[str.len file] gt 0] [ sys.free file ]
+    file = ''
+    if [[str.len path] gt 0] [ file = m.own path ]
+    = 0
+]
+
+fn file_there [str path] bool [ = fs.exists path ]
+
+# Files that moved together with the project are found next to it.
+fn find_assets [str project] int [
+    str dir = path.dirname project
+    int lost = 0
+    int i = 0
+    while [i lt m.asset_count] [
+        if [m.assets[i].used] [
+            m.assets[i].missing = false
+            if [not file_there m.assets[i].path] [
+                str base = path.basename m.assets[i].path
+                str near = path.join dir, base
+                sys.free base
+                if [file_there near] [
+                    sys.free m.assets[i].path
+                    m.assets[i].path = near
+                ] else [
+                    sys.free near
+                    m.assets[i].missing = true
+                    lost = lost add 1
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    sys.free dir
+    = lost
+]
+
+# A file from another program as a new project. It has no file of its own
+# until it is saved.
+fn open_foreign [str path] bool [
+    str before = m.save_text []
+    m.clear []
+    int c = lottie.load path
+    if [c lt 0] [
+        m.load_text before
+        sys.free before
+        say lottie.problem, true
+        = false
+    ]
+    sys.free before
+    tab_count = 0
+    comp = 0 sub 1
+    playhead = 0
+    focus = 0 sub 1
+    editing = 0 sub 1
+    playing = false
+    set_file ''
+    restart_history []
+    open_comp c
+    tell_import []
+    = true
+]
+
+pub fn open_file [str path] bool [
+    if [is_animation path] [ = open_foreign path ]
+    str text = fs.read_text path
+    if [not text] [
+        say 'That file can not be read.', true
+        = false
+    ]
+    str before = m.save_text []
+    if [not m.load_text text] [
+        str why = m.own m.problem
+        m.load_text before
+        say why, true
+        sys.free why
+        sys.free before
+        sys.free text
+        = false
+    ]
+    sys.free before
+    sys.free text
+    tab_count = 0
+    comp = 0 sub 1
+    playhead = 0
+    focus = 0 sub 1
+    editing = 0 sub 1
+    playing = false
+    int first = first_comp []
+    if [first ge 0] [ open_comp first ]
+    int lost = find_assets path
+    set_file path
+    restart_history []
+    remember_file path
+    if [lost gt 0] [ say 'Some files of this project are missing. They are marked in the project panel.', true ]
+    = true
+]
+
+# Writes next to the target first, so a full disk never costs the old file.
+fn write_safely [str path, str text] bool [
+    str part = str.concat path, '.part'
+    bool ok = fs.write_text part, text
+    if [ok] [ ok = fs.rename part, path ]
+    if [not ok] [ fs.remove part ]
+    sys.free part
+    = ok
+]
+
+pub fn save_file [str path] bool [
+    str text = m.save_text []
+    bool ok = write_safely path, text
+    sys.free text
+    if [not ok] [
+        say 'Could not save here. Choose another folder.', true
+        = false
+    ]
+    if [not str.eq path, file] [ set_file path ]
+    saved_step = step_now
+    saved_known = true
+    last_tag = 0
+    remember_file path
+    drop_recovery []
+    say 'Saved', false
+    = true
+]
+
+# Imports a Lottie animation or an After Effects project. Returns the main
+# composition, or -1.
+pub fn is_animation [str file] bool [ = lottie.is_name file ]
+pub fn import_animation [str file] int [
+    int c = lottie.load file
+    if [c lt 0] [
+        say lottie.problem, true
+        = c
+    ]
+    tell_import []
+    = c
+]
+fn tell_import [] int [
+    done 'Import', 0
+    if [lottie.unpacked and [str.len lottie.left_out] eq 0] [ say 'Imported. Its pictures are in a folder beside the file now.', false ]
+    if [[str.len lottie.left_out] gt 0] [
+        str text = str.concat 'Imported. Left out: ', lottie.left_out
+        str whole = str.concat text, '.'
+        say whole, false
+        sys.free whole
+        sys.free text
+    ]
+    = 0
+]
+
+# Imports a file into the project panel. Returns its asset slot or -1.
+pub fn import_file [str path] int [
+    int i = 0
+    while [i lt m.asset_count] [
+        if [m.assets[i].used] [ if [str.eq m.assets[i].path, path] [ = i ] ]
+        i = i add 1
+    ]
+    if [not media.probe path] [
+        say media.problem, true
+        = 0 sub 1
+    ]
+    str name = path.basename path
+    int a = m.new_asset media.kind, path, name, media.w, media.h, media.fps, media.frames, media.sound
+    sys.free name
+    done 'Import', 0
+    = a
+]
+
+# Settings and the last files, in ~/.config/galva.
+
+pub int theme = 0
+pub ptr str recent = null
+pub int recent_count = 0
+str config_dir = ''
+
+fn home_file [str name] str [
+    if [[str.len config_dir] eq 0] [
+        str base = getenv 'XDG_CONFIG_HOME'
+        bool own_base = false
+        # Empty counts as not set.
+        if [base] [ if [not [str.starts base, '/']] [ base = null ] ]
+        if [not base] [
+            str home = getenv 'HOME'
+            if [not home] [ home = '/tmp' ]
+            base = path.join home, '.config'
+            own_base = true
+        ]
+        mkdir base, 448
+        config_dir = path.join base, 'galva'
+        if [own_base] [ sys.free base ]
+        mkdir config_dir, 448
+    ]
+    = path.join config_dir, name
+]
+
+fn write_recent [] int [
+    str text = m.own ''
+    int i = 0
+    while [i lt recent_count] [
+        str line = str.concat recent[i], '
+'
+        str more = str.concat text, line
+        sys.free line
+        sys.free text
+        text = more
+        i = i add 1
+    ]
+    str to = home_file 'recent'
+    write_safely to, text
+    sys.free to
+    sys.free text
+    = 0
+]
+
+pub fn remember_file [str path] int [
+    if [not recent] [ recent = sys.alloc 12 ]
+    str mine = m.own path
+    int i = 0
+    while [i lt recent_count] [
+        if [str.eq recent[i], mine] [ break ]
+        i = i add 1
+    ]
+    if [i lt recent_count] [ sys.free recent[i] ]
+    else [
+        if [recent_count eq 10] [
+            i = 9
+            sys.free recent[9]
+        ] else [ recent_count = recent_count add 1 ]
+    ]
+    while [i gt 0] [
+        recent[i] = recent[i sub 1]
+        i = i sub 1
+    ]
+    recent[0] = mine
+    = write_recent []
+]
+
+fn read_recent [] int [
+    recent = sys.alloc 12
+    str from = home_file 'recent'
+    str text = null
+    if [fs.exists from] [ text = fs.read_text from ]
+    sys.free from
+    if [not text] [ = 0 ]
+    int start = 0
+    int i = 0
+    int n = str.len text
+    while [i lt n and recent_count lt 10] [
+        if [[str.at text, i] eq 10] [
+            if [i gt start] [
+                recent[recent_count] = str.slice text, start, i
+                recent_count = recent_count add 1
+            ]
+            start = i add 1
+        ]
+        i = i add 1
+    ]
+    sys.free text
+    = 0
+]
+
+# Work that was not saved when the editor or the machine went down.
+int recovered_revision = 0
+int recovered_time = 0
+str recovery = ''
+
+fn recovery_file [] str [
+    if [[str.len recovery] eq 0] [ recovery = home_file 'unsaved.galva' ]
+    = recovery
+]
+
+# Call now and then; writes at most every ten seconds and only after changes.
+pub fn autosave [] int [
+    if [not changed [] or m.revision eq recovered_revision] [ = 0 ]
+    int now = ticks []
+    int since = now sub recovered_time
+    if [since ge 0 and since lt 10000] [ = 0 ]
+    recovered_time = now
+    recovered_revision = m.revision
+    write_safely [recovery_file []], text_now
+    = 1
+]
+
+pub fn drop_recovery [] int [
+    if [fs.exists [recovery_file []]] [ fs.remove [recovery_file []] ]
+    = 0
+]
+
+pub fn has_recovery [] bool [ = fs.exists [recovery_file []] ]
+
+pub fn recover [] bool [
+    str text = fs.read_text [recovery_file []]
+    if [not text] [ = false ]
+    new_project []
+    bool ok = m.load_text text
+    sys.free text
+    if [not ok] [ = false ]
+    int first = first_comp []
+    if [first ge 0] [ open_comp first ]
+    restart_history []
+    saved_known = false
+    = true
+]
+
+pub fn init [] int [
+    none = 0 sub 1
+    comp = none
+    focus = none
+    editing = none
+    m.init []
+    read_recent []
+    read_settings []
+    = new_project []
+]
+
+# Dragging out of the project panel and the library into the picture or the
+# timeline. The panel where it starts sets drag_kind and drag_item. In every
+# frame in which drag_kind is not 0, the panel that lies under kit.mx, kit.my
+# and can take it says where it would land with the drop_ fields (and may show
+# it). `kit.over` is no help here, as the mouse is held by the other panel.
+# When the button comes up, dialogs.draw does the rest: it runs after all
+# panels, paints what hangs on the mouse and forgets the drop_ fields.
+pub int drag_none = 0
+pub int drag_asset = 1
+pub int drag_comp = 2
+pub int drag_effect = 3
+pub int drag_preset = 4
+pub int drag_shape = 5
+pub int drag_kind = 0
+# An asset slot, a composition slot, a catalogue entry or a preset number.
+pub int drag_item = 0
+pub bool drop_here = false
+# Onto this layer, or -1. Effects and presets need one, files make a new layer.
+pub int drop_layer = 0
+# The place of a new layer in the order, and the frame it starts at; -1 leaves
+# the choice open: on top, at the playhead.
+pub int drop_index = 0
+pub int drop_frame = 0
+# In the picture: where its middle comes to lie, in pixels of the composition.
+pub bool drop_placed = false
+pub float drop_x = 0.0
+pub float drop_y = 0.0
+
+# Onto a layer, or between the others from a frame on.
+pub fn drop_in_list [int layer, int index, int frame] int [
+    drop_here = true
+    drop_layer = layer
+    drop_index = index
+    drop_frame = frame
+    drop_placed = false
+    = 0
+]
+pub fn drop_in_picture [int layer, float x, float y] int [
+    drop_here = true
+    drop_layer = layer
+    drop_index = 0 sub 1
+    drop_frame = 0 sub 1
+    drop_placed = true
+    drop_x = x
+    drop_y = y
+    = 0
+]
+
+# For commands that are made of several others: remember `steps_done []`, do
+# them, and make one step to undo out of all that came since.
+pub fn steps_done [] int [ = step_now ]
+
+pub fn join_steps [int since, str label] int [
+    int count = step_now sub since
+    if [step_now ne [step_count sub 1] or count lt 1] [ = 0 ]
+    while [count gt 1] [
+        int gone = step_count sub 2
+        free_step gone
+        steps[gone] = steps[step_count sub 1]
+        if [saved_step eq gone] [ saved_known = false ]
+        if [saved_step eq [step_count sub 1]] [ saved_step = gone ]
+        step_count = step_count sub 1
+        step_now = step_now sub 1
+        count = count sub 1
+    ]
+    sys.free steps[step_now].label
+    steps[step_now].label = m.own label
+    last_tag = 0
+    = 1
+]
+
+# Takes back the last steps as if they had never been, with everything that
+# has not become a step.
+pub fn take_back [int count] int [
+    while [count gt 0 and step_now gt 0] [
+        undo []
+        count = count sub 1
+    ]
+    while [step_count gt [step_now add 1]] [
+        step_count = step_count sub 1
+        free_step step_count
+        if [saved_step eq step_count] [ saved_known = false ]
+    ]
+    = revert []
+]
+
+# What the person chose in the settings, next to the last files. `theme` is
+# among them. main.zn reads these before it starts the engine.
+
+# Megabytes for finished frames, and render processes; 0 lets Galva choose.
+pub int memory = 512
+pub int workers = 0
+pub float zoom = 1.0
+# May assistants work in the open window? See guest.zn.
+pub bool guests = true
+str kept = ''
+
+fn settings_text [] str [
+    str text = m.own ''
+    text = add_setting text, 'theme', theme
+    text = add_setting text, 'memory', memory
+    text = add_setting text, 'workers', workers
+    text = add_setting text, 'guests', guests as int
+    = add_setting text, 'zoom', [[zoom mul 100.0 add 0.5] as int]
+]
+fn add_setting [str text, str name, int value] str [
+    str number = int.str value
+    str more = str.concat text, name
+    sys.free text
+    text = str.concat more, ' '
+    sys.free more
+    more = str.concat text, number
+    sys.free text
+    sys.free number
+    text = str.concat more, '
+'
+    sys.free more
+    = text
+]
+
+pub fn read_settings [] int [
+    str from = home_file 'settings'
+    str text = null
+    if [fs.exists from] [ text = fs.read_text from ]
+    sys.free from
+    if [text] [
+        int i = 0
+        int n = str.len text
+        while [i lt n] [
+            int start = i
+            while [i lt n] [
+                if [str.at text, i eq 32] [ break ]
+                i = i add 1
+            ]
+            str name = str.slice text, start, i
+            i = i add 1
+            int value = 0
+            while [i lt n] [
+                int c = str.at text, i
+                i = i add 1
+                if [c eq 10] [ break ]
+                if [c ge 48 and c le 57 and value lt 100000000] [ value = value mul 10 add c sub 48 ]
+            ]
+            if [str.eq name, 'theme' and value le 1] [ theme = value ]
+            if [str.eq name, 'memory' and value ge 128 and value le 65536] [ memory = value ]
+            if [str.eq name, 'workers' and value le 64] [ workers = value ]
+            if [str.eq name, 'guests'] [ guests = value ne 0 ]
+            if [str.eq name, 'zoom' and value ge 70 and value le 250] [ zoom = value div 100.0 ]
+            sys.free name
+        ]
+        sys.free text
+    ]
+    kept = settings_text []
+    = 0
+]
+
+# Call it now and then; writes only after something changed.
+pub fn keep_settings [] int [
+    str text = settings_text []
+    if [str.eq text, kept] [
+        sys.free text
+        = 0
+    ]
+    if [[str.len kept] gt 0] [ sys.free kept ]
+    kept = text
+    str to = home_file 'settings'
+    write_safely to, text
+    sys.free to
+    = 1
+]
+
+# For the viewer.
+
+# Something a panel wants from the window: 1 a new composition. main.zn does
+# it and sets it back to 0.
+pub int wish = 0
+
+# Takes back what `live` showed since the last step, for Escape during a drag.
+pub fn revert [] int [
+    if [step_count eq 0] [ = 0 ]
+    load_step step_now
+    = 1
+]
+
+# The next `done` with this tag becomes part of the last step.
+pub fn same_step [int tag] int [
+    last_tag = tag
+    last_time = ticks []
+    = 0
+]

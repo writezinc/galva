@@ -1,0 +1,284 @@
+# Typing in a text layer, right in the picture. The words live in kit_edit
+# while they are edited and go into the layer after every change.
+use 'rve' as rve
+use './model.zn' as m
+use './value.zn' as value
+use './space.zn' as space
+use './arrange.zn' as arrange
+use './type.zn' as type
+use './session.zn' as s
+use './kit.zn' as kit
+use './kit_edit.zn' as edit
+use './theme.zn' as look
+use './viewer_eye.zn' as eye
+use './viewer_geo.zn' as geo
+
+# The layer that is edited now, or -1. session.editing asks, this follows.
+pub int text_layer = 0
+int text_id = 0
+bool text_new = false
+bool text_changed = false
+bool text_seen = false
+float goal_x = 0.0
+bool goal_kept = false
+
+pub fn text_init [int id] int [
+    text_id = id
+    text_layer = 0 sub 1
+    = 0
+]
+
+fn source_of [int l] int [ = m.prop l, [0 sub 1], 'source' ]
+
+# Tells the panel which letters are selected.
+int told_from = 0
+int told_to = 0
+fn tell_chosen [] int [
+    if [s.chosen_in eq text_layer and told_from eq edit.from [] and told_to eq edit.to []] [ = 0 ]
+    s.chosen_in = text_layer
+    told_from = edit.from []
+    told_to = edit.to []
+    s.chosen_from = type.letters_before edit.buffer, told_from
+    s.chosen_to = type.letters_before edit.buffer, told_to
+    = 1
+]
+
+fn put_words [] int [
+    value.at [source_of text_layer], [s.now text_layer]
+    if [value.words] [ arrange.move_styles text_layer, value.words, edit.buffer ]
+    told_from = 0 sub 1
+    m.set_words [source_of text_layer], [s.now text_layer], edit.buffer
+    text_changed = true
+    goal_kept = false
+    = s.live []
+]
+
+fn first_line [str words] str [
+    int n = str.len words
+    int i = 0
+    while [i lt n and i lt 40] [
+        if [[str.at words, i] eq 10] [ break ]
+        i = i add 1
+    ]
+    while [i lt n and [str.at words, i] ge 128 and [str.at words, i] lt 192] [ i = i add 1 ]
+    = kit.temp [str.slice words, 0, i]
+]
+
+pub fn text_stop [] int [
+    int l = text_layer
+    text_layer = 0 sub 1
+    if [s.editing eq l] [ s.editing = 0 sub 1 ]
+    if [l lt 0] [ = 0 ]
+    if [not m.layers[l].used or m.layers[l].kind ne m.l_text] [ = 0 ]
+    if [edit.length [] eq 0 and text_new] [
+        s.clear_selection []
+        s.pick_layer l, 0
+        s.delete []
+        = 1
+    ]
+    if [text_changed] [
+        if [text_new and edit.length [] gt 0] [
+            str name = first_line edit.buffer
+            if [[str.len name] gt 0] [
+                sys.free m.layers[l].name
+                m.layers[l].name = m.own name
+            ]
+        ]
+        s.same_step 82
+        if [text_new] [ s.done 'Add text', 82 ]
+        else [ s.done 'Edit text', 0 ]
+    ]
+    = 1
+]
+
+pub fn text_start [int l, bool fresh] int [
+    if [text_layer ge 0] [ text_stop [] ]
+    if [l lt 0] [ = 0 ]
+    if [m.layers[l].kind ne m.l_text] [
+        s.editing = 0 sub 1
+        = 0
+    ]
+    if [m.layers[l].locked or m.props[source_of l].expr_on] [
+        s.say 'This text can not be typed over.', true
+        s.editing = 0 sub 1
+        = 0
+    ]
+    value.at [source_of l], [s.now l]
+    str words = value.words
+    if [not words] [ words = '' ]
+    edit.open words
+    text_layer = l
+    text_new = fresh
+    text_changed = false
+    text_seen = false
+    goal_kept = false
+    s.editing = l
+    edit.select_all []
+    = 1
+]
+
+# The place in the layer under a point of the picture.
+fn into_layer [float x, float y] bool [
+    float t = s.playhead
+    if [not space.layer_matrix text_layer, t] [ = false ]
+    if [not space.inverse []] [ = false ]
+    space.unmap x, y
+    = space.pw gt 0.0
+]
+
+pub fn text_press [float x, float y, bool keep, bool word] int [
+    if [not into_layer x, y] [ = 0 ]
+    type.unbend text_layer, [s.now text_layer], space.px, space.py
+    int at = type.hit text_layer, [s.now text_layer], type.bent_x, type.bent_y
+    goal_kept = false
+    if [word] [ = edit.select_word at ]
+    = edit.move_to at, keep
+]
+
+fn up_or_down [int way] int [
+    float t = s.now text_layer
+    if [not type.caret text_layer, t, edit.caret] [ = 0 ]
+    float x = type.caret_x
+    if [goal_kept] [ x = goal_x ]
+    float y = type.caret_y add [type.caret_h mul [0.5 add way]]
+    int at = type.hit text_layer, t, x, y
+    # Above the first line is its start, below the last its end.
+    if [[edit.line_start at] eq [edit.line_start edit.caret]] [
+        at = 0
+        if [way gt 0] [ at = edit.length [] ]
+    ]
+    edit.move_to at, kit.shift
+    goal_x = x
+    goal_kept = true
+    = 1
+]
+
+fn read_text_keys [] int [
+    if [kit.typed] [
+        if [[str.len kit.typed] gt 0] [
+            edit.insert kit.typed, true
+            put_words []
+        ]
+    ]
+    int key = kit.key
+    if [key eq 0 or kit.alt] [ = 0 ]
+    if [key eq kit.key_escape or [key eq kit.key_enter and kit.ctrl]] [
+        kit.use_key []
+        s.chosen_to = s.chosen_from
+        = text_stop []
+    ]
+    if [key eq kit.key_up or key eq kit.key_down] [
+        int way = 1
+        if [key eq kit.key_up] [ way = 0 sub 1 ]
+        kit.use_key []
+        = up_or_down way
+    ]
+    if [kit.ctrl and key eq 118] [
+        if [edit.pocket] [ sys.free edit.pocket ]
+        edit.pocket = rve.stage_clipboard []
+    ]
+    str before = str.concat edit.buffer, ''
+    if [edit.press key, kit.shift, kit.ctrl, true] [
+        kit.use_key []
+        goal_kept = false
+        if [edit.pocket_new] [
+            rve.stage_set_clipboard edit.pocket
+            edit.pocket_new = false
+        ]
+        if [not [str.eq before, edit.buffer]] [ put_words [] ]
+    ]
+    sys.free before
+    = 0
+]
+
+fn seen_corner [float x, float y] bool [
+    space.map x, y
+    = space.pw gt 0.0
+]
+
+# Runs the keys and paints the caret and the selection. Call it every frame.
+pub fn text_run [] int [
+    if [s.editing ne text_layer] [
+        if [s.editing ge 0] [ text_start s.editing, [edit_is_plain s.editing] ]
+        else [ text_stop [] ]
+    ]
+    if [text_layer ge 0] [
+        if [not m.layers[text_layer].used or m.layers[text_layer].comp ne s.comp] [
+            text_layer = 0 sub 1
+            s.editing = 0 sub 1
+        ]
+    ]
+    if [text_layer lt 0] [ = 0 ]
+    # Another field took the keyboard: that ends it.
+    if [text_seen and not kit.focused text_id] [ = text_stop [] ]
+    read_text_keys []
+    if [text_layer lt 0] [ = 0 ]
+    tell_chosen []
+    int l = text_layer
+    float t = s.now l
+    float now = s.playhead
+    float cx = eye.eye_x
+    float cy = eye.eye_y
+    float ch = 20.0
+    if [space.layer_matrix l, now] [
+        int n = 0
+        if [edit.selected []] [ n = type.span l, t, [edit.from []], [edit.to []] ]
+        int i = 0
+        while [i lt n] [
+            ptr float b = type.span_box
+            int k = i mul 4
+            eye.line_start []
+            int c = 0
+            bool all = true
+            # Along the top and back along the bottom, in many steps on a circle.
+            int steps = 1
+            if [type.is_bent []] [ steps = 40 ]
+            while [c le [steps mul 2 add 1]] [
+                int step = c
+                float y = b[k add 1]
+                if [c gt steps] [
+                    step = steps mul 2 add 1 sub c
+                    y = b[k add 3]
+                ]
+                float x = b[k] add [[b[k add 2] sub b[k]] mul step div steps]
+                type.bend x, y
+                if [seen_corner type.bent_x, type.bent_y] [ eye.line_to [eye.across space.px], [eye.down_at space.py] ]
+                else [ all = false ]
+                c = c add 1
+            ]
+            if [all] [ eye.shape_fill look.ac, 90 ]
+            i = i add 1
+        ]
+        if [type.caret l, t, edit.caret] [
+            float x = type.caret_x
+            float y = type.caret_y
+            float h = type.caret_h
+            type.bend x, y
+            if [seen_corner type.bent_x, type.bent_y] [
+                cx = eye.across space.px
+                cy = eye.down_at space.py
+                type.bend x, [y add h]
+                seen_corner type.bent_x, type.bent_y
+                float bx = eye.across space.px
+                float by = eye.down_at space.py
+                ch = eye.distance cx, cy, bx, by
+                if [[kit.now div 530] mod 2 eq 0 or edit.selected []] [ eye.stroke cx, cy, bx, by, 1.8, eye.grip_white ]
+                kit.later [530 sub [kit.now mod 530]]
+            ]
+        ]
+    ]
+    # Letters that are still being put together show beside the caret.
+    if [[str.len kit.composing] gt 0] [ eye.tag [cx add 6.0], [cy add ch], kit.composing, 0 ]
+    kit.type_here text_id, cx, cy, 2.0, ch
+    text_seen = true
+    = 1
+]
+
+# Started by the menu: the layer still has the word it is born with.
+fn edit_is_plain [int l] bool [
+    if [m.layers[l].kind ne m.l_text] [ = false ]
+    int p = source_of l
+    value.at p, [s.now l]
+    if [not value.words] [ = true ]
+    = str.eq value.words, 'Text'
+]

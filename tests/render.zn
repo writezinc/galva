@@ -1,0 +1,713 @@
+# Builds small projects and compares pixels with numbers worked out by hand.
+use '../src/model.zn' as m
+use '../src/catalog.zn' as cat
+use '../src/pix.zn' as pix
+use '../src/render.zn' as render
+use '../src/value.zn' as value
+use '../src/type.zn' as type
+
+int bad = 0
+ptr int frame_px = null
+int frame_w = 0
+int frame_h = 0
+
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn apart_by [int a, int b] int [
+    if [a lt b] [ = b sub a ]
+    = a sub b
+]
+
+fn t_fresh [int w, int h] int [
+    m.clear []
+    = m.new_comp 'Main', w, h, 30.0, 300
+]
+fn no_one [] int [ = 0 sub 1 ]
+fn t_put [int l, str key, float a, float b, float c] int [ = m.set [m.prop l, [no_one []], key], 0.0, a, b, c, 1.0 ]
+fn t_put_at [int l, str key, float t, float a, float b] int [
+    int p = m.prop l, [no_one []], key
+    m.add_key p, t
+    = m.set p, t, a, b, 0.0, 1.0
+]
+fn t_put_part [int part, str key, float a] int [ = m.set [m.prop [no_one []], part, key], 0.0, a, 0.0, 0.0, 1.0 ]
+
+# A solid of this size in the middle of the composition.
+fn solid [int c, int w, int h, float r, float g, float b] int [
+    int l = m.new_layer c, m.l_solid, 'Solid', [no_one []]
+    t_put l, 'width', w, 0.0, 0.0
+    t_put l, 'height', h, 0.0, 0.0
+    t_put l, 'anchor', [w div 2.0], [h div 2.0], 0.0
+    t_put l, 'color', r, g, b
+    = l
+]
+fn move_to [int l, float x, float y] int [ = t_put l, 'position', x, y, 0.0 ]
+
+fn show_frame [int c, float t, int div] int [
+    frame_w = render.size_w c, div
+    frame_h = render.size_h c, div
+    if [frame_px] [ sys.free frame_px ]
+    frame_px = sys.alloc [frame_w mul frame_h]
+    int i = 0
+    while [i lt frame_w mul frame_h] [
+        frame_px[i] = 123
+        i = i add 1
+    ]
+    check [render.frame c, t, div, frame_px, 0, 0, frame_w, frame_h], 'draws'
+    = 0
+]
+fn pixel [int x, int y, int k] int [ = [frame_px[y mul frame_w add x] shr [16 sub [k mul 8]]] band 255 ]
+
+fn expect [int x, int y, int r, int g, int b, str what] int [
+    if [[apart_by [pixel x, y, 0], r] gt 1 or [apart_by [pixel x, y, 1], g] gt 1 or [apart_by [pixel x, y, 2], b] gt 1] [
+        int gr = pixel x, y, 0
+        int gg = pixel x, y, 1
+        int gb = pixel x, y, 2
+        io.print '[what]: want [r] [g] [b], got [gr] [gg] [gb]'
+        bad = bad add 1
+    ]
+    = 0
+]
+
+# The sum of one channel over the frame.
+fn sum_of [int k] int [
+    int i = 0
+    int sum = 0
+    while [i lt frame_w mul frame_h] [
+        sum = sum add [[frame_px[i] shr [16 sub [k mul 8]]] band 255]
+        i = i add 1
+    ]
+    = sum
+]
+
+fn basics [] int [
+    int c = t_fresh 100, 60
+    show_frame c, 0.0, 1
+    expect 50, 30, 0, 0, 0, 'empty'
+    m.comps[c].background = 1122867
+    show_frame c, 0.0, 1
+    expect 50, 30, 17, 34, 51, 'background'
+    int a = solid c, 20, 10, 1.0, 0.5, 0.0
+    show_frame c, 0.0, 1
+    expect 50, 30, 255, 128, 0, 'solid'
+    expect 40, 25, 255, 128, 0, 'first pixel'
+    expect 59, 34, 255, 128, 0, 'last pixel'
+    expect 39, 25, 17, 34, 51, 'left of it'
+    expect 60, 34, 17, 34, 51, 'right of it'
+    t_put a, 'opacity', 50.0, 0.0, 0.0
+    show_frame c, 0.0, 1
+    expect 50, 30, 136, 81, 26, 'half opacity'
+    t_put a, 'opacity', 100.0, 0.0, 0.0
+    move_to a, 50.5, 30.0
+    m.comps[c].background = 0
+    show_frame c, 0.0, 1
+    expect 40, 30, 128, 64, 0, 'half a pixel, left'
+    expect 60, 30, 128, 64, 0, 'half a pixel, right'
+    move_to a, 50.0, 30.0
+    t_put a, 'scale', 200.0, 100.0, 100.0
+    show_frame c, 0.0, 1
+    expect 30, 25, 255, 128, 0, 'wider'
+    expect 29, 25, 0, 0, 0, 'beside it'
+    t_put a, 'scale', 100.0, 100.0, 100.0
+    t_put a, 'rotation', 90.0, 0.0, 0.0
+    show_frame c, 0.0, 1
+    expect 45, 20, 255, 128, 0, 'turned, corner'
+    expect 44, 30, 0, 0, 0, 'turned, left'
+    expect 50, 40, 0, 0, 0, 'turned, below'
+    t_put a, 'rotation', 0.0, 0.0, 0.0
+    show_frame c, 0.0, 2
+    expect 20, 13, 255, 128, 0, 'half size'
+    expect 29, 16, 255, 128, 0, 'half size, end'
+    expect 30, 16, 0, 0, 0, 'half size, beside'
+    # A child moves with its parent.
+    int up = m.new_layer c, m.l_null, 'Parent', [no_one []]
+    m.layers[a].parent = up
+    move_to up, 10.0, 0.0
+    move_to a, 20.0, 20.0
+    t_put up, 'scale', 200.0, 200.0, 100.0
+    show_frame c, 0.0, 1
+    expect 50, 40, 255, 128, 0, 'child'
+    expect 30, 30, 255, 128, 0, 'child, corner'
+    expect 29, 30, 0, 0, 0, 'child, beside'
+    m.layers[a].first = 5
+    show_frame c, 4.0, 1
+    expect 50, 40, 0, 0, 0, 'before its time'
+    show_frame c, 5.0, 1
+    expect 50, 40, 255, 128, 0, 'in its time'
+    = 0
+]
+
+fn try_mode [int k, int r, int g, int b] int [
+    int c = t_fresh 8, 8
+    solid c, 8, 8, 0.6, 0.2, 0.8
+    int l = solid c, 8, 8, 0.4, 0.7, 0.5
+    m.layers[l].blend = k
+    show_frame c, 0.0, 1
+    str name = cat.item cat.blend_list, k
+    expect 4, 4, r, g, b, name
+    # The same half transparent gives the middle of both. Add goes past white.
+    if [k lt 29 and k gt 2 and k ne 8] [
+        t_put l, 'opacity', 50.0, 0.0, 0.0
+        show_frame c, 0.0, 1
+        expect 4, 4, [[153 add r] div 2], [[51 add g] div 2], [[204 add b] div 2], name
+    ]
+    # Over nothing every mode shows the layer as it is.
+    m.layers[m.comps[c].order[1]].visible = false
+    t_put l, 'opacity', 100.0, 0.0, 0.0
+    show_frame c, 0.0, 1
+    if [k lt 29] [ expect 4, 4, 102, 179, 128, name ]
+    sys.free name
+    = 0
+]
+
+fn modes [] int [
+    try_mode 0, 102, 179, 128
+    try_mode 3, 102, 51, 128
+    try_mode 4, 61, 36, 102
+    try_mode 5, 0, 0, 153
+    try_mode 6, 0, 0, 77
+    try_mode 7, 153, 51, 204
+    try_mode 8, 255, 230, 255
+    try_mode 9, 153, 179, 204
+    try_mode 10, 194, 194, 230
+    try_mode 11, 255, 170, 255
+    try_mode 12, 255, 230, 255
+    try_mode 13, 102, 179, 128
+    try_mode 14, 133, 71, 204
+    try_mode 15, 141, 76, 204
+    try_mode 16, 122, 133, 204
+    try_mode 17, 102, 153, 204
+    try_mode 18, 128, 85, 204
+    try_mode 19, 153, 102, 204
+    try_mode 20, 255, 0, 255
+    try_mode 21, 51, 128, 77
+    try_mode 22, 133, 158, 128
+    try_mode 23, 51, 0, 77
+    try_mode 24, 255, 73, 255
+    try_mode 25, 3, 156, 54
+    try_mode 26, 126, 75, 151
+    try_mode 27, 50, 127, 76
+    try_mode 28, 204, 103, 255
+    try_mode 29, 153, 51, 204
+    try_mode 30, 90, 30, 120
+    try_mode 31, 0, 0, 0
+    try_mode 32, 63, 21, 84
+    # Dissolve is all or nothing, in the right proportion.
+    int c = t_fresh 64, 64
+    int l = solid c, 64, 64, 1.0, 1.0, 1.0
+    m.layers[l].blend = 1
+    t_put l, 'opacity', 25.0, 0.0, 0.0
+    show_frame c, 0.0, 1
+    int sum = sum_of [0]
+    check [[sum mod 255] eq 0], 'dissolve is hard'
+    check [[apart_by [sum div 255], 1024] lt 120], 'dissolve amount'
+    = 0
+]
+
+fn mattes [] int [
+    int c = t_fresh 40, 40
+    int a = solid c, 40, 40, 1.0, 0.0, 0.0
+    int b = solid c, 20, 40, 0.5, 0.5, 0.5
+    m.layers[b].visible = false
+    m.layers[a].matte_layer = b
+    m.layers[a].matte = 1
+    show_frame c, 0.0, 1
+    expect 20, 20, 255, 0, 0, 'alpha matte inside'
+    expect 5, 20, 0, 0, 0, 'alpha matte outside'
+    m.layers[a].matte = 2
+    show_frame c, 0.0, 1
+    expect 20, 20, 0, 0, 0, 'inverted inside'
+    expect 5, 20, 255, 0, 0, 'inverted outside'
+    m.layers[a].matte = 3
+    show_frame c, 0.0, 1
+    expect 20, 20, 128, 0, 0, 'luma inside'
+    expect 5, 20, 0, 0, 0, 'luma outside'
+    m.layers[a].matte = 4
+    show_frame c, 0.0, 1
+    expect 20, 20, 128, 0, 0, 'luma inverted inside'
+    expect 5, 20, 255, 0, 0, 'luma inverted outside'
+    # A circle of mattes ends.
+    m.layers[b].matte_layer = a
+    m.layers[b].matte = 1
+    show_frame c, 0.0, 1
+    = 0
+]
+
+fn square_mask [int l, float x0, float y0, float x1, float y1] int [
+    int part = m.new_part l, [cat.find_entry cat.in_mask, 'mask']
+    int p = m.props[m.prop [no_one []], part, 'path'].path
+    m.size_path p, 4
+    m.paths[p].closed = true
+    m.set_point p, 0, x0, y0, 0.0, 0.0, 0.0, 0.0
+    m.set_point p, 1, x1, y0, 0.0, 0.0, 0.0, 0.0
+    m.set_point p, 2, x1, y1, 0.0, 0.0, 0.0, 0.0
+    m.set_point p, 3, x0, y1, 0.0, 0.0, 0.0, 0.0
+    = part
+]
+
+fn masks [] int [
+    int c = t_fresh 40, 40
+    int a = solid c, 40, 40, 1.0, 1.0, 1.0
+    int one = square_mask a, 0.0, 0.0, 20.0, 40.0
+    show_frame c, 0.0, 1
+    expect 10, 10, 255, 255, 255, 'mask'
+    expect 30, 10, 0, 0, 0, 'outside the mask'
+    int two = square_mask a, 0.0, 0.0, 40.0, 20.0
+    t_put_part two, 'mode', 2.0
+    show_frame c, 0.0, 1
+    expect 10, 10, 0, 0, 0, 'subtracted'
+    expect 10, 30, 255, 255, 255, 'not subtracted'
+    t_put_part two, 'mode', 3.0
+    show_frame c, 0.0, 1
+    expect 10, 10, 255, 255, 255, 'intersected'
+    expect 10, 30, 0, 0, 0, 'not intersected'
+    t_put_part two, 'mode', 6.0
+    show_frame c, 0.0, 1
+    expect 10, 10, 0, 0, 0, 'in both'
+    expect 30, 10, 255, 255, 255, 'in one'
+    t_put_part two, 'mode', 1.0
+    t_put_part two, 'opacity', 50.0
+    show_frame c, 0.0, 1
+    expect 30, 10, 128, 128, 128, 'half a mask'
+    m.parts[two].on = false
+    t_put_part one, 'inverted', 1.0
+    show_frame c, 0.0, 1
+    expect 10, 10, 0, 0, 0, 'inverted mask'
+    expect 30, 10, 255, 255, 255, 'outside inverted'
+    = 0
+]
+
+fn nested [] int [
+    int c = t_fresh 40, 40
+    int inner = m.new_comp 'Inner', 20, 20, 15.0, 100
+    int a = solid inner, 40, 10, 0.0, 1.0, 0.0
+    t_put_at a, 'color', 0.0, 0.0, 1.0
+    t_put_at a, 'color', 10.0, 0.0, 0.0
+    int l = m.new_layer c, m.l_comp, 'Inner', inner
+    show_frame c, 0.0, 1
+    expect 20, 20, 0, 255, 0, 'nested'
+    expect 5, 20, 0, 0, 0, 'cut at its frame'
+    expect 20, 12, 0, 0, 0, 'nested is transparent'
+    show_frame c, 10.0, 1
+    expect 20, 20, 0, 128, 0, 'half the frame rate'
+    m.layers[l].stretch = 50.0
+    show_frame c, 10.0, 1
+    expect 20, 20, 0, 0, 0, 'twice the speed'
+    m.layers[l].stretch = 100.0
+    m.layers[l].collapse = true
+    show_frame c, 0.0, 1
+    expect 5, 20, 0, 255, 0, 'collapsed is not cut'
+    m.layers[l].remap = true
+    t_put l, 'remap', 1.0, 0.0, 0.0
+    show_frame c, 0.0, 1
+    expect 20, 20, 0, 0, 0, 'time remap'
+    # Inside itself nothing is shown.
+    m.new_layer inner, m.l_comp, 'Circle', inner
+    m.new_layer inner, m.l_comp, 'Circle', c
+    show_frame c, 0.0, 1
+    # A missing file has a quiet stand in.
+    c = t_fresh 40, 40
+    int f = m.new_asset m.a_image, '/no/such/file.png', 'Gone', 20, 20, 0.0, 1, false
+    m.new_layer c, m.l_image, 'Gone', f
+    show_frame c, 0.0, 1
+    check [[pixel 20, 14, 0] gt 20 and [pixel 20, 14, 0] lt 90], 'stand in'
+    expect 5, 20, 0, 0, 0, 'beside the stand in'
+    = 0
+]
+
+fn t_effects [] int [
+    int c = t_fresh 40, 40
+    int a = solid c, 40, 40, 1.0, 0.0, 0.0
+    int part = m.new_part a, [cat.find_entry cat.in_effect, 'invert']
+    show_frame c, 0.0, 1
+    expect 20, 20, 0, 255, 255, 'effect'
+    m.layers[a].fx = false
+    show_frame c, 0.0, 1
+    expect 20, 20, 255, 0, 0, 'effects off'
+    int l = m.new_layer c, m.l_adjust, 'Adjust', [no_one []]
+    m.new_part l, [cat.find_entry cat.in_effect, 'invert']
+    t_put l, 'position', 40.0, 20.0, 0.0
+    show_frame c, 0.0, 1
+    expect 30, 20, 0, 255, 255, 'adjusted'
+    expect 10, 20, 255, 0, 0, 'beside the adjustment'
+    t_put l, 'opacity', 50.0, 0.0, 0.0
+    show_frame c, 0.0, 1
+    expect 30, 20, 128, 128, 128, 'half adjusted'
+    # Turned by a quarter, a gradient from top to bottom runs from right to left.
+    c = t_fresh 60, 60
+    a = solid c, 60, 60, 1.0, 1.0, 1.0
+    l = m.new_layer c, m.l_adjust, 'Adjust', [no_one []]
+    part = m.new_part l, [cat.find_entry cat.in_effect, 'gradient']
+    m.set [m.prop [no_one []], part, 'start_color'], 0.0, 1.0, 0.0, 0.0, 1.0
+    m.set [m.prop [no_one []], part, 'end_color'], 0.0, 0.0, 0.0, 1.0, 1.0
+    show_frame c, 0.0, 1
+    check [[pixel 30, 5, 0] gt 200 and [pixel 30, 55, 0] lt 60], 'a gradient downwards'
+    t_put l, 'rotation', 90.0, 0.0, 0.0
+    show_frame c, 0.0, 1
+    check [[pixel 55, 30, 0] gt 200 and [pixel 5, 30, 0] lt 60], 'the gradient turns with its layer'
+    check [[pixel 30, 5, 0] gt 100 and [pixel 30, 55, 0] gt 100], 'and is the same from top to bottom'
+    # A plate as wide as a text, which needs the size of another shape.
+    c = t_fresh 200, 100
+    int words = m.new_layer c, m.l_text, 'Words', [no_one []]
+    m.set_words [m.prop words, [no_one []], 'source'], 0.0, 'Hello'
+    t_put words, 'size', 30.0, 0.0, 0.0
+    t_put words, 'position', 100.0, 60.0, 0.0
+    int plate = m.new_layer c, m.l_shape, 'Plate', [no_one []]
+    part = m.new_part plate, [cat.find_entry cat.in_shape, 'rect']
+    int wide = m.prop plate, part, 'size'
+    m.set_expr wide, 'r = thisComp.layer("Words").sourceRectAtTime(); [r.width + 20, r.height + 10]', true
+    int other = m.new_layer c, m.l_shape, 'Other', [no_one []]
+    part = m.new_part other, [cat.find_entry cat.in_shape, 'rect']
+    int second = m.prop other, part, 'size'
+    m.set_expr second, 'r = thisComp.layer("Plate").sourceRectAtTime(0); [r.width * 2, r.height]', true
+    show_frame c, 0.0, 1
+    value.at wide, 0.0
+    float first = value.r0
+    type.box words, 0.0
+    float text_wide = type.bx1 sub type.bx0
+    check [text_wide gt 40.0 and first gt text_wide add 19.9 and first lt text_wide add 20.1], 'as wide as the text'
+    value.at second, 0.0
+    check [value.r0 gt first mul 2.0 sub 0.2 and value.r0 lt first mul 2.0 add 0.2], 'the size of a shape that follows a text'
+    m.set_words [m.prop words, [no_one []], 'source'], 0.0, 'Hello there'
+    m.touch []
+    show_frame c, 0.0, 1
+    value.at wide, 0.0
+    check [value.r0 gt first add 30.0], 'a longer text makes it wider'
+    c = t_fresh 60, 60
+    a = solid c, 60, 60, 1.0, 1.0, 1.0
+    l = m.new_layer c, m.l_adjust, 'Adjust', [no_one []]
+    # Going there and back leaves the edges of the picture solid.
+    part = m.new_part l, [cat.find_entry cat.in_effect, 'blur']
+    t_put_part part, 'amount', 0.0
+    t_put l, 'rotation', 30.0, 0.0, 0.0
+    t_put l, 'scale', 200.0, 200.0, 100.0
+    show_frame c, 0.0, 1
+    expect 0, 0, 255, 255, 255, 'a corner stays solid'
+    expect 59, 30, 255, 255, 255, 'the side stays solid'
+    # Echoes of a square that moves ten pixels a frame.
+    c = t_fresh 100, 20
+    a = solid c, 100, 20, 0.0, 0.0, 0.0
+    int inner = m.new_comp 'Inner', 100, 20, 30.0, 100
+    int b = solid inner, 4, 4, 1.0, 1.0, 1.0
+    t_put_at b, 'position', 0.0, 5.0, 10.0
+    t_put_at b, 'position', 9.0, 95.0, 10.0
+    l = m.new_layer c, m.l_comp, 'Inner', inner
+    part = m.new_part l, [cat.find_entry cat.in_effect, 'echo']
+    t_put_part part, 'time', [0.0 sub [1.0 div 30.0]]
+    t_put_part part, 'count', 2.0
+    t_put_part part, 'start', 0.5
+    t_put_part part, 'decay', 0.5
+    show_frame c, 6.0, 1
+    expect 65, 10, 255, 255, 255, 'the layer itself'
+    expect 55, 10, 128, 128, 128, 'first echo'
+    expect 45, 10, 64, 64, 64, 'second echo'
+    expect 35, 10, 0, 0, 0, 'no third echo'
+    m.parts[part].on = false
+    part = m.new_part l, [cat.find_entry cat.in_effect, 'posterize_time']
+    t_put_part part, 'rate', 10.0
+    show_frame c, 5.0, 1
+    expect 35, 10, 255, 255, 255, 'posterized time'
+    expect 55, 10, 0, 0, 0, 'not the real time'
+    = 0
+]
+
+fn three [] int [
+    # The camera is 100 away, so twice as far is half as large.
+    int c = t_fresh 100, 100
+    int back = solid c, 40, 40, 0.0, 1.0, 0.0
+    int front = solid c, 20, 20, 1.0, 0.0, 0.0
+    m.move_layer front, 1
+    m.layers[back].three = true
+    m.layers[front].three = true
+    t_put back, 'position', 50.0, 50.0, 100.0
+    show_frame c, 0.0, 1
+    expect 50, 50, 255, 0, 0, 'nearer lies in front'
+    expect 41, 42, 255, 0, 0, 'near one'
+    t_put front, 'position', 50.0, 20.0, 0.0
+    show_frame c, 0.0, 1
+    expect 41, 41, 0, 255, 0, 'far one is half as large'
+    expect 38, 50, 0, 0, 0, 'beside the far one'
+    expect 61, 50, 0, 0, 0, 'right of the far one'
+    # Tilted around x by 60 degrees: the top goes back.
+    t_put back, 'position', 50.0, 50.0, 0.0
+    t_put back, 'rotation_x', 60.0, 0.0, 0.0
+    m.layers[front].visible = false
+    show_frame c, 0.0, 1
+    int above = 0
+    int below = 0
+    int x = 0
+    while [x lt 100] [
+        above = above add pixel x, 44, 1
+        below = below add pixel x, 56, 1
+        x = x add 1
+    ]
+    check [[apart_by above, below] gt 500], 'perspective'
+    # Behind the camera there is nothing.
+    t_put back, 'position', 50.0, 50.0, [0.0 sub 200.0]
+    show_frame c, 0.0, 1
+    check [[sum_of [1]] eq 0], 'behind the camera'
+    = 0
+]
+
+fn moving [] int [
+    int c = t_fresh 200, 40
+    int a = solid c, 20, 20, 1.0, 1.0, 1.0
+    t_put_at a, 'position', 0.0, 20.0, 20.0
+    t_put_at a, 'position', 2.0, 180.0, 20.0
+    m.layers[a].blur = true
+    show_frame c, 1.0, 1
+    int still = sum_of [0]
+    m.comps[c].blur = true
+    show_frame c, 1.0, 1
+    # 180 degrees: 40 pixels of way for 20 pixels of square.
+    check [[apart_by [sum_of [0]], still] lt [still div 60]], 'blur keeps the light'
+    expect 100, 20, 128, 128, 128, 'half as bright'
+    expect 125, 20, 29, 29, 29, 'fades out'
+    expect 135, 20, 0, 0, 0, 'ends'
+    int x = 71
+    bool even = true
+    while [x lt 89] [
+        if [[pixel x, 20, 0] le [pixel [x sub 1], 20, 0]] [ even = false ]
+        x = x add 1
+    ]
+    check even, 'no steps in the blur'
+    # The same for a layer that is a picture.
+    m.new_part a, [cat.find_entry cat.in_effect, 'invert']
+    t_put a, 'color', 0.0, 0.0, 0.0
+    show_frame c, 1.0, 1
+    expect 100, 20, 128, 128, 128, 'blurred picture'
+    check [[apart_by [sum_of [0]], still] lt [still div 60]], 'blurred picture keeps the light'
+    # A shape that changes inside is drawn for every moment.
+    c = t_fresh 200, 40
+    a = m.new_layer c, m.l_shape, 'Shape', [no_one []]
+    int part = m.new_part a, [cat.find_entry cat.in_shape, 'rect']
+    int p = m.prop [no_one []], part, 'size'
+    m.set p, 0.0, 20.0, 20.0, 0.0, 0.0
+    p = m.prop [no_one []], part, 'position'
+    m.add_key p, 0.0
+    m.set p, 0.0, [0.0 sub 80.0], 0.0, 0.0, 0.0
+    m.set p, 2.0, 80.0, 0.0, 0.0, 0.0
+    m.layers[a].blur = true
+    m.comps[c].blur = true
+    show_frame c, 1.0, 1
+    check [[apart_by [pixel 100, 20, 2], 128] lt 12], 'blurred shape'
+    = 0
+]
+
+fn shapes [] int [
+    int c = t_fresh 100, 100
+    int a = m.new_layer c, m.l_shape, 'Shape', [no_one []]
+    int part = m.new_part a, [cat.find_entry cat.in_shape, 'rect']
+    m.set [m.prop [no_one []], part, 'size'], 0.0, 20.0, 20.0, 0.0, 0.0
+    m.set [m.prop [no_one []], part, 'fill'], 0.0, 1.0, 1.0, 1.0, 1.0
+    show_frame c, 0.0, 1
+    expect 40, 40, 255, 255, 255, 'shape'
+    expect 39, 40, 0, 0, 0, 'beside the shape'
+    # Drawn again at the size it is seen: sharp edges.
+    t_put a, 'scale', 350.0, 350.0, 100.0
+    show_frame c, 0.0, 1
+    expect 15, 15, 255, 255, 255, 'large shape'
+    expect 14, 50, 0, 0, 0, 'beside the large shape'
+    expect 84, 84, 255, 255, 255, 'large shape, end'
+    expect 85, 50, 0, 0, 0, 'after the large shape'
+    = 0
+]
+
+fn alpha [] int [
+    int c = t_fresh 40, 40
+    m.comps[c].background = 16777215
+    int a = solid c, 20, 40, 1.0, 0.5, 0.0
+    t_put a, 'opacity', 50.0, 0.0, 0.0
+    render.keep_alpha = true
+    show_frame c, 0.0, 1
+    render.keep_alpha = false
+    expect 20, 20, 255, 128, 0, 'straight colour'
+    check [[apart_by [[frame_px[20 mul 40 add 20] shr 24] band 255], 128] le 1], 'alpha'
+    check [frame_px[0] eq 0], 'empty'
+    # Only the rectangle is written.
+    frame_px[0] = 7
+    frame_px[41] = 7
+    render.frame c, 0.0, 1, frame_px, 0, 1, 1, 40
+    check [frame_px[0] eq 7 and frame_px[41] eq 7 and frame_px[40] ne 7], 'stays in the rectangle'
+    # Guides are not exported.
+    m.layers[a].guide = true
+    render.show_guides = false
+    show_frame c, 0.0, 1
+    expect 20, 20, 255, 255, 255, 'no guides'
+    render.show_guides = true
+    = 0
+]
+
+# Nothing to compare: it must simply not fall over.
+fn odd [] int [
+    int c = t_fresh 1, 1
+    solid c, 16384, 16384, 1.0, 1.0, 1.0
+    show_frame c, 0.0, 1
+    expect 0, 0, 255, 255, 255, 'one pixel'
+    show_frame c, 0.0, 4
+    c = t_fresh 64, 36
+    int a = solid c, 16384, 16384, 0.0, 0.0, 1.0
+    int part = m.new_part a, [cat.find_entry cat.in_effect, 'invert']
+    show_frame c, 0.0, 1
+    expect 30, 20, 255, 255, 0, 'huge with an effect'
+    float s = 0.0
+    int i = 0
+    while [i lt 9] [
+        t_put a, 'scale', [s add 0.0], [s add 1.0], 100.0
+        t_put a, 'rotation', [i mul 31.0], 0.0, 0.0
+        m.layers[a].three = [i band 1] eq 1
+        t_put a, 'rotation_y', [i mul 40.0], 0.0, 0.0
+        show_frame c, 0.0, 1
+        s = s mul 9.0 sub 0.5
+        i = i add 1
+    ]
+    t_put a, 'scale', 0.0, 0.0, 0.0
+    show_frame c, 0.0, 1
+    t_put a, 'scale', 1000000.0, 1000000.0, 100.0
+    show_frame c, 0.0, 1
+    t_put a, 'scale', 100.0, 100.0, 100.0
+    move_to a, 1000000.0, 1000000.0
+    show_frame c, 0.0, 1
+    m.layers[a].stretch = 0.0
+    show_frame c, 0.0, 1
+    m.layers[a].stretch = [0.0 sub 100.0]
+    show_frame c, 0.0, 1
+    # A floor that runs under the camera.
+    m.layers[a].three = true
+    m.layers[a].stretch = 100.0
+    t_put a, 'rotation', 0.0, 0.0, 0.0
+    t_put a, 'rotation_y', 0.0, 0.0, 0.0
+    t_put a, 'rotation_x', 90.0, 0.0, 0.0
+    t_put a, 'position', 32.0, 40.0, 0.0
+    show_frame c, 0.0, 1
+    expect 32, 35, 255, 255, 0, 'the floor'
+    expect 32, 5, 0, 0, 0, 'above the floor'
+    int k = 0
+    while [k lt cat.blend_count] [
+        c = t_fresh 16, 16
+        int b = solid c, 10, 10, 0.3, 0.0, 1.0
+        t_put b, 'opacity', 40.0, 0.0, 0.0
+        b = solid c, 12, 5, 1.0, 0.0, 0.5
+        t_put b, 'opacity', 70.0, 0.0, 0.0
+        m.layers[b].blend = k
+        show_frame c, 3.0, 1
+        k = k add 1
+    ]
+    = 0
+]
+
+# Pictures that are kept look like fresh ones, and go when something changes.
+fn t_copy [] ptr int [
+    int n = frame_w mul frame_h
+    ptr int all = sys.alloc n
+    int i = 0
+    while [i lt n] [
+        all[i] = frame_px[i]
+        i = i add 1
+    ]
+    = all
+]
+fn t_apart [ptr int other] int [
+    int most = 0
+    int i = 0
+    while [i lt frame_w mul frame_h] [
+        int k = 0
+        while [k lt 3] [
+            int off = apart_by [[frame_px[i] shr [k mul 8]] band 255], [[other[i] shr [k mul 8]] band 255]
+            if [off gt most] [ most = off ]
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    = most
+]
+fn keeping [] int [
+    int c = t_fresh 120, 80
+    m.comps[c].blur = true
+    int l = m.new_layer c, m.l_shape, 'Shape', [no_one []]
+    int part = m.new_part l, [cat.find_entry cat.in_shape, 'ellipse']
+    m.set [m.prop [no_one []], part, 'size'], 0.0, 30.0, 20.0, 0.0, 1.0
+    m.layers[l].blur = true
+    int blurry = m.new_part l, [cat.find_entry cat.in_effect, 'blur']
+    t_put_part blurry, 'amount', 4.0
+    t_put_at l, 'position', 0.0, 30.0, 40.0
+    t_put_at l, 'position', 10.0, 90.0, 44.0
+    int t = 0
+    while [t lt 10] [
+        render.keeps = false
+        show_frame c, t, 1
+        ptr int fresh = t_copy []
+        render.keeps = true
+        show_frame c, t, 1
+        check [t_apart fresh lt 7], 'kept as fresh'
+        sys.free fresh
+        t = t add 1
+    ]
+    ptr int before = t_copy []
+    t_put_part blurry, 'amount', 12.0
+    show_frame c, 9.0, 1
+    check [t_apart before gt 20], 'a change shows'
+    sys.free before
+    render.keeps = false
+    render.forget []
+    = 0
+]
+
+# Pictures that would be far too large: a big layer with its corners pulled
+# away, and blurs in compositions in compositions.
+fn huge [] int [
+    int c = t_fresh 200, 100
+    int l = solid c, 4000, 3000, 0.0, 1.0, 0.0
+    int part = m.new_part l, [cat.find_entry cat.in_effect, 'corner_pin']
+    m.set [m.prop l, part, 'top_left'], 0.0, [0.0 sub 90000.0], [0.0 sub 90000.0], 0.0, 0.0
+    m.set [m.prop l, part, 'top_right'], 0.0, 90000.0, [0.0 sub 90000.0], 0.0, 0.0
+    m.set [m.prop l, part, 'bottom_left'], 0.0, [0.0 sub 90000.0], 90000.0, 0.0, 0.0
+    m.set [m.prop l, part, 'bottom_right'], 0.0, 90000.0, 90000.0, 0.0, 0.0
+    show_frame c, 0.0, 1
+    expect 100, 50, 0, 255, 0, 'a corner pin with far corners'
+    int k = 0
+    while [k lt 5] [
+        int outer = m.new_comp 'outer', 200, 100, 30.0, 10
+        int one = m.new_layer outer, m.l_comp, 'in', c
+        m.layers[one].collapse = true
+        int over = m.new_layer outer, m.l_adjust, 'over', [no_one []]
+        int soft = m.new_part over, [cat.find_entry cat.in_effect, 'blur']
+        t_put_part soft, 'amount', 5000.0
+        c = outer
+        k = k add 1
+    ]
+    show_frame c, 0.0, 1
+    = 0
+]
+
+fn main [] int [
+    m.init []
+    render.init []
+    basics []
+    modes []
+    mattes []
+    masks []
+    nested []
+    t_effects []
+    three []
+    moving []
+    shapes []
+    alpha []
+    odd []
+    keeping []
+    huge []
+    # Every picture was given back.
+    int used = 0
+    int i = 0
+    while [i lt pix.img_count] [
+        if [pix.imgs[i].used] [ used = used add 1 ]
+        i = i add 1
+    ]
+    check [used eq 0], 'no pictures left behind'
+    if [bad eq 0] [ io.print 'render ok' ]
+    = bad
+]

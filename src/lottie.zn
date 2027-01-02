@@ -1,0 +1,3000 @@
+# Lottie files, the animations that After Effects writes for apps and web pages,
+# as compositions with real layers, shapes and keyframes.
+#
+# The two formats think alike, so most things are copied one to one. Two differ:
+#
+# A Lottie group holds outlines, fills, strokes and more groups, and a fill
+# paints every outline before it. Here a shape is an outline with its own fill,
+# stroke and one transform, and shapes may join the one before. So every fill
+# becomes a shape for its first outline, and the others join it ("Together").
+#
+# After Effects projects come through here too: aep.zn writes them down the way a
+# Lottie file is, with a few more members. `native` says that it did.
+#
+# Groups inside groups each have a transform. When only one of them moves, it is
+# taken over with its keyframes. Otherwise they are worked out frame by frame.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './json.zn' as json
+use './outline.zn' as o
+use './media.zn' as media
+use './shared.zn' as sh
+use './unzip.zn' as zip
+use './aep.zn' as aep
+use './aepx.zn' as aepx
+use './value.zn' as value
+use './type.zn' as type
+extern fn floor [float x] float
+extern fn sqrt [float x] float
+extern fn sin [float x] float
+extern fn cos [float x] float
+extern fn atan2 [float y, float x] float
+extern fn mkdir [str path, int mode] int
+
+int none = -1
+float turn = 57.29577951308232
+
+pub str problem = ''
+# What could not be taken over, as words for a message.
+pub str left_out = ''
+fn find [str text, str part] int [
+    int n = str.len text
+    int k = str.len part
+    int i = 0
+    while [i add k le n] [
+        int j = 0
+        while [j lt k] [
+            if [str.at text, [i add j] ne str.at part, j] [ break ]
+            j = j add 1
+        ]
+        if [j eq k] [ = i ]
+        i = i add 1
+    ]
+    = none
+]
+fn leave_out [str what] int [
+    if [[find left_out, what] ge 0] [ = 0 ]
+    str old = left_out
+    if [[str.len old] eq 0] [ left_out = m.own what ]
+    else [
+        str more = str.concat old, ', '
+        left_out = str.concat more, what
+        sys.free more
+        sys.free old
+    ]
+    = 0
+]
+
+# Is it an After Effects project?
+bool native = false
+# The expressions, to see afterwards which of them work.
+ptr int ruled = null
+int ruled_count = 0
+int ruled_room = 0
+fn put_rule [int p, int node] int [
+    int rule = json.get node, 'x'
+    if [json.kind rule ne json.k_words] [ = 0 ]
+    if [ruled_count eq ruled_room] [
+        ruled_room = ruled_room mul 2 add 64
+        if [ruled] [ ruled = sys.realloc ruled, ruled_room ]
+        else [ ruled = sys.alloc ruled_room ]
+    ]
+    ruled[ruled_count] = p
+    ruled_count = ruled_count add 1
+    str text = as_written [json.words rule]
+    m.set_expr p, text, true
+    sys.free text
+    = p
+]
+# Exports wrap an expression: `var $bm_rt;` and then `$bm_rt = loopOut();`.
+# Where that is all, what was typed is left.
+fn as_written [str text] str [
+    str head = 'var $bm_rt;'
+    if [not [str.starts text, head]] [ = m.own text ]
+    str rest = str.slice text, [str.len head], [str.len text]
+    str line = '
+$bm_rt = '
+    int at = find rest, line
+    str made = null
+    if [at ge 0] [
+        str before = str.slice rest, 0, at
+        str after = str.slice rest, [at add str.len line], [str.len rest]
+        if [[find before, '$bm_rt'] lt 0 and [find after, '$bm_rt'] lt 0] [
+            str whole = str.concat before, '
+'
+            str all = str.concat whole, after
+            made = without_edge all
+            sys.free whole
+            sys.free all
+        ]
+        sys.free before
+        sys.free after
+    ]
+    sys.free rest
+    if [not made] [ = m.own text ]
+    = made
+]
+fn without_edge [str text] str [
+    int from = 0
+    int to = str.len text
+    while [from lt to and [str.at text, from] le 32] [ from = from add 1 ]
+    while [to gt from and [[str.at text, [to sub 1]] le 32 or [str.at text, [to sub 1]] eq 59]] [ to = to sub 1 ]
+    = str.slice text, from, to
+]
+# One that does not work stays where it is, switched off.
+fn try_rules [] int [
+    int i = 0
+    int off = 0
+    while [i lt ruled_count] [
+        int p = ruled[i]
+        if [m.props[p].used and [m.props[p].expr_on]] [
+            if [[str.len [value.error_of p]] gt 0] [
+                m.props[p].expr_on = false
+                off = off add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    if [off gt 0] [ leave_out 'expressions that do not work here (they are switched off)' ]
+    = off
+]
+
+# Were pictures written into a folder beside the file?
+pub bool unpacked = false
+
+# The file, and the layer that is being made.
+int root = 0
+float rate = 30.0
+str folder = ''
+str title = ''
+int c = 0
+int l = 0
+float began = 0.0
+float slow = 1.0
+float base = 0.0
+
+fn num [int node, str key, float other] float [
+    int at = json.get node, key
+    if [[json.kind at] ne json.k_number and [json.kind at] ne json.k_flag] [ = other ]
+    = json.number at
+]
+fn size [float x] float [
+    if [x lt 0.0] [ = 0.0 sub x ]
+    = x
+]
+
+# Frames of the file to frames of the layer itself.
+fn own_time [float t] float [ = [t sub began] div slow ]
+# Exports at 29.97 frames a second say 120.0000048877 for 120. A keyframe that
+# comes that little bit later would show on the next frame only.
+fn on_frame [float t] float [
+    float near = floor [t add 0.5]
+    float off = t sub near
+    if [off lt 0.001 and off gt -0.001] [ = near ]
+    = t
+]
+
+# Values.
+
+# The first keyframe of a property, or -1 when it stands still.
+fn keyed [int node] int [
+    int k = json.get node, 'k'
+    if [json.kind k ne json.k_list] [ = none ]
+    int first = json.first k
+    if [json.kind first ne json.k_object] [ = none ]
+    if [[json.get first, 't'] lt 0] [ = none ]
+    = first
+]
+# Its value when it stands still, else the first one.
+fn still [int node] int [
+    int k = keyed node
+    if [k ge 0] [ = json.get k, 's' ]
+    = json.get node, 'k'
+]
+
+# What is done to numbers on the way: points and pairs go through a matrix,
+# single numbers are multiplied and moved.
+ptr float map = null
+float times = 1.0
+float more = 0.0
+fn plain [] int [
+    if [not map] [ map = sys.alloc 6 ]
+    o.identity map
+    times = 1.0
+    more = 0.0
+    = 0
+]
+
+# How values are read.
+int as_is = 0
+int as_color = 1
+int as_stop = 2
+int as_place = 3
+arr float 4 val = [0.0, 0.0, 0.0, 0.0]
+int stop = 0
+
+fn fetch [int node, int dims, int how] int [
+    if [how eq as_stop or how eq as_place] [
+        stop_value node, stop
+        if [how eq as_place] [ val[0] = stop_at mul 100.0 ]
+        = 0
+    ]
+    val[0] = 0.0
+    val[1] = 0.0
+    val[2] = 0.0
+    val[3] = 0.0
+    if [how eq as_color] [ val[3] = 1.0 ]
+    if [json.kind node ne json.k_list] [ val[0] = json.number node ]
+    else [
+        int i = json.first node
+        int d = 0
+        while [i ge 0 and d lt 4] [
+            val[d] = json.number i
+            d = d add 1
+            i = json.next i
+        ]
+    ]
+    if [how eq as_color] [
+        # Very old files count to 255.
+        if [val[0] gt 1.01 or val[1] gt 1.01 or val[2] gt 1.01] [
+            val[0] = val[0] div 255.0
+            val[1] = val[1] div 255.0
+            val[2] = val[2] div 255.0
+            if [val[3] gt 1.01] [ val[3] = val[3] div 255.0 ]
+        ]
+        = 0
+    ]
+    if [dims lt 2] [
+        val[0] = val[0] mul times add more
+        = 0
+    ]
+    float x = val[0]
+    float y = val[1]
+    val[0] = x mul map[0] add [y mul map[2]] add map[4]
+    val[1] = x mul map[1] add [y mul map[3]] add map[5]
+    = 0
+]
+
+# Easing: a member is one number for all dimensions, or a list.
+fn ease_of [int k, str side, str axis, int d, float other] float [
+    int at = json.get [json.get k, side], axis
+    if [at lt 0] [ = other ]
+    if [json.kind at ne json.k_list] [ = json.number at ]
+    int i = json.first at
+    if [i lt 0] [ = other ]
+    while [d gt 0 and [json.next i] ge 0] [
+        i = json.next i
+        d = d sub 1
+    ]
+    = json.number i
+]
+
+# The same for the lists that aep.zn writes.
+fn ease_at [int k, str key, int d, float other] float [
+    int i = json.first [json.get k, key]
+    if [i lt 0] [ = other ]
+    while [d gt 0 and [json.next i] ge 0] [
+        i = json.next i
+        d = d sub 1
+    ]
+    = json.number i
+]
+
+fn curve [float b, float e, float u] float [
+    float v = 1.0 sub u
+    = 3.0 mul b mul v mul v mul u add [3.0 mul e mul v mul u mul u] add [u mul u mul u]
+]
+
+# Shapes the way from keyframe i to the next, as keyframe k of the file says.
+fn join [int p, int i, int k, int dims] int [
+    if [[num k, 'h', 0.0] gt 0.5] [
+        m.props[p].keys[i].out_kind = m.k_hold
+        = 0
+    ]
+    if [m.props[p].keys[i].out_kind eq m.k_hold and not cat.blends [m.kind_of p]] [ = 0 ]
+    int j = i add 1
+    float long = m.props[p].keys[j].t sub m.props[p].keys[i].t
+    if [not [long gt 0.0]] [ = 0 ]
+    bool paths = m.kind_of p eq cat.t_path
+    if [paths] [ dims = 1 ]
+    arr float 4 way = [1.0, 0.0, 0.0, 0.0]
+    arr float 4 ox = [0.0, 0.0, 0.0, 0.0]
+    arr float 4 oy = [0.0, 0.0, 0.0, 0.0]
+    arr float 4 ix = [0.0, 0.0, 0.0, 0.0]
+    arr float 4 iy = [0.0, 0.0, 0.0, 0.0]
+    float third = 1.0 div 3.0
+    bool straight = true
+    int lead = none
+    int d = 0
+    while [d lt dims] [
+        if [not paths] [ way[d] = m.props[p].keys[j].v[d] sub m.props[p].keys[i].v[d] ]
+        ox[d] = o.within [ease_of k, 'o', 'x', d, third], 0.0, 1.0
+        oy[d] = ease_of k, 'o', 'y', d, third
+        ix[d] = o.within [ease_of k, 'i', 'x', d, [1.0 sub third]], 0.0, 1.0
+        iy[d] = ease_of k, 'i', 'y', d, [1.0 sub third]
+        if [[size [ox[d] sub oy[d]]] gt 0.0005 or [size [ix[d] sub iy[d]]] gt 0.0005] [ straight = false ]
+        if [lead lt 0 and way[d] ne 0.0] [ lead = d ]
+        d = d add 1
+    ]
+    if [lead lt 0] [ lead = 0 ]
+    if [native] [ straight = [json.get k, 'os'] lt 0 and [json.get k, 'is'] lt 0 ]
+    # The way in space, bent by handles.
+    bool bent = false
+    if [dims ge 2 and m.kind_of p eq cat.t_point] [
+        int to = json.get k, 'to'
+        int ti = json.get k, 'ti'
+        if [to ge 0 and ti ge 0] [
+            fetch to, dims, as_is
+            handle p, i, dims, false
+            fetch ti, dims, as_is
+            handle p, j, dims, true
+            d = 0
+            while [d lt 3] [
+                if [m.props[p].keys[i].tan_out[d] ne 0.0 or m.props[p].keys[j].tan_in[d] ne 0.0] [ bent = true ]
+                d = d add 1
+            ]
+        ]
+    ]
+    if [straight] [ = 0 ]
+    arr float 4 leaving = [0.0, 0.0, 0.0, 0.0]
+    arr float 4 coming = [0.0, 0.0, 0.0, 0.0]
+    if [native] [
+        # Speeds instead of a curve, for each number or for the way as a whole.
+        bool whole = [json.count [json.get k, 'os']] eq 1 or [[json.count [json.get k, 'is']] eq 1]
+        whole = whole and [dims gt 1 or paths]
+        float total = 0.0
+        if [whole] [
+            if [paths] [ total = long ]
+            else [
+                if [bent] [ total = way_length p, i ]
+                else [ total = sqrt [way[0] mul way[0] add [way[1] mul way[1]] add [way[2] mul way[2]] add [way[3] mul way[3]]] ]
+            ]
+        ]
+        d = 0
+        while [d lt dims] [
+            float goal = way[d]
+            float unit = map[0]
+            if [d eq 1] [ unit = map[3] ]
+            if [d gt 1] [ unit = 1.0 ]
+            if [whole] [ goal = total ]
+            ox[d] = o.within [ease_at k, 'oi', d, [1.0 div 6.0]], 0.0, 1.0
+            ix[d] = 1.0 sub [o.within [ease_at k, 'ii', d, [1.0 div 6.0]], 0.0, 1.0]
+            oy[d] = ox[d]
+            iy[d] = ix[d]
+            leaving[d] = [ease_at k, 'os', d, 0.0] mul unit
+            coming[d] = [ease_at k, 'is', d, 0.0] mul unit
+            if [goal ne 0.0] [
+                if [[json.get k, 'os'] ge 0] [ oy[d] = leaving[d] mul ox[d] mul long div goal ]
+                if [[json.get k, 'is'] ge 0] [ iy[d] = 1.0 sub [coming[d] mul [1.0 sub ix[d]] mul long div goal] ]
+            ]
+            if [whole] [
+                leaving[d] = 0.0
+                coming[d] = 0.0
+            ]
+            d = d add 1
+        ]
+    ]
+    bool uneven = false
+    d = 0
+    while [d lt dims and not bent] [
+        if [way[d] ne 0.0] [ if [[size [ox[d] sub ox[lead]]] gt 0.002 or [size [ix[d] sub ix[lead]]] gt 0.002] [ uneven = true ] ]
+        d = d add 1
+    ]
+    if [uneven and long lt 20000.0] [
+        # Every dimension at its own pace: one keyframe a frame.
+        arr float 4 from = [0.0, 0.0, 0.0, 0.0]
+        d = 0
+        while [d lt 4] [
+            from[d] = m.props[p].keys[i].v[d]
+            d = d add 1
+        ]
+        float t0 = m.props[p].keys[i].t
+        float t = [floor t0] add 1.0
+        while [t lt t0 add long sub 0.01] [
+            m.add_key p, t
+            d = 0
+            while [d lt 4] [
+                val[d] = from[d]
+                if [d lt dims] [
+                    float u = m.curve_time [[t sub t0] div long], ox[d], [1.0 sub ix[d]]
+                    val[d] = from[d] add [way[d] mul [curve oy[d], iy[d], u]]
+                ]
+                d = d add 1
+            ]
+            m.set p, t, val[0], val[1], val[2], val[3]
+            t = t add 1.0
+        ]
+        = 0
+    ]
+    float leave = o.most ox[lead], 0.001
+    float arrive = o.most [1.0 sub ix[lead]], 0.001
+    m.props[p].keys[i].out_kind = m.k_bezier
+    m.props[p].keys[j].in_kind = m.k_bezier
+    m.props[p].keys[i].out_ease = leave
+    m.props[p].keys[j].in_ease = arrive
+    if [bent] [
+        # Speeds are along the way, whichever direction it takes.
+        float total = way_length p, i
+        float a = oy[lead] mul total div [leave mul long]
+        float b = [1.0 sub iy[lead]] mul total div [arrive mul long]
+        m.props[p].keys[i].out_speed[0] = o.most a, 0.0
+        m.props[p].keys[j].in_speed[0] = o.most b, 0.0
+        d = 1
+        while [d lt 4] [
+            m.props[p].keys[i].out_speed[d] = 0.0
+            m.props[p].keys[j].in_speed[d] = 0.0
+            d = d add 1
+        ]
+        = 0
+    ]
+    d = 0
+    while [d lt dims] [
+        m.props[p].keys[i].out_speed[d] = oy[d] mul way[d] div [leave mul long]
+        m.props[p].keys[j].in_speed[d] = [1.0 sub iy[d]] mul way[d] div [arrive mul long]
+        # Away and back to the same value.
+        if [native and way[d] eq 0.0 and not paths] [
+            m.props[p].keys[i].out_speed[d] = leaving[d]
+            m.props[p].keys[j].in_speed[d] = coming[d]
+        ]
+        d = d add 1
+    ]
+    = 0
+]
+
+# A handle is a direction, so it is turned and scaled but not moved.
+fn handle [int p, int i, int dims, bool arriving] int [
+    val[0] = val[0] sub map[4]
+    val[1] = val[1] sub map[5]
+    int d = 0
+    while [d lt dims and d lt 3] [
+        if [arriving] [ m.props[p].keys[i].tan_in[d] = val[d] ]
+        else [ m.props[p].keys[i].tan_out[d] = val[d] ]
+        d = d add 1
+    ]
+    = 0
+]
+
+fn way_length [int p, int i] float [
+    m.motion_point p, i, 0.0
+    float x = m.on_path[0]
+    float y = m.on_path[1]
+    float z = m.on_path[2]
+    float total = 0.0
+    int k = 1
+    while [k le 64] [
+        m.motion_point p, i, [k div 64.0]
+        float dx = m.on_path[0] sub x
+        float dy = m.on_path[1] sub y
+        float dz = m.on_path[2] sub z
+        total = total add sqrt [dx mul dx add [dy mul dy] add [dz mul dz]]
+        x = m.on_path[0]
+        y = m.on_path[1]
+        z = m.on_path[2]
+        k = k add 1
+    ]
+    = total
+]
+
+# Carries a property over, still or with keyframes. Returns it here.
+fn carry [int part, str key, int node, int how] int [
+    int p = m.prop l, part, key
+    if [p lt 0 or node lt 0] [ = p ]
+    put_rule p, node
+    int dims = m.dims_of p
+    bool paths = m.kind_of p eq cat.t_path
+    int k = keyed node
+    if [k lt 0] [
+        int v = json.get node, 'k'
+        if [how ge as_stop] [ v = node ]
+        if [v lt 0] [ = p ]
+        if [paths] [
+            put_points m.props[p].path, v
+            = p
+        ]
+        fetch v, dims, how
+        m.set p, 0.0, val[0], val[1], val[2], val[3]
+        = p
+    ]
+    int before = none
+    while [k ge 0] [
+        int v = json.get k, 's'
+        if [v lt 0] [ v = json.get before, 'e' ]
+        if [v ge 0] [
+            float t = o.within [own_time [on_frame [json.number [json.get k, 't']]]], -1000000.0, 1000000.0
+            int last = m.props[p].count sub 1
+            # Two at one time are a jump.
+            if [last ge 0] [ if [t le m.props[p].keys[last].t] [ t = m.props[p].keys[last].t add 0.01 ] ]
+            int made = m.add_key p, t
+            if [paths] [ put_points m.props[p].keys[made].path, v ]
+            else [
+                fetch v, dims, how
+                m.set p, t, val[0], val[1], val[2], val[3]
+            ]
+            if [last ge 0 and made gt last] [ join p, last, before, dims ]
+        ]
+        before = k
+        k = json.next k
+    ]
+    if [not paths] [ calm_down p ]
+    = p
+]
+fn copy_one [int part, str key, int node] int [
+    plain []
+    = carry part, key, node, as_is
+]
+fn scaled [int part, str key, int node, float by] int [
+    plain []
+    times = by
+    = carry part, key, node, as_is
+]
+fn put [int part, str key, float a, float b] int [
+    int p = m.prop l, part, key
+    if [p ge 0] [ m.set p, 0.0, a, b, m.props[p].v[2], m.props[p].v[3] ]
+    = p
+]
+fn put_color [int part, str key, float r, float g, float b] int [ = m.set [m.prop l, part, key], 0.0, r, g, b, 1.0 ]
+
+# The points of a path. Handles are relative in both.
+fn put_points [int slot, int v] int [
+    if [json.kind v eq json.k_list] [ v = json.first v ]
+    int points = json.get v, 'v'
+    int into = json.first [json.get v, 'i']
+    int out = json.first [json.get v, 'o']
+    int n = json.count points
+    m.size_path slot, n
+    m.paths[slot].closed = [num v, 'c', 0.0] gt 0.5
+    int at = json.first points
+    int i = 0
+    while [at ge 0] [
+        int x = json.first at
+        int a = json.first into
+        int b = json.first out
+        m.set_point slot, i, [json.number x], [json.number [json.next x]], [json.number a], [json.number [json.next a]], [json.number b], [json.number [json.next b]]
+        at = json.next at
+        into = json.next into
+        out = json.next out
+        i = i add 1
+    ]
+    = 0
+]
+
+# Gradients: a list with four numbers a colour (place, red, green, blue) and
+# after them two numbers an opacity (place, how much). They have places of
+# their own, so every place of either becomes a colour here, and those that
+# change nothing go.
+int g_colors = 0
+int g_fades = 0
+ptr float g = null
+int g_len = 0
+fn read_stops [int v] int [
+    if [json.kind v eq json.k_object] [ v = json.get v, 'k' ]
+    int n = json.count v
+    if [n gt g_len] [
+        if [g] [ sys.free g ]
+        g = sys.alloc n
+        g_len = n
+    ]
+    int i = 0
+    int at = json.first v
+    while [at ge 0] [
+        g[i] = json.number at
+        i = i add 1
+        at = json.next at
+    ]
+    g_colors = m.low g_colors, [n div 4]
+    g_fades = m.high 0, [[n sub [g_colors mul 4]] div 2]
+    = n
+]
+# Between the numbers of a list, `late` decides on which side of a jump it is.
+fn mixed [int from, int count, int step, int which, float at, bool late] float [
+    if [count lt 1] [ = 1.0 ]
+    int i = 0
+    while [i lt count] [
+        float x = g[from add [i mul step]]
+        if [x gt at or [x eq at and not late]] [ break ]
+        i = i add 1
+    ]
+    if [i eq 0] [ = g[from add which] ]
+    if [i eq count] [ = g[from add [[count sub 1] mul step] add which] ]
+    float x0 = g[from add [[i sub 1] mul step]]
+    float x1 = g[from add [i mul step]]
+    float a = g[from add [[i sub 1] mul step] add which]
+    float b = g[from add [i mul step] add which]
+    if [x1 le x0] [ = b ]
+    = a add [[b sub a] mul [at sub x0] div [x1 sub x0]]
+]
+# Stop number n: first the colours, then the opacities, then the two ends.
+float stop_at = 0.0
+fn stop_value [int v, int n] int [
+    read_stops v
+    int fades = g_colors mul 4
+    bool late = false
+    if [n lt g_colors] [
+        stop_at = g[n mul 4]
+        val[0] = g[n mul 4 add 1]
+        val[1] = g[n mul 4 add 2]
+        val[2] = g[n mul 4 add 3]
+        if [n gt 0] [ late = g[[n sub 1] mul 4] eq stop_at ]
+        val[3] = mixed fades, g_fades, 2, 1, stop_at, late
+        = 0
+    ]
+    int k = n sub g_colors
+    stop_at = 0.0
+    if [k eq g_fades add 1] [ stop_at = 1.0 ]
+    if [k lt g_fades] [
+        stop_at = g[fades add [k mul 2]]
+        if [k gt 0] [ late = g[fades add [[k sub 1] mul 2]] eq stop_at ]
+    ]
+    val[0] = mixed 0, g_colors, 4, 1, stop_at, late
+    val[1] = mixed 0, g_colors, 4, 2, stop_at, late
+    val[2] = mixed 0, g_colors, 4, 3, stop_at, late
+    if [k lt g_fades] [ val[3] = g[fades add [k mul 2] add 1] ]
+    else [ val[3] = mixed fades, g_fades, 2, 1, stop_at, late ]
+    = 0
+]
+
+# The stops that are kept, in order, and what they look like.
+ptr int kept = null
+ptr float look = null
+int kept_room = 0
+int kept_count = 0
+fn drop_stop [int i] int [
+    kept_count = kept_count sub 1
+    while [i lt kept_count] [
+        kept[i] = kept[i add 1]
+        int d = 0
+        while [d lt 5] [
+            look[i mul 5 add d] = look[i mul 5 add 5 add d]
+            d = d add 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+# How wrong it would look without this one.
+fn loss_of [int i] float [
+    float x0 = look[i mul 5 sub 5]
+    float x1 = look[i mul 5 add 5]
+    float u = 0.0
+    if [x1 gt x0] [ u = [look[i mul 5] sub x0] div [x1 sub x0] ]
+    float worst = 0.0
+    int d = 1
+    while [d lt 5] [
+        float a = look[i mul 5 sub 5 add d]
+        float b = look[i mul 5 add 5 add d]
+        worst = o.most worst, [size [look[i mul 5 add d] sub [a add [[b sub a] mul u]]]]
+        d = d add 1
+    ]
+    = worst mul [0.02 add x1 sub x0]
+]
+fn choose_stops [int node] int [
+    g_colors = 1000000
+    int count = json.get node, 'p'
+    if [count ge 0] [ g_colors = [json.number count] as int ]
+    int v = json.get node, 'k'
+    # In the first keyframe, or still.
+    if [keyed v ge 0] [ v = json.get [keyed v], 's' ]
+    else [ v = json.get v, 'k' ]
+    read_stops v
+    int all = g_colors add g_fades add 2
+    if [all gt kept_room] [
+        if [kept] [
+            sys.free kept
+            sys.free look
+        ]
+        kept = sys.alloc all
+        look = sys.alloc [all mul 5]
+        kept_room = all
+    ]
+    kept_count = 0
+    if [g_colors lt 1] [ = 0 ]
+    int n = 0
+    while [n lt all] [
+        stop_value v, n
+        # Sorted in; of equal places the earlier one stays ahead.
+        int at = kept_count
+        while [at gt 0] [
+            if [look[at mul 5 sub 5] le stop_at] [ break ]
+            kept[at] = kept[at sub 1]
+            int d = 0
+            while [d lt 5] [
+                look[at mul 5 add d] = look[at mul 5 sub 5 add d]
+                d = d add 1
+            ]
+            at = at sub 1
+        ]
+        # The end at 0 belongs before a colour that lies there.
+        kept[at] = n
+        look[at mul 5] = stop_at
+        look[at mul 5 add 1] = val[0]
+        look[at mul 5 add 2] = val[1]
+        look[at mul 5 add 3] = val[2]
+        look[at mul 5 add 4] = val[3]
+        kept_count = kept_count add 1
+        n = n add 1
+    ]
+    while [kept_count gt 2] [
+        int best = 1
+        float loss = 1000000.0
+        int i = 1
+        while [i lt [kept_count sub 1]] [
+            float x = loss_of i
+            if [x lt loss] [
+                loss = x
+                best = i
+            ]
+            i = i add 1
+        ]
+        if [loss gt 0.0015 and kept_count le 5] [ break ]
+        if [loss gt 0.02] [ leave_out 'some colors of large gradients' ]
+        drop_stop best
+    ]
+    = kept_count
+]
+
+# Up to five colors, in settings that begin with `name` for those between.
+fn put_stops [int part, int stops, str start, str end, str count, str name] bool [
+    int colors = json.get stops, 'k'
+    choose_stops stops
+    if [kept_count lt 2] [ = false ]
+    put part, count, [kept_count sub 2], 0.0
+    plain []
+    int last = kept_count sub 1
+    stop = kept[0]
+    if [keyed colors lt 0] [ colors = json.get colors, 'k' ]
+    carry part, start, colors, as_stop
+    stop = kept[last]
+    carry part, end, colors, as_stop
+    int i = 1
+    while [i lt last] [
+        str end_of_it = cat.item '_1,_2,_3', [i sub 1]
+        str between = str.concat name, end_of_it
+        str place = str.concat between, '_at'
+        stop = kept[i]
+        carry part, between, colors, as_stop
+        carry part, place, colors, as_place
+        sys.free place
+        sys.free between
+        sys.free end_of_it
+        i = i add 1
+    ]
+    = true
+]
+
+# Fills a shape with a gradient. `back` leads from the space of the paint to the
+# space of the outline.
+fn put_gradient [int part, int node, ptr float back] int [
+    int kind = 2
+    if [[num node, 't', 1.0] gt 1.5] [ kind = 3 ]
+    put part, 'fill_kind', kind, 0.0
+    if [not put_stops part, [json.get node, 'g'], 'fill', 'fill_end', 'fill_middles', 'fill'] [ = 0 ]
+    copy_matrix map, back
+    carry part, 'fill_from', [json.get node, 's'], as_is
+    = carry part, 'fill_to', [json.get node, 'e'], as_is
+]
+
+# Transforms.
+
+fn copy_matrix [ptr float to, ptr float from] int [
+    int i = 0
+    while [i lt 6] [
+        to[i] = from[i]
+        i = i add 1
+    ]
+    = 0
+]
+
+# The matrix of a transform that stands still, with a skew along any axis.
+fn matrix_of [ptr float to, int node] int [
+    plain []
+    fetch [still [json.get node, 'a']], 2, as_is
+    float ax = val[0]
+    float ay = val[1]
+    fetch [still [json.get node, 'p']], 2, as_is
+    float px = val[0]
+    float py = val[1]
+    float sx = 100.0
+    float sy = 100.0
+    if [[json.get node, 's'] ge 0] [
+        fetch [still [json.get node, 's']], 2, as_is
+        sx = val[0]
+        sy = val[1]
+    ]
+    float angle = [json.number [first_of [still [json.get node, 'r']]]]
+    float skew = [json.number [first_of [still [json.get node, 'sk']]]]
+    float axis = [json.number [first_of [still [json.get node, 'sa']]]]
+    if [skew eq 0.0 or axis eq 0.0] [ = o.place to, ax, ay, px, py, [sx div 100.0], [sy div 100.0], skew, angle ]
+    ptr float step = sys.alloc 6
+    ptr float was = sys.alloc 6
+    o.place was, ax, ay, 0.0, 0.0, [sx div 100.0], [sy div 100.0], 0.0, axis
+    o.place step, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, skew, 0.0
+    o.multiply to, was, step
+    copy_matrix was, to
+    o.place step, 0.0, 0.0, px, py, 1.0, 1.0, 0.0, [angle sub axis]
+    o.multiply to, was, step
+    sys.free step
+    sys.free was
+    = 0
+]
+fn first_of [int v] int [
+    if [json.kind v eq json.k_list] [ = json.first v ]
+    = v
+]
+fn moves [int node] bool [
+    int i = 0
+    while [i lt 6] [
+        str key = cat.item 'a,p,s,r,sk,sa', i
+        int at = keyed [json.get node, key]
+        sys.free key
+        if [at ge 0] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+fn close_to [float a, float b] bool [ = [size [a sub b]] lt 0.000001 ]
+fn only_moved [ptr float x] bool [ = close_to x[0], 1.0 and [close_to x[1], 0.0] and [close_to x[2], 0.0] and [close_to x[3], 1.0] ]
+fn is_nothing [ptr float x] bool [ = only_moved x and [close_to x[4], 0.0] and [close_to x[5], 0.0] ]
+fn keeps_angles [ptr float x] bool [
+    float room = 0.00001 mul o.most 1.0, [o.stretch x]
+    = [size [x[0] sub x[3]]] lt room and [[size [x[1] add x[2]]] lt room]
+]
+
+# A matrix as position, rotation, scale and skew.
+float d_angle = 0.0
+float d_sx = 100.0
+float d_sy = 100.0
+float d_skew = 0.0
+fn take_apart [ptr float x] int [
+    float long = o.length x[0], x[1]
+    float area = x[0] mul x[3] sub [x[1] mul x[2]]
+    d_skew = 0.0
+    if [long gt 0.0000001] [
+        d_angle = [atan2 x[1], x[0]] mul turn
+        d_sx = long mul 100.0
+        d_sy = area div long mul 100.0
+        if [size area gt 0.0000001] [ d_skew = 0.0 sub [[atan2 [x[0] mul x[2] add [x[1] mul x[3]]], area] mul turn] ]
+        if [area lt 0.0 and size area gt 0.0000001] [ d_skew = 0.0 sub [[atan2 [[x[0] mul x[2] add [x[1] mul x[3]]] mul -1.0], [0.0 sub area]] mul turn] ]
+    ] else [
+        # Flat across: the other side tells the angle.
+        d_angle = [atan2 [0.0 sub x[2]], x[3]] mul turn
+        d_sx = 0.0
+        d_sy = [o.length x[2], x[3]] mul 100.0
+    ]
+    if [size d_skew lt 0.000001] [ d_skew = 0.0 ]
+    = 0
+]
+
+# The transforms from an outline out to the layer.
+int most_levels = 64
+ptr int level = null
+ptr float level_m = null
+int levels = 0
+int moved_level = 1
+fn add_level [int node, bool only_place] int [
+    if [not level] [
+        level = sys.alloc 128
+        level_m = sys.alloc 384
+    ]
+    if [levels eq most_levels or node lt 0] [ = 0 ]
+    ptr float x = level_at levels
+    int kind = 0
+    if [only_place] [
+        # The place of a rectangle or ellipse.
+        plain []
+        fetch [still node], 2, as_is
+        o.identity x
+        x[4] = val[0]
+        x[5] = val[1]
+        kind = 2
+        if [keyed node ge 0] [ kind = 3 ]
+    ] else [
+        matrix_of x, node
+        if [moves node] [ kind = 1 ]
+    ]
+    if [kind band 1 eq 0 and [is_nothing x]] [ = 0 ]
+    level[levels mul 2] = node
+    level[levels mul 2 add 1] = kind
+    levels = levels add 1
+    = 0
+]
+fn level_at [int i] ptr float [ = [sh.at [level_m as ptr int], [i mul 12]] as ptr float ]
+
+# All levels from `from` up to `to` as one matrix, as they start.
+ptr float swap_m = null
+fn all_levels [ptr float to, int from, int until] int [
+    if [not swap_m] [ swap_m = sys.alloc 6 ]
+    o.identity to
+    while [from lt until] [
+        copy_matrix swap_m, to
+        o.multiply to, swap_m, [level_at from]
+        from = from add 1
+    ]
+    = 0
+]
+
+ptr float inner = null
+ptr float outer = null
+ptr float whole = null
+fn put_matrix [int part, ptr float x] int [
+    take_apart x
+    put part, 'position', x[4], x[5]
+    put part, 'scale', d_sx, d_sy
+    put part, 'rotation', d_angle, 0.0
+    = put part, 'skew', d_skew, 0.0
+]
+
+fn place_part [int part] int [
+    if [not inner] [
+        inner = sys.alloc 6
+        outer = sys.alloc 6
+        whole = sys.alloc 6
+    ]
+    int moving = 0
+    int real = 0
+    int which = none
+    int i = 0
+    while [i lt levels] [
+        int kind = level[i mul 2 add 1]
+        if [[kind band 1] eq 1] [
+            moving = moving add 1
+            which = i
+        ]
+        if [kind lt 2 and moving eq 0] [
+            real = real add 1
+            which = i
+        ]
+        i = i add 1
+    ]
+    if [moving gt 1] [ = frame_by_frame part ]
+    if [moving eq 0 and real ne 1] [
+        all_levels whole, 0, levels
+        = put_matrix part, whole
+    ]
+    all_levels inner, 0, which
+    all_levels outer, [which add 1], levels
+    int node = level[which mul 2]
+    if [level[which mul 2 add 1] eq 3] [
+        # Only the place moves, so whatever is around it can stay as it is.
+        put_matrix part, outer
+        if [not is_nothing inner] [ = frame_by_frame part ]
+        plain []
+        copy_matrix map, outer
+        = carry part, 'position', node, as_is
+    ]
+    int skew = json.get node, 'sk'
+    int axis = json.get node, 'sa'
+    bool skewed = keyed skew ge 0 or [[json.number [first_of [still skew]]] ne 0.0]
+    bool odd = skewed and [keyed axis ge 0 or [[json.number [first_of [still axis]]] ne 0.0]]
+    if [not only_moved inner or not [keeps_angles outer] or odd] [
+        if [moving gt 0] [ = frame_by_frame part ]
+        all_levels whole, 0, levels
+        = put_matrix part, whole
+    ]
+    float by = o.length outer[0], outer[1]
+    plain []
+    map[4] = 0.0 sub inner[4]
+    map[5] = 0.0 sub inner[5]
+    carry part, 'anchor', [json.get node, 'a'], as_is
+    if [[json.get node, 'a'] lt 0] [ put part, 'anchor', map[4], map[5] ]
+    copy_matrix map, outer
+    carry part, 'position', [json.get node, 'p'], as_is
+    plain []
+    map[0] = by
+    map[3] = by
+    carry part, 'scale', [json.get node, 's'], as_is
+    plain []
+    more = [atan2 outer[1], outer[0]] mul turn
+    carry part, 'rotation', [json.get node, 'r'], as_is
+    if [skewed] [ copy_one part, 'skew', skew ]
+    = 0
+]
+
+# When several transforms move at once: a keyframe for every frame.
+float t_low = 0.0
+float t_high = 0.0
+fn stretch_times [int p] int [
+    int n = m.props[p].count
+    if [n eq 0] [ = 0 ]
+    t_low = o.least t_low, m.props[p].keys[0].t
+    t_high = o.most t_high, m.props[p].keys[n sub 1].t
+    = 0
+]
+fn sample_part [ptr float to, int part, float t] int [
+    m.sample [m.prop l, part, 'anchor'], t
+    float ax = m.r0
+    float ay = m.r1
+    m.sample [m.prop l, part, 'position'], t
+    float px = m.r0
+    float py = m.r1
+    m.sample [m.prop l, part, 'scale'], t
+    float sx = m.r0 div 100.0
+    float sy = m.r1 div 100.0
+    m.sample [m.prop l, part, 'skew'], t
+    float skew = m.r0
+    m.sample [m.prop l, part, 'rotation'], t
+    = o.place to, ax, ay, px, py, sx, sy, skew, m.r0
+]
+fn frame_by_frame [int part] int [
+    ptr int helper = sys.alloc levels
+    ptr float one = sys.alloc 6
+    ptr float all = sys.alloc 6
+    t_low = 1000000000.0
+    t_high = 0.0 sub t_low
+    int i = 0
+    while [i lt levels] [
+        int kind = level[i mul 2 add 1]
+        int node = level[i mul 2]
+        helper[i] = none
+        if [[kind band 1] eq 1] [
+            int h = new_shape 'rect'
+            helper[i] = h
+            if [kind eq 3] [ copy_one h, 'position', node ]
+            else [
+                copy_one h, 'anchor', [json.get node, 'a']
+                copy_one h, 'position', [json.get node, 'p']
+                copy_one h, 'scale', [json.get node, 's']
+                copy_one h, 'rotation', [json.get node, 'r']
+                copy_one h, 'skew', [json.get node, 'sk']
+            ]
+            int k = 0
+            while [k lt 5] [
+                str key = cat.item 'anchor,position,scale,rotation,skew', k
+                stretch_times [m.prop l, h, key]
+                sys.free key
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    int position = m.prop l, part, 'position'
+    int scale = m.prop l, part, 'scale'
+    int rotation = m.prop l, part, 'rotation'
+    int skew = m.prop l, part, 'skew'
+    put part, 'anchor', 0.0, 0.0
+    put_matrix part, all_as_one []
+    float t = t_low
+    float was = 0.0
+    bool first = true
+    while [t le t_high and t_high sub t_low lt 20000.0] [
+        o.identity all
+        i = 0
+        while [i lt levels] [
+            copy_matrix one, all
+            if [helper[i] ge 0] [
+                sample_part swap_m, helper[i], t
+                o.multiply all, one, swap_m
+            ] else [ o.multiply all, one, [level_at i] ]
+            i = i add 1
+        ]
+        take_apart all
+        # No jump of a whole turn.
+        float angle = d_angle
+        if [not first] [ angle = angle add [360.0 mul floor [[was sub angle] div 360.0 add 0.5]] ]
+        was = angle
+        first = false
+        key_at position, t, all[4], all[5]
+        key_at scale, t, d_sx, d_sy
+        key_at rotation, t, angle, 0.0
+        key_at skew, t, d_skew, 0.0
+        if [t eq t_high] [ break ]
+        t = o.least [[floor t] add 1.0], t_high
+    ]
+    calm_down position
+    calm_down scale
+    calm_down rotation
+    calm_down skew
+    i = levels
+    while [i gt 0] [
+        i = i sub 1
+        if [helper[i] ge 0] [ m.free_part helper[i] ]
+    ]
+    sys.free helper
+    sys.free one
+    sys.free all
+    = 0
+]
+fn all_as_one [] ptr float [
+    all_levels whole, 0, levels
+    = whole
+]
+fn key_at [int p, float t, float a, float b] int [
+    m.add_key p, t
+    = m.set p, t, a, b, 0.0, 0.0
+]
+# Keyframes that all say the same are none. Many files are full of them.
+fn calm_down [int p] int [
+    int n = m.props[p].count
+    int i = 1
+    while [i lt n] [
+        int d = 0
+        while [d lt 4] [
+            if [[size [m.props[p].keys[i].v[d] sub m.props[p].keys[0].v[d]]] gt 0.00001] [ = 0 ]
+            if [d lt 3] [ if [m.props[p].keys[i].tan_in[d] ne 0.0 or m.props[p].keys[i].tan_out[d] ne 0.0] [ = 0 ] ]
+            if [m.props[p].keys[i].in_speed[d] ne 0.0 or m.props[p].keys[i sub 1].out_speed[d] ne 0.0] [ = 0 ]
+            d = d add 1
+        ]
+        i = i add 1
+    ]
+    if [n eq 0] [ = 0 ]
+    float a = m.props[p].keys[0].v[0]
+    float b = m.props[p].keys[0].v[1]
+    float e = m.props[p].keys[0].v[2]
+    float f = m.props[p].keys[0].v[3]
+    m.clear_keys p, 0.0
+    = m.set p, 0.0, a, b, e, f
+]
+
+# Shapes. First the tree is read into lists: groups, outlines and paints, each
+# with its group and its place in it.
+
+struct Spot [
+    int node
+    int group
+    int index
+    int mark
+]
+ptr Spot groups = null
+ptr Spot lines = null
+ptr Spot paints = null
+int group_count = 0
+int line_count = 0
+int paint_count = 0
+int group_room = 0
+int line_room = 0
+int paint_room = 0
+fn read_group [int items, int up, int index] int [
+    if [group_count eq group_room] [
+        group_room = group_room mul 2 add 64
+        if [groups] [ groups = sys.realloc groups, group_room ]
+        else [ groups = sys.alloc group_room ]
+    ]
+    int me = group_count
+    groups[me] = Spot [items, up, index, none]
+    group_count = group_count add 1
+    int at = json.first items
+    int i = 0
+    while [at ge 0] [
+        str ty = json.words [json.get at, 'ty']
+        if [str.eq ty, 'tr'] [ groups[me].mark = at ]
+        else [
+            if [[num at, 'hd', 0.0] lt 0.5] [ read_item at, ty, me, i ]
+        ]
+        at = json.next at
+        i = i add 1
+    ]
+    = me
+]
+fn read_item [int at, str ty, int me, int i] int [
+    if [str.eq ty, 'gr'] [ = read_group [json.get at, 'it'], me, i ]
+    if [str.eq ty, 'sh' or str.eq ty, 'rc' or str.eq ty, 'el' or str.eq ty, 'sr'] [
+        if [line_count eq line_room] [
+            line_room = line_room mul 2 add 64
+            if [lines] [ lines = sys.realloc lines, line_room ]
+            else [ lines = sys.alloc line_room ]
+        ]
+        lines[line_count] = Spot [at, me, i, 0]
+        line_count = line_count add 1
+        = 0
+    ]
+    if [str.eq ty, 'fl' or str.eq ty, 'st' or str.eq ty, 'gf' or str.eq ty, 'gs'] [
+        if [paint_count eq paint_room] [
+            paint_room = paint_room mul 2 add 64
+            if [paints] [ paints = sys.realloc paints, paint_room ]
+            else [ paints = sys.alloc paint_room ]
+        ]
+        int stroke = 0
+        if [str.eq ty, 'st' or str.eq ty, 'gs'] [ stroke = 1 ]
+        paints[paint_count] = Spot [at, me, i, stroke]
+        paint_count = paint_count add 1
+    ]
+    = 0
+]
+
+# Does something at this place of a group reach the outline?
+fn reaches [int line, int in_group, int index] bool [
+    int at = lines[line].group
+    int i = lines[line].index
+    while [at ne in_group] [
+        i = groups[at].index
+        at = groups[at].group
+        if [at lt 0] [ = false ]
+    ]
+    = i lt index
+]
+fn same_lines [int a, int b] bool [
+    int i = 0
+    while [i lt line_count] [
+        if [[reaches i, paints[a].group, paints[a].index] ne [reaches i, paints[b].group, paints[b].index]] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+fn new_shape [str key] int [ = m.new_part l, [cat.find_entry cat.in_shape, key] ]
+fn rename_part [int part, str name] int [
+    if [[str.len name] eq 0] [ = 0 ]
+    sys.free m.parts[part].name
+    m.parts[part].name = m.own name
+    = 0
+]
+
+# An outline as a shape, without paint.
+ptr o.Shape plan = null
+fn put_line [int line, bool matters] int [
+    int node = lines[line].node
+    str ty = json.words [json.get node, 'ty']
+    int part = none
+    bool back = [num node, 'd', 1.0] gt 2.5 and matters
+    if [str.eq ty, 'sh'] [
+        part = new_shape 'path'
+        plain []
+        carry part, 'path', [json.get node, 'ks'], as_is
+    ]
+    if [str.eq ty, 'rc' or str.eq ty, 'el'] [
+        bool rect = str.eq ty, 'rc'
+        int wide = json.get node, 's'
+        int round = json.get node, 'r'
+        if [back and keyed wide lt 0 and keyed round lt 0] [
+            # The other way around, which only a path can be.
+            part = new_shape 'path'
+            if [not plan] [ plan = o.make [] ]
+            plain []
+            fetch [still wide], 2, as_is
+            float w = val[0]
+            float h = val[1]
+            if [rect] [ o.rectangle plan, w, h, [json.number [first_of [still round]]] ]
+            else [ o.ellipse plan, w, h ]
+            put_backwards m.props[m.prop l, part, 'path'].path
+        ] else [
+            if [rect] [
+                part = new_shape 'rect'
+                copy_one part, 'round', round
+            ] else [ part = new_shape 'ellipse' ]
+            copy_one part, 'size', wide
+        ]
+    ]
+    if [str.eq ty, 'sr'] [
+        bool star = [num node, 'sy', 1.0] lt 1.5
+        if [star] [
+            part = new_shape 'star'
+            copy_one part, 'inner', [json.get node, 'ir']
+            copy_one part, 'inner_round', [json.get node, 'is']
+        ] else [ part = new_shape 'polygon' ]
+        copy_one part, 'points', [json.get node, 'pt']
+        copy_one part, 'outer', [json.get node, 'or']
+        copy_one part, 'outer_round', [json.get node, 'os']
+        copy_one part, 'spin', [json.get node, 'r']
+    ]
+    rename_part part, [name_for line]
+    put part, 'fill_kind', 0.0, 0.0
+    distort part, line
+    = part
+]
+# The outline is called what its group is called, that is where people name.
+fn name_for [int line] str [
+    int at = lines[line].group
+    if [groups[at].group ge 0] [
+        int up = groups[at].group
+        int item = json.item groups[up].node, groups[at].index
+        str name = json.words [json.get item, 'nm']
+        if [[str.len name] gt 0] [ = name ]
+    ]
+    = json.words [json.get lines[line].node, 'nm']
+]
+fn put_backwards [int slot] int [
+    int n = plan.n
+    m.size_path slot, n
+    m.paths[slot].closed = true
+    ptr float d = plan.d
+    int i = 0
+    while [i lt n] [
+        # The first point stays the first.
+        int from = [[n sub i] mod n] mul 6
+        m.set_point slot, i, d[from], d[from add 1], d[from add 4], d[from add 5], d[from add 2], d[from add 3]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn first_trim [int part, int item] int [
+    copy_one part, 'trim_start', [json.get item, 's']
+    copy_one part, 'trim_end', [json.get item, 'e']
+    = copy_one part, 'trim_offset', [json.get item, 'o']
+]
+# Does a property stay at this value?
+fn rests [int part, str key, float v] bool [
+    int p = m.prop l, part, key
+    = m.props[p].count eq 0 and not m.props[p].expr and [size [m.props[p].v[0] sub v]] lt 0.0001
+]
+# A trim of what another trim left: a part of a part, which is one trim too. It
+# is worked out frame by frame when something moves.
+fn trim_again [int part, int item] int [
+    if [[rests part, 'trim_start', 0.0] and [rests part, 'trim_end', 100.0]] [ = first_trim part, item ]
+    int h = new_shape 'rect'
+    first_trim h, item
+    if [[rests h, 'trim_start', 0.0] and [rests h, 'trim_end', 100.0]] [ = m.free_part h ]
+    arr int 4 p = [0, 0, 0, 0]
+    p[0] = m.prop l, part, 'trim_start'
+    p[1] = m.prop l, part, 'trim_end'
+    p[2] = m.prop l, h, 'trim_start'
+    p[3] = m.prop l, h, 'trim_end'
+    t_low = 1000000000.0
+    t_high = 0.0 sub t_low
+    bool fits = rests h, 'trim_offset', 0.0
+    int i = 0
+    while [i lt 4] [
+        stretch_times p[i]
+        if [m.props[p[i]].expr] [ fits = false ]
+        i = i add 1
+    ]
+    if [t_high gt t_low and not [t_high sub t_low lt 20000.0]] [ fits = false ]
+    if [not fits] [
+        leave_out 'a second trim on one path'
+        = m.free_part h
+    ]
+    int n = 1
+    if [t_high ge t_low] [ n = [[floor [t_high sub t_low]] as int] add 2 ]
+    ptr float made = sys.alloc [n mul 2]
+    i = 0
+    while [i lt n] [
+        float t = 0.0
+        if [n gt 1] [ t = o.least [t_low add i], t_high ]
+        arr float 4 v = [0.0, 0.0, 0.0, 0.0]
+        int k = 0
+        while [k lt 4] [
+            m.sample p[k], t
+            v[k] = m.r0
+            k = k add 1
+        ]
+        float from = o.least v[0], v[1]
+        float long = [o.most v[0], v[1]] sub from
+        made[i mul 2] = from add [[o.least v[2], v[3]] mul long div 100.0]
+        made[i mul 2 add 1] = from add [[o.most v[2], v[3]] mul long div 100.0]
+        i = i add 1
+    ]
+    int side = 0
+    while [side lt 2] [
+        m.clear_keys p[side], 0.0
+        if [n eq 1] [ m.set p[side], 0.0, made[side], 0.0, 0.0, 0.0 ]
+        i = 0
+        while [i lt n and n gt 1] [
+            # In the middle of a straight run a keyframe says nothing new.
+            bool plain_run = false
+            if [i gt 0 and i lt [n sub 2]] [
+                float bend = made[[i sub 1] mul 2 add side] add made[[i add 1] mul 2 add side] sub [2.0 mul made[i mul 2 add side]]
+                plain_run = [size bend] lt 0.0001
+            ]
+            if [not plain_run] [ key_at p[side], [o.least [t_low add i], t_high], made[i mul 2 add side], 0.0 ]
+            i = i add 1
+        ]
+        calm_down p[side]
+        side = side add 1
+    ]
+    sys.free made
+    = m.free_part h
+]
+
+# Everything that changes an outline: it can stand in its group or further out.
+fn distort [int part, int line] int [
+    int at = lines[line].group
+    int i = lines[line].index
+    int trims = 0
+    while [at ge 0] [
+        int item = json.first groups[at].node
+        int k = 0
+        while [item ge 0] [
+            if [k gt i and [num item, 'hd', 0.0] lt 0.5] [
+                str ty = json.words [json.get item, 'ty']
+                if [str.eq ty, 'tm'] [
+                    trims = trims add 1
+                    if [trims gt 1] [ trim_again part, item ]
+                    else [ first_trim part, item ]
+                ]
+                if [str.eq ty, 'rd'] [ copy_one part, 'round_corners', [json.get item, 'r'] ]
+                if [str.eq ty, 'op'] [ copy_one part, 'offset_path', [json.get item, 'a'] ]
+                if [str.eq ty, 'pb'] [ copy_one part, 'pucker', [json.get item, 'a'] ]
+                if [str.eq ty, 'tw'] [ copy_one part, 'twist', [json.get item, 'a'] ]
+                if [str.eq ty, 'wp'] [
+                    copy_one part, 'wiggle', [json.get item, 's']
+                    copy_one part, 'wiggle_detail', [json.get item, 'r']
+                    copy_one part, 'wiggle_speed', [json.get item, 'f']
+                ]
+                if [str.eq ty, 'zz'] [
+                    copy_one part, 'zigzag', [json.get item, 's']
+                    copy_one part, 'ridges', [json.get item, 'r']
+                ]
+            ]
+            item = json.next item
+            k = k add 1
+        ]
+        i = groups[at].index
+        at = groups[at].group
+    ]
+    = 0
+]
+
+# How two outlines are joined, from the nearest "merge paths" both lie under.
+fn join_rule [int line, int first] int [
+    int at = lines[line].group
+    int i = lines[line].index
+    while [at ge 0] [
+        int item = json.first groups[at].node
+        int k = 0
+        while [item ge 0] [
+            if [k gt i and [str.eq [json.words [json.get item, 'ty']], 'mm']] [
+                if [reaches first, at, k] [
+                    int mode = [num item, 'mm', 1.0] as int
+                    if [mode ge 2 and mode le 5] [ = mode sub 1 ]
+                    = 5
+                ]
+            ]
+            item = json.next item
+            k = k add 1
+        ]
+        i = groups[at].index
+        at = groups[at].group
+    ]
+    = 5
+]
+
+# The transforms of an outline from the inside out: its own place, then its
+# groups up to `until` (not included).
+fn climb [int line, int until] int [
+    levels = 0
+    int node = lines[line].node
+    str ty = json.words [json.get node, 'ty']
+    if [not str.eq ty, 'sh'] [ add_level [json.get node, 'p'], true ]
+    int at = lines[line].group
+    while [at ge 0 and at ne until] [
+        add_level groups[at].mark, false
+        at = groups[at].group
+    ]
+    = levels
+]
+
+# The opacity of the groups around a paint, all of them together.
+fn fade_part [int part, int group] int [
+    float still_part = 1.0
+    int moving = 0
+    int which = none
+    int at = group
+    while [at ge 0] [
+        int node = json.get groups[at].mark, 'o'
+        if [node ge 0] [
+            if [keyed node ge 0] [
+                moving = moving add 1
+                which = node
+            ] else [ still_part = still_part mul [json.number [first_of [still node]]] div 100.0 ]
+        ]
+        at = groups[at].group
+    ]
+    if [moving eq 0] [ = put part, 'opacity', [still_part mul 100.0], 0.0 ]
+    if [moving eq 1] [ = scaled part, 'opacity', which, still_part ]
+    # Several that move: multiplied frame by frame.
+    int p = m.prop l, part, 'opacity'
+    int h = new_shape 'rect'
+    int q = m.prop l, h, 'opacity'
+    bool first = true
+    at = group
+    while [at ge 0] [
+        int node = json.get groups[at].mark, 'o'
+        if [keyed node ge 0] [
+            if [first] [ copy_one part, 'opacity', node ]
+            else [
+                m.clear_keys q, 0.0
+                copy_one h, 'opacity', node
+                multiply_keys p, q
+            ]
+            first = false
+        ]
+        at = groups[at].group
+    ]
+    int i = 0
+    while [i lt m.props[p].count] [
+        m.props[p].keys[i].v[0] = m.props[p].keys[i].v[0] mul still_part
+        int d = 0
+        m.props[p].keys[i].in_speed[d] = m.props[p].keys[i].in_speed[d] mul still_part
+        m.props[p].keys[i].out_speed[d] = m.props[p].keys[i].out_speed[d] mul still_part
+        i = i add 1
+    ]
+    m.free_part h
+    = p
+]
+fn multiply_keys [int p, int q] int [
+    t_low = 1000000000.0
+    t_high = 0.0 sub t_low
+    stretch_times p
+    stretch_times q
+    # No animation is that long.
+    if [not [t_high sub t_low lt 20000.0]] [ = 0 ]
+    int n = [[floor [t_high sub t_low]] as int] add 2
+    ptr float made = sys.alloc n
+    int i = 0
+    while [i lt n] [
+        float t = o.least [t_low add i], t_high
+        m.sample p, t
+        float a = m.r0
+        m.sample q, t
+        made[i] = a mul m.r0 div 100.0
+        i = i add 1
+    ]
+    m.clear_keys p, 0.0
+    i = 0
+    while [i lt n] [
+        key_at p, [o.least [t_low add i], t_high], made[i], 0.0
+        i = i add 1
+    ]
+    sys.free made
+    = 0
+]
+
+# A repeater around the outline: copies of the finished shape.
+fn repeat [int part, int line] int [
+    int at = lines[line].group
+    int i = lines[line].index
+    while [at ge 0] [
+        int item = json.first groups[at].node
+        int k = 0
+        while [item ge 0] [
+            if [k gt i and [str.eq [json.words [json.get item, 'ty']], 'rp']] [
+                int tr = json.get item, 'tr'
+                climb line, at
+                all_levels whole, 0, levels
+                ptr float back = sys.alloc 6
+                if [not o.invert back, whole] [ o.identity back ]
+                copy_one part, 'copies', [json.get item, 'c']
+                copy_one part, 'copy_offset', [json.get item, 'o']
+                copy_matrix map, back
+                map[4] = 0.0
+                map[5] = 0.0
+                carry part, 'copy_position', [json.get tr, 'p'], as_is
+                copy_one part, 'copy_scale', [json.get tr, 's']
+                copy_one part, 'copy_rotation', [json.get tr, 'r']
+                copy_one part, 'copy_start', [json.get tr, 'so']
+                copy_one part, 'copy_end', [json.get tr, 'eo']
+                # Copies turn around the anchor point of the shape here.
+                plain []
+                copy_matrix map, back
+                fetch [still [json.get tr, 'a']], 2, as_is
+                move_anchor part, val[0], val[1]
+                sys.free back
+                = 0
+            ]
+            item = json.next item
+            k = k add 1
+        ]
+        i = groups[at].index
+        at = groups[at].group
+    ]
+    = 0
+]
+# Another anchor point, with everything staying where it is.
+fn move_anchor [int part, float x, float y] int [
+    int i = 0
+    while [i lt 5] [
+        str key = cat.item 'anchor,position,scale,rotation,skew', i
+        int n = m.props[m.prop l, part, key].count
+        sys.free key
+        if [n gt 0] [ = 0 ]
+        i = i add 1
+    ]
+    sample_part whole, part, 0.0
+    put part, 'anchor', x, y
+    = put part, 'position', [whole[0] mul x add [whole[2] mul y] add whole[4]], [whole[1] mul x add [whole[3] mul y] add whole[5]]
+]
+
+fn put_stroke [int part, int paint, float smaller] int [
+    int node = paints[paint].node
+    put part, 'stroke_on', 1.0, 0.0
+    scaled part, 'stroke_width', [json.get node, 'w'], smaller
+    copy_one part, 'stroke_opacity', [json.get node, 'o']
+    put part, 'cap', [o.within [[num node, 'lc', 1.0] sub 1.0], 0.0, 2.0], 0.0
+    put part, 'join', [o.within [[num node, 'lj', 1.0] sub 1.0], 0.0, 2.0], 0.0
+    if [native] [
+        float each = 1.0
+        if [[num node, 'taper_unit', 0.0] gt 0.5] [
+            put part, 'taper_unit', 1.0, 0.0
+            each = smaller
+        ]
+        scaled part, 'taper_start', [json.get node, 'taper_start'], each
+        scaled part, 'taper_end', [json.get node, 'taper_end'], each
+        copy_one part, 'taper_start_width', [json.get node, 'taper_start_width']
+        copy_one part, 'taper_end_width', [json.get node, 'taper_end_width']
+        copy_one part, 'taper_start_ease', [json.get node, 'taper_start_ease']
+        copy_one part, 'taper_end_ease', [json.get node, 'taper_end_ease']
+        copy_one part, 'wave', [json.get node, 'wave']
+        each = smaller
+        if [[num node, 'wave_unit', 0.0] gt 0.5] [
+            put part, 'wave_unit', 1.0, 0.0
+            each = 1.0
+        ]
+        scaled part, 'wave_length', [json.get node, 'wave_length'], each
+        copy_one part, 'wave_phase', [json.get node, 'wave_phase']
+    ]
+    int dash = json.first [json.get node, 'd']
+    bool dashed = false
+    bool gap = false
+    while [dash ge 0] [
+        str what = json.words [json.get dash, 'n']
+        int v = json.get dash, 'v'
+        if [str.eq what, 'd' and not dashed] [
+            scaled part, 'dash', v, smaller
+            if [not gap] [ scaled part, 'gap', v, smaller ]
+            dashed = true
+        ]
+        if [str.eq what, 'g' and not gap] [
+            scaled part, 'gap', v, smaller
+            gap = true
+        ]
+        if [str.eq what, 'o'] [ scaled part, 'dash_offset', v, smaller ]
+        dash = json.next dash
+    ]
+    if [dashed] [
+        # Dots are dashes without a length.
+        int p = m.prop l, part, 'dash'
+        if [m.props[p].count eq 0 and m.props[p].v[0] eq 0.0] [ put part, 'dash', 0.01, 0.0 ]
+    ]
+    = 0
+]
+
+# One paint, or a stroke with the fill right behind it, as shapes.
+fn put_paint [int paint, int second] int [
+    int main = none
+    int first = none
+    int count = 0
+    int i = 0
+    while [i lt line_count] [
+        if [reaches i, paints[paint].group, paints[paint].index] [ count = count add 1 ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt line_count] [
+        if [reaches i, paints[paint].group, paints[paint].index] [
+            int part = put_line i, [count gt 1 or trimmed i]
+            climb i, none
+            place_part part
+            if [main lt 0] [
+                main = part
+                first = i
+            ] else [ put part, 'combine', [join_rule i, first], 0.0 ]
+        ]
+        i = i add 1
+    ]
+    if [main lt 0] [ = 0 ]
+    repeat main, first
+    fade_part main, paints[paint].group
+    # From the space of the paint to the space of the outline.
+    climb first, paints[paint].group
+    ptr float to = sys.alloc 6
+    ptr float back = sys.alloc 6
+    all_levels to, 0, levels
+    if [not o.invert back, to] [ o.identity back ]
+    float smaller = sqrt [size [back[0] mul back[3] sub [back[1] mul back[2]]]]
+    int fill = paint
+    if [paints[paint].mark eq 1] [
+        fill = second
+        int node = paints[paint].node
+        put_stroke main, paint, smaller
+        if [str.eq [json.words [json.get node, 'ty']], 'gs'] [
+            put_gradient main, node, back
+            put main, 'stroke_shaded', 1.0, 0.0
+            put main, 'fill_opacity', 0.0, 0.0
+        ] else [
+            plain []
+            carry main, 'stroke', [json.get node, 'c'], as_color
+        ]
+    ]
+    if [fill ge 0] [
+        int node = paints[fill].node
+        if [[num node, 'r', 1.0] gt 1.5] [ put main, 'fill_rule', 1.0, 0.0 ]
+        copy_one main, 'fill_opacity', [json.get node, 'o']
+        if [str.eq [json.words [json.get node, 'ty']], 'gf'] [ put_gradient main, node, back ]
+        else [
+            put main, 'fill_kind', 1.0, 0.0
+            plain []
+            carry main, 'fill', [json.get node, 'c'], as_color
+        ]
+    ]
+    sys.free to
+    sys.free back
+    = 0
+]
+fn trimmed [int line] bool [
+    int at = lines[line].group
+    int i = lines[line].index
+    while [at ge 0] [
+        int item = json.first groups[at].node
+        int k = 0
+        while [item ge 0] [
+            if [k gt i and [str.eq [json.words [json.get item, 'ty']], 'tm']] [ = true ]
+            item = json.next item
+            k = k add 1
+        ]
+        i = groups[at].index
+        at = groups[at].group
+    ]
+    = false
+]
+
+fn put_shapes [int node] int [
+    group_count = 0
+    line_count = 0
+    paint_count = 0
+    read_group [json.get node, 'shapes'], none, 0
+    int i = 0
+    while [i lt paint_count] [
+        int next = i add 1
+        bool pair = false
+        if [paints[i].mark eq 1 and next lt paint_count] [
+            # A gradient stroke uses the colours of the fill itself.
+            if [paints[next].mark eq 0 and paints[next].group eq paints[i].group and [str.eq [json.words [json.get paints[i].node, 'ty']], 'st']] [ pair = same_lines i, next ]
+        ]
+        if [pair] [
+            put_paint i, next
+            i = i add 2
+        ] else [
+            put_paint i, none
+            i = next
+        ]
+    ]
+    = 0
+]
+
+# Text.
+
+fn font_node [str name] int [
+    int i = json.first [json.get [json.get root, 'fonts'], 'list']
+    while [i ge 0] [
+        if [str.eq [json.words [json.get i, 'fName']], name] [ = i ]
+        i = json.next i
+    ]
+    = none
+]
+fn has [str text, str part] bool [ = [find text, part] ge 0 ]
+fn weight_of [str style] int [
+    if [has style, 'Thin' or [has style, 'Hairline']] [ = 0 ]
+    if [has style, 'ExtraLight' or [has style, 'Extra Light'] or [has style, 'UltraLight']] [ = 1 ]
+    if [has style, 'Light'] [ = 2 ]
+    if [has style, 'Medium'] [ = 4 ]
+    if [has style, 'SemiBold' or [has style, 'Semibold'] or [has style, 'Semi Bold'] or [has style, 'DemiBold']] [ = 5 ]
+    if [has style, 'ExtraBold' or [has style, 'Extra Bold'] or [has style, 'UltraBold']] [ = 7 ]
+    if [has style, 'Bold'] [ = 6 ]
+    if [has style, 'Black' or [has style, 'Heavy']] [ = 8 ]
+    = 3
+]
+# Lines end with a carriage return there, or with a 3.
+fn lines_as_here [str text] str [
+    int n = str.len text
+    bytes copy = bytes.alloc [n add 1]
+    int i = 0
+    while [i lt n] [
+        int ch = str.at text, i
+        if [ch eq 13 or ch eq 3] [ ch = 10 ]
+        bytes.set copy, i, ch
+        i = i add 1
+    ]
+    bytes part = bytes.slice copy, 0, n
+    str made = bytes.to_str part
+    bytes.free copy
+    = made
+]
+
+float text_x = 0.0
+float text_y = 0.0
+# A switch that may stand there as a property.
+fn flat_of [int node, str key, float start] float [
+    int v = json.get node, key
+    if [v lt 0] [ = start ]
+    if [[json.get v, 'k'] lt 0] [ = num node, key, start ]
+    = json.number [first_of [still v]]
+]
+# The font of a look, how heavy it is, and whether it leans.
+fn family_of [int s] str [
+    str family = json.words [json.get s, 'f']
+    int font = font_node family
+    if [font ge 0] [ = json.words [json.get font, 'fFamily'] ]
+    = family
+]
+fn face_of [int s] str [
+    if [native] [ = json.words [json.get s, 'style'] ]
+    = json.words [json.get [font_node [json.words [json.get s, 'f']]], 'fStyle']
+]
+fn heavy_of [int s] int [
+    int heavy = weight_of [face_of s]
+    if [[num s, 'bold', 0.0] gt 0.5] [ = m.high 6, heavy ]
+    = heavy
+]
+fn leans [int s] bool [
+    str face = face_of s
+    = [has face, 'Italic'] or [has face, 'Oblique'] or [[num s, 'italic', 0.0] gt 0.5]
+]
+fn wide_line [int s] float [
+    if [[json.get s, 'sc'] lt 0] [ = 0.0 ]
+    = num s, 'sw', 0.0
+]
+fn no_fill [int s] bool [ = [num s, 'nofill', 0.0] gt 0.5 or [json.get s, 'fc'] lt 0 ]
+fn far_from [float a, float b] bool [ = a sub b gt 0.0001 or b sub a gt 0.0001 ]
+fn other_color [int a, int b, str key] bool [
+    fetch [json.get a, key], 4, as_color
+    arr float 3 was = [val[0], val[1], val[2]]
+    fetch [json.get b, key], 4, as_color
+    = [far_from was[0], val[0]] or [far_from was[1], val[1]] or [far_from was[2], val[2]]
+]
+# Do two runs look different?
+fn other_look [int a, int b] bool [
+    if [not [str.eq [family_of a], [family_of b]]] [ = true ]
+    if [heavy_of a ne heavy_of b or [leans a] ne [leans b] or [no_fill a] ne [no_fill b]] [ = true ]
+    if [[far_from [num a, 's', 40.0], [num b, 's', 40.0]] or [far_from [num a, 'tr', 0.0], [num b, 'tr', 0.0]]] [ = true ]
+    if [[far_from [num a, 'lh', 0.0], [num b, 'lh', 0.0]] or [far_from [num a, 'bs', 0.0], [num b, 'bs', 0.0]]] [ = true ]
+    if [[far_from [wide_line a], [wide_line b]]] [ = true ]
+    if [not no_fill a] [ if [other_color a, b, 'fc'] [ = true ] ]
+    if [[wide_line a] gt 0.0] [ if [other_color a, b, 'sc'] [ = true ] ]
+    = false
+]
+
+# The byte a number of UTF-16 letters is at.
+fn byte_after [str text, int units] int [
+    int n = str.len text
+    int i = 0
+    while [i lt n and units gt 0] [
+        int ch = str.at text, i
+        i = i add 1
+        while [i lt n] [
+            if [[[str.at text, i] band 192] ne 128] [ break ]
+            i = i add 1
+        ]
+        units = units sub 1
+        if [ch ge 240] [ units = units sub 1 ]
+    ]
+    = i
+]
+
+# A style for every run that does not look as the text itself, `s`.
+fn put_runs [int s, bool many] int [
+    int run = json.first [json.get s, 'runs']
+    if [run lt 0] [ = 0 ]
+    bool plain_all = true
+    int look = run
+    while [look ge 0] [
+        if [other_look s, look or [num look, 'bs', 0.0] ne 0.0] [ plain_all = false ]
+        look = json.next look
+    ]
+    if [plain_all] [ = 0 ]
+    if [many] [ = leave_out 'more than one look in a text that changes' ]
+    str text = m.props[m.prop l, none, 'source'].words
+    int at = 0
+    while [run ge 0] [
+        int first = run
+        int from = at
+        # Runs that look the same become one.
+        while [run ge 0] [
+            if [run ne first] [ if [other_look first, run] [ break ] ]
+            at = at add [[num run, 'n', 0.0] as int]
+            run = json.next run
+        ]
+        if [not [other_look s, first] and [num first, 'bs', 0.0] eq 0.0] [ continue ]
+        int a = type.letters_before text, [byte_after text, from]
+        int b = type.letters_before text, [byte_after text, at]
+        if [b gt a] [ put_style s, first, a, b ]
+    ]
+    = 0
+]
+fn put_style [int s, int run, int from, int to] int [
+    int part = m.new_part l, [cat.find_entry cat.in_style, 'style']
+    put part, 'from', [from add 1.0], 0.0
+    put part, 'to', [to mul 1.0], 0.0
+    str family = family_of run
+    if [not [str.eq family, [family_of s]] and [str.len family] gt 0] [ m.set_words [m.prop l, part, 'font'], 0.0, family ]
+    if [heavy_of s ne heavy_of run] [ put part, 'weight', [heavy_of run add 1.0], 0.0 ]
+    if [[leans s] ne [leans run]] [ put part, 'italic', [[leans run] as int add 1.0], 0.0 ]
+    float base = o.most 0.1, [num s, 's', 40.0]
+    float high = o.most 0.1, [num run, 's', 40.0]
+    put part, 'size', [high div base mul 100.0], 0.0
+    put part, 'tracking', [[num run, 'tr', 0.0] sub [num s, 'tr', 0.0]], 0.0
+    float usual = [num s, 'lh', [base mul 1.2]] div base
+    if [usual gt 0.0] [ put part, 'leading', [[num run, 'lh', [high mul 1.2]] div high div usual mul 100.0], 0.0 ]
+    put part, 'shift', [[num run, 'bs', 0.0] div base mul 100.0], 0.0
+    if [no_fill run] [ if [not no_fill s] [ put part, 'fill_on', 1.0, 0.0 ] ]
+    else [ if [no_fill s or [other_color s, run, 'fc']] [
+        fetch [json.get run, 'fc'], 4, as_color
+        put_color part, 'fill', val[0], val[1], val[2]
+        put part, 'fill_on', 2.0, 0.0
+    ] ]
+    float line = wide_line run
+    if [line le 0.0] [ if [[wide_line s] gt 0.0] [ put part, 'stroke_on', 1.0, 0.0 ] ]
+    else [
+        bool differs = far_from line, [wide_line s]
+        if [not differs] [ differs = other_color s, run, 'sc' ]
+        if [differs] [
+            fetch [json.get run, 'sc'], 4, as_color
+            put_color part, 'stroke', val[0], val[1], val[2]
+            put part, 'stroke_width', line, 0.0
+            put part, 'stroke_on', 2.0, 0.0
+        ]
+    ]
+    = part
+]
+
+fn put_text [int node] int [
+    text_x = 0.0
+    text_y = 0.0
+    int t = json.get node, 't'
+    int k = json.first [json.get [json.get t, 'd'], 'k']
+    int s = json.get k, 's'
+    if [s lt 0] [ = 0 ]
+    int words = m.prop l, none, 'source'
+    put_rule words, [json.get t, 'd']
+    bool many = json.next k ge 0
+    while [k ge 0] [
+        str text = lines_as_here [json.words [json.get [json.get k, 's'], 't']]
+        float at = own_time [num k, 't', 0.0]
+        if [many] [ m.add_key words, at ]
+        m.set_words words, at, text
+        sys.free text
+        k = json.next k
+    ]
+    str family = family_of s
+    if [[str.len family] gt 0] [ m.set_words [m.prop l, none, 'font'], 0.0, family ]
+    put none, 'weight', [heavy_of s], 0.0
+    if [leans s] [ put none, 'italic', 1.0, 0.0 ]
+    float high = num s, 's', 40.0
+    put none, 'size', high, 0.0
+    put none, 'tracking', [num s, 'tr', 0.0], 0.0
+    float line = num s, 'lh', [high mul 1.2]
+    if [high gt 0.0 and line gt 0.0] [ put none, 'leading', [line div high mul 100.0], 0.0 ]
+    int align = [num s, 'j', 0.0] as int
+    if [align eq 1] [ align = 2 ] else [ if [align eq 2] [ align = 1 ] else [ align = 0 ] ]
+    put none, 'align', align, 0.0
+    int color = json.get s, 'fc'
+    if [color ge 0] [
+        fetch color, 4, as_color
+        put_color none, 'fill', val[0], val[1], val[2]
+    ]
+    color = json.get s, 'sc'
+    if [color ge 0 and [num s, 'sw', 0.0] gt 0.0] [
+        fetch color, 4, as_color
+        put_color none, 'stroke', val[0], val[1], val[2]
+        put none, 'stroke_on', 1.0, 0.0
+        put none, 'stroke_width', [num s, 'sw', 0.0], 0.0
+    ]
+    int box = json.get s, 'sz'
+    if [box ge 0] [
+        plain []
+        fetch box, 2, as_is
+        float wide = val[0]
+        put none, 'box', wide, 0.0
+        fetch [json.get s, 'ps'], 2, as_is
+        # A box begins with its top here and is around the middle there.
+        text_x = val[0] add [wide div 2.0]
+        text_y = val[1] add [high mul 0.9]
+    ]
+    if [[num s, 'nofill', 0.0] gt 0.5 or [json.get s, 'fc'] lt 0] [ put none, 'fill_on', 0.0, 0.0 ]
+    put_runs s, many
+    int way = json.get t, 'p'
+    if [[json.get way, 'm'] ge 0 and [num way, 'm', 8.0] lt 8.0] [
+        put none, 'along', [[num way, 'm', 0.0] add 1.0], 0.0
+        copy_one none, 'along_start', [json.get way, 'f']
+        copy_one none, 'along_end', [json.get way, 'l']
+        put none, 'along_back', [flat_of way, 'r', 0.0], 0.0
+        put none, 'along_turn', [flat_of way, 'p', 1.0], 0.0
+        put none, 'along_fit', [flat_of way, 'a', 0.0], 0.0
+    ]
+    int a = json.first [json.get t, 'a']
+    while [a ge 0] [
+        put_animator a
+        a = json.next a
+    ]
+    = 0
+]
+# How many letters (1 with spaces, 2 without), words (3) or lines (4) it has.
+fn units_of_text [int by] float [
+    str text = m.props[m.prop l, none, 'source'].words
+    int n = str.len text
+    int count = 0
+    int lines = 1
+    int words = 0
+    bool gap = true
+    int i = 0
+    while [i lt n] [
+        int ch = str.at text, i
+        i = i add 1
+        if [ch eq 10] [ lines = lines add 1 ]
+        if [ch le 32] [
+            gap = true
+            if [by le 1 and ch ne 10] [ count = count add 1 ]
+            continue
+        ]
+        if [gap] [ words = words add 1 ]
+        gap = false
+        # The rest of a letter outside of ASCII is none of its own.
+        if [ch lt 128 or ch ge 192] [ count = count add 1 ]
+    ]
+    if [by eq 3] [ count = words ]
+    if [by eq 4] [ count = lines ]
+    = [m.high 1, count] mul 1.0
+]
+fn put_animator [int node] int [
+    int part = m.new_part l, [cat.find_entry cat.in_animator, 'animator']
+    rename_part part, [json.words [json.get node, 'nm']]
+    int s = json.get node, 's'
+    if [s ge 0] [
+        float each = 1.0
+        if [[num s, 'counted', 0.0] gt 0.5] [ each = 100.0 div [units_of_text [[num s, 'b', 1.0] as int]] ]
+        scaled part, 'start', [json.get s, 's'], each
+        scaled part, 'end', [json.get s, 'e'], each
+        scaled part, 'offset', [json.get s, 'o'], each
+        copy_one part, 'amount', [json.get s, 'a']
+        copy_one part, 'ease_high', [json.get s, 'xe']
+        copy_one part, 'ease_low', [json.get s, 'ne']
+        copy_one part, 'smooth', [json.get s, 'sm']
+        int by = [num s, 'b', 1.0] as int
+        put part, 'by', [m.low 2, [m.high 0, [by sub 2]]], 0.0
+        put part, 'shape', [o.within [[num s, 'sh', 1.0] sub 1.0], 0.0, 5.0], 0.0
+        put part, 'random', [num s, 'rn', 0.0], 0.0
+        if [native and by eq 1] [ put part, 'by', 0.0, 0.0 ]
+    ]
+    copy_one part, 'wiggles', [json.get node, 'wiggles']
+    int a = json.get node, 'a'
+    copy_one part, 'position', [json.get a, 'p']
+    copy_one part, 'scale', [json.get a, 's']
+    copy_one part, 'rotation', [json.get a, 'r']
+    copy_one part, 'skew', [json.get a, 'sk']
+    copy_one part, 'opacity', [json.get a, 'o']
+    copy_one part, 'tracking', [json.get a, 't']
+    if [[json.get a, 'fc'] ge 0] [
+        put part, 'fill_on', 1.0, 0.0
+        plain []
+        carry part, 'fill', [json.get a, 'fc'], as_color
+    ]
+    = part
+]
+
+# Pictures inside the file are written into a folder beside it.
+
+fn sixtyfour [int ch] int [
+    if [ch ge 65 and ch le 90] [ = ch sub 65 ]
+    if [ch ge 97 and ch le 122] [ = ch sub 71 ]
+    if [ch ge 48 and ch le 57] [ = ch add 4 ]
+    if [ch eq 43 or ch eq 45] [ = 62 ]
+    if [ch eq 47 or ch eq 95] [ = 63 ]
+    = none
+]
+fn unpack [str text, int from, str file] bool [
+    int n = str.len text
+    bytes made = bytes.alloc [[n sub from] mul 3 div 4 add 4]
+    int count = 0
+    int held = 0
+    int bits = 0
+    while [from lt n] [
+        int v = sixtyfour [str.at text, from]
+        if [v ge 0] [
+            held = [held shl 6 bor v] band 16777215
+            bits = bits add 6
+            if [bits ge 8] [
+                bits = bits sub 8
+                bytes.set made, count, [[held shr bits] band 255]
+                count = count add 1
+            ]
+        ]
+        from = from add 1
+    ]
+    int fd = sh.open_write file
+    bool ok = fd ge 0
+    if [ok] [
+        ok = sh.write_all fd, [[bytes.ptr made] as ptr int], count
+        sh.shut fd
+    ]
+    bytes.free made
+    = ok and count gt 0
+]
+fn unzip_to [int entry, str file] bool [
+    bytes made = zip.take entry
+    if [not made] [ = false ]
+    int fd = sh.open_write file
+    bool ok = fd ge 0
+    if [ok] [
+        ok = sh.write_all fd, [[bytes.ptr made] as ptr int], zip.length
+        sh.shut fd
+    ]
+    bytes.free made
+    = ok
+]
+fn picture_file [int asset] str [
+    if [native] [ = footage_file asset ]
+    str p = json.words [json.get asset, 'p']
+    str end = '.png'
+    int packed = none
+    if [zip.is_open []] [
+        packed = zip.find '', p
+        if [str.len p gt 4] [ if [str.at p, [str.len p sub 4] eq 46] [ end = '.jpg' ] ]
+        if [ends_with p, '.png'] [ end = '.png' ]
+        if [ends_with p, '.webp'] [ end = '.webp' ]
+        if [ends_with p, '.svg'] [ end = '.svg' ]
+        if [ends_with p, '.mp3'] [ end = '.mp3' ]
+        if [ends_with p, '.wav'] [ end = '.wav' ]
+    ]
+    if [not str.starts p, 'data:' and packed lt 0] [
+        str u = json.words [json.get asset, 'u']
+        str part = str.concat u, p
+        str file = path.join folder, part
+        sys.free part
+        = file
+    ]
+    int from = find p, 'base64,'
+    if [from lt 0 and packed lt 0] [ = null ]
+    if [str.starts p, 'data:image/jpeg' or str.starts p, 'data:image/jpg'] [ end = '.jpg' ]
+    if [str.starts p, 'data:image/webp'] [ end = '.webp' ]
+    if [str.starts p, 'data:image/svg'] [ end = '.svg' ]
+    if [str.starts p, 'data:audio'] [ end = '.mp3' ]
+    str into = str.concat title, ' pictures'
+    str place = path.join folder, into
+    sys.free into
+    mkdir place, 493
+    unpacked = true
+    str id = json.words [json.get asset, 'id']
+    str name = safe_name id
+    str full = str.concat name, end
+    str file = path.join place, full
+    sys.free full
+    sys.free name
+    sys.free place
+    if [packed ge 0] [ if [unzip_to packed, file] [ = file ] ]
+    else [ if [unpack p, [from add 7], file] [ = file ] ]
+    sys.free file
+    = null
+]
+# Where a file of an After Effects project is now. Projects travel, so it is
+# looked for where it was, then beside the project: its name, and more and more
+# of the folders it was in.
+fn footage_file [int asset] str [
+    str was = json.words [json.get asset, 'file']
+    int n = str.len was
+    if [n eq 0] [ = null ]
+    if [is_there was] [ = m.own was ]
+    int i = n
+    while [i gt 0] [
+        i = i sub 1
+        int ch = str.at was, i
+        if [ch eq 47 or ch eq 92] [
+            str end = lines_as_path [str.slice was, [i add 1], n]
+            str file = path.join folder, end
+            sys.free end
+            if [is_there file] [ = file ]
+            sys.free file
+        ]
+    ]
+    = m.own was
+]
+fn is_there [str file] bool [
+    if [not sh.look file] [ = false ]
+    = sh.is_file []
+]
+fn lines_as_path [str text] str [
+    int n = str.len text
+    bytes copy = bytes.alloc [n add 1]
+    int i = 0
+    while [i lt n] [
+        int ch = str.at text, i
+        if [ch eq 92] [ ch = 47 ]
+        bytes.set copy, i, ch
+        i = i add 1
+    ]
+    bytes part = bytes.slice copy, 0, n
+    str made = bytes.to_str part
+    bytes.free part
+    bytes.free copy
+    sys.free text
+    = made
+]
+# A file that is gone keeps its place, so that it can be replaced.
+fn missing_file [int asset, str file] int [
+    str name = json.words [json.get asset, 'nm']
+    int cut = str.len file
+    while [cut gt 0] [
+        int ch = str.at file, [cut sub 1]
+        if [ch eq 47 or ch eq 92] [ break ]
+        cut = cut sub 1
+    ]
+    str last = str.slice file, cut, [str.len file]
+    if [[str.len name] eq 0] [ name = last ]
+    int kind = m.a_image
+    if [ends_with last, '.mp4' or [ends_with last, '.mov'] or [ends_with last, '.avi'] or [ends_with last, '.mkv'] or [ends_with last, '.webm'] or [ends_with last, '.mxf'] or [ends_with last, '.m4v'] or [ends_with last, '.mpg']] [ kind = m.a_video ]
+    int w = [num asset, 'w', 0.0] as int
+    int h = [num asset, 'h', 0.0] as int
+    if [w lt 1 or h lt 1] [ kind = m.a_audio ]
+    int frames = 1
+    if [kind ne m.a_image] [ frames = 3000 ]
+    int a = m.new_asset kind, file, name, w, h, 30.0, frames, [kind eq m.a_audio]
+    m.assets[a].missing = true
+    sys.free last
+    = a
+]
+
+# Only letters, numbers, - and _: the name comes from the file.
+fn safe_name [str text] str [
+    int n = str.len text
+    if [n eq 0] [ = m.own 'picture' ]
+    bytes copy = bytes.alloc [n add 1]
+    int i = 0
+    while [i lt n] [
+        int ch = str.at text, i
+        bool fine = [ch ge 48 and ch le 57] or [ch ge 65 and ch le 90] or [ch ge 97 and ch le 122] or ch eq 45
+        if [not fine] [ ch = 95 ]
+        bytes.set copy, i, ch
+        i = i add 1
+    ]
+    bytes part = bytes.slice copy, 0, n
+    str made = bytes.to_str part
+    bytes.free copy
+    = made
+]
+
+# What the entries under "assets" became: a composition or a file.
+ptr int made_of = null
+int asset_total = 0
+fn asset_index [str id] int [
+    int i = 0
+    int at = json.first [json.get root, 'assets']
+    while [at ge 0] [
+        int have = json.get at, 'id'
+        if [json.kind have eq json.k_words] [ if [str.eq [json.words have], id] [ = i ] ]
+        at = json.next at
+        i = i add 1
+    ]
+    = none
+]
+fn open_asset [int index] int [
+    if [made_of[index] ne none] [ = made_of[index] ]
+    int asset = json.item [json.get root, 'assets'], index
+    str file = picture_file asset
+    int a = none
+    if [file] [
+        int i = 0
+        while [i lt m.asset_count] [
+            if [m.assets[i].used] [ if [str.eq m.assets[i].path, file] [ a = i ] ]
+            i = i add 1
+        ]
+        if [a lt 0] [
+            if [media.probe file] [
+                str name = path.basename file
+                a = m.new_asset media.kind, file, name, media.w, media.h, media.fps, media.frames, media.sound
+                sys.free name
+            ]
+        ]
+        if [a lt 0 and native] [
+            a = missing_file asset, file
+            leave_out 'files that are missing'
+        ]
+        sys.free file
+    ]
+    if [a lt 0] [
+        leave_out 'pictures that are missing'
+        a = -2
+    ]
+    made_of[index] = a
+    = a
+]
+
+# Layers.
+
+arr int 18 blends = [0, 4, 10, 14, 3, 9, 11, 5, 16, 15, 21, 22, 25, 26, 27, 28, 8, 20]
+
+fn frame_up [float t] int [
+    int k = [floor t] as int
+    if [t sub k gt 0.0001] [ = k add 1 ]
+    = k
+]
+
+fn hex_pair [str text, int at] float [
+    int n = 0
+    int i = 0
+    while [i lt 2] [
+        int ch = str.at text, [at add i]
+        int d = 0
+        if [ch ge 48 and ch le 57] [ d = ch sub 48 ]
+        if [ch ge 97 and ch le 102] [ d = ch sub 87 ]
+        if [ch ge 65 and ch le 70] [ d = ch sub 55 ]
+        n = n mul 16 add d
+        i = i add 1
+    ]
+    = n div 255.0
+]
+
+fn put_transform [int node, float fit_x, float fit_y] int [
+    int ks = json.get node, 'ks'
+    # A picture can be another size than the file thinks.
+    plain []
+    map[0] = fit_x
+    map[3] = fit_y
+    map[4] = 0.0 sub text_x
+    map[5] = 0.0 sub text_y
+    put none, 'anchor', map[4], map[5]
+    carry none, 'anchor', [json.get ks, 'a'], as_is
+    int p = json.get ks, 'p'
+    put none, 'position', 0.0, 0.0
+    if [[num p, 's', 0.0] gt 0.5] [
+        m.layers[l].separate = true
+        put none, 'position_x', 0.0, 0.0
+        put none, 'position_y', 0.0, 0.0
+        copy_one none, 'position_x', [json.get p, 'x']
+        copy_one none, 'position_y', [json.get p, 'y']
+        copy_one none, 'position_z', [json.get p, 'z']
+    ] else [ copy_one none, 'position', p ]
+    plain []
+    map[0] = 1.0 div fit_x
+    map[3] = 1.0 div fit_y
+    carry none, 'scale', [json.get ks, 's'], as_is
+    copy_one none, 'opacity', [json.get ks, 'o']
+    int r = json.get ks, 'r'
+    if [r lt 0] [ r = json.get ks, 'rz' ]
+    copy_one none, 'rotation', r
+    copy_one none, 'rotation_x', [json.get ks, 'rx']
+    copy_one none, 'rotation_y', [json.get ks, 'ry']
+    if [m.layers[l].three and [json.get ks, 'or'] ge 0] [ carry none, 'orientation', [json.get ks, 'or'], as_is ]
+    int sk = json.get ks, 'sk'
+    if [keyed sk ge 0 or [[json.number [first_of [still sk]]] ne 0.0]] [ leave_out 'skewed layers' ]
+    = 0
+]
+
+# Along its path: the angle of the way at every frame, on top of its own.
+fn face_along [] int [
+    int p = m.prop l, none, 'position'
+    int n = m.props[p].count
+    if [n lt 2 or m.layers[l].separate] [ = 0 ]
+    float t0 = m.props[p].keys[0].t
+    float t1 = m.props[p].keys[n sub 1].t
+    int r = m.prop l, none, 'rotation'
+    int count = [[floor [t1 sub t0]] as int] add 1
+    if [count gt 20000] [ = 0 ]
+    ptr float made = sys.alloc count
+    float was = 0.0
+    int i = 0
+    while [i lt count] [
+        float t = t0 add i
+        m.sample p, [o.least [t add 0.05], t1]
+        float x = m.r0
+        float y = m.r1
+        m.sample p, [o.most [t sub 0.05], t0]
+        x = x sub m.r0
+        y = y sub m.r1
+        float angle = was
+        if [x ne 0.0 or y ne 0.0] [ angle = [atan2 y, x] mul turn ]
+        angle = angle add [360.0 mul floor [[was sub angle] div 360.0 add 0.5]]
+        was = angle
+        m.sample r, t
+        made[i] = angle add m.r0
+        i = i add 1
+    ]
+    m.clear_keys r, 0.0
+    i = 0
+    while [i lt count] [
+        key_at r, [t0 add i], made[i], 0.0
+        i = i add 1
+    ]
+    sys.free made
+    = 0
+]
+
+fn put_masks [int node] int [
+    int i = json.first [json.get node, 'masksProperties']
+    while [i ge 0] [
+        int part = m.new_part l, [cat.find_entry cat.in_mask, 'mask']
+        rename_part part, [json.words [json.get i, 'nm']]
+        plain []
+        carry part, 'path', [json.get i, 'pt'], as_is
+        copy_one part, 'opacity', [json.get i, 'o']
+        copy_one part, 'expansion', [json.get i, 'x']
+        str mode = json.words [json.get i, 'mode']
+        int how = 1
+        if [str.eq mode, 'n'] [ how = 0 ]
+        if [str.eq mode, 's'] [ how = 2 ]
+        if [str.eq mode, 'i'] [ how = 3 ]
+        if [str.eq mode, 'l'] [ how = 4 ]
+        if [str.eq mode, 'd'] [ how = 5 ]
+        if [str.eq mode, 'f'] [ how = 6 ]
+        put part, 'mode', how, 0.0
+        put part, 'inverted', [num i, 'inv', 0.0], 0.0
+        # One number for both directions here.
+        copy_one part, 'feather', [json.get i, 'f']
+        i = json.next i
+    ]
+    = 0
+]
+
+# One setting of an After Effects project: which, what kind of value, and it.
+fn put_setting [int part, int node] int [
+    str how = json.words [json.get node, 'how']
+    str key = json.words [json.get node, 'key']
+    int v = json.get node, 'v'
+    plain []
+    if [str.eq how, 'c'] [ = carry part, key, v, as_color ]
+    if [str.eq how, 'g'] [
+        put_stops part, v, 'start_color', 'end_color', 'middles', 'color'
+        = 0
+    ]
+    if [str.eq how, 'y'] [
+        # A layer that may not be made yet.
+        if [wish_count eq wish_room] [
+            wish_room = wish_room mul 2 add 32
+            if [wishes] [ wishes = sys.realloc wishes, [wish_room mul 2] ]
+            else [ wishes = sys.alloc [wish_room mul 2] ]
+        ]
+        wishes[wish_count mul 2] = m.prop l, part, key
+        wishes[wish_count mul 2 add 1] = [json.number v] as int
+        wish_count = wish_count add 1
+        = 0
+    ]
+    = carry part, key, v, as_is
+]
+ptr int wishes = null
+int wish_count = 0
+int wish_room = 0
+fn put_settings [int part, int list] int [
+    int i = json.first list
+    while [i ge 0] [
+        put_setting part, i
+        i = json.next i
+    ]
+    = 0
+]
+fn put_likes [int node] int [
+    int i = json.first [json.get node, 'like']
+    while [i ge 0] [
+        int part = new_effect [json.words [json.get i, 'like']]
+        rename_part part, [json.words [json.get i, 'nm']]
+        if [[num i, 'off', 0.0] gt 0.5] [ m.parts[part].on = false ]
+        put_settings part, [json.get i, 'set']
+        i = json.next i
+    ]
+    = 0
+]
+
+fn put_effects [int node] int [
+    if [native] [ = put_likes node ]
+    int i = json.first [json.get node, 'ef']
+    while [i ge 0] [
+        int kind = [num i, 'ty', 0.0] as int
+        int v = json.get i, 'ef'
+        if [kind eq 21] [
+            int part = new_effect 'fill'
+            plain []
+            carry part, 'color', [setting v, 2], as_color
+            scaled part, 'opacity', [setting v, 6], 100.0
+        ]
+        if [kind eq 20] [
+            int part = new_effect 'tint'
+            plain []
+            carry part, 'black', [setting v, 0], as_color
+            carry part, 'white', [setting v, 1], as_color
+            copy_one part, 'amount', [setting v, 2]
+        ]
+        if [kind eq 25] [
+            int part = new_effect 'drop_shadow'
+            plain []
+            carry part, 'color', [setting v, 0], as_color
+            scaled part, 'opacity', [setting v, 1], [100.0 div 255.0]
+            copy_one part, 'angle', [setting v, 2]
+            copy_one part, 'distance', [setting v, 3]
+            copy_one part, 'softness', [setting v, 4]
+        ]
+        if [kind eq 29] [
+            int part = new_effect 'blur'
+            copy_one part, 'amount', [setting v, 0]
+            int way = setting v, 1
+            put part, 'direction', [o.within [[json.number [first_of [still way]]] sub 1.0], 0.0, 2.0], 0.0
+            copy_one part, 'repeat', [setting v, 2]
+        ]
+        # What expressions ask for: a number, a switch, a color. Nothing to see.
+        if [kind eq 5 and [json.count v] eq 1] [
+            int knob = [num [json.first v], 'ty', -1.0] as int
+            str key = ''
+            if [knob eq 0] [ key = 'slider' ]
+            if [knob eq 1] [ key = 'angle' ]
+            if [knob eq 2] [ key = 'color' ]
+            if [knob eq 3] [ key = 'point' ]
+            if [knob eq 4 or knob eq 7] [ key = 'checkbox' ]
+            if [[str.len key] gt 0] [
+                int part = new_effect key
+                rename_part part, [json.words [json.get i, 'nm']]
+                plain []
+                if [knob eq 2] [ carry part, key, [setting v, 0], as_color ]
+                else [ copy_one part, key, [setting v, 0] ]
+            ]
+        ]
+        if [kind gt 7 and kind ne 20 and kind ne 21 and kind ne 25 and kind ne 29] [ leave_out 'some effects' ]
+        i = json.next i
+    ]
+    = 0
+]
+# What a layer that shows this composition is called, or nothing.
+fn shown_as [int list, str id] str [
+    if [list lt 0] [ = '' ]
+    int i = json.first list
+    while [i ge 0] [
+        if [[str.eq [json.words [json.get i, 'refId']], id] and [num i, 'ty', 4.0] eq 0.0] [
+            str name = json.words [json.get i, 'nm']
+            if [[str.len name] gt 0] [ = name ]
+        ]
+        i = json.next i
+    ]
+    = ''
+]
+fn new_effect [str key] int [ = m.new_part l, [cat.find_entry cat.in_effect, key] ]
+fn setting [int list, int n] int [ = json.get [json.item list, n], 'v' ]
+
+fn put_layer [int node] int [
+    int ty = [num node, 'ty', 4.0] as int
+    str name = json.words [json.get node, 'nm']
+    int kind = m.l_null
+    int shows = none
+    str reference = json.words [json.get node, 'refId']
+    int index = asset_index reference
+    if [ty eq 0] [
+        if [index lt 0] [ = none ]
+        kind = m.l_comp
+        shows = made_of[index]
+        if [shows lt 0] [ = none ]
+        # A broken file can say that it is inside itself.
+        if [shows eq c or [m.shows shows, c]] [ = none ]
+    ]
+    if [ty eq 1] [ kind = m.l_solid ]
+    if [ty eq 4] [ kind = m.l_shape ]
+    if [ty eq 5] [ kind = m.l_text ]
+    if [ty eq 13] [ kind = m.l_camera ]
+    if [ty eq 50] [ kind = m.l_light ]
+    if [[num node, 'adj', 0.0] gt 0.5] [ kind = m.l_adjust ]
+    if [ty eq 2 or ty eq 6 or ty eq 9] [
+        if [index ge 0] [ shows = open_asset index ]
+        if [shows ge 0] [
+            kind = m.l_image
+            if [m.assets[shows].kind eq m.a_video] [ kind = m.l_video ]
+            if [m.assets[shows].kind eq m.a_audio] [ kind = m.l_audio ]
+        ] else [ if [ty eq 6] [ = none ] ]
+    ]
+    if [[str.len name] eq 0] [
+        name = 'Null'
+        if [kind eq m.l_shape] [ name = 'Shape' ]
+        if [kind eq m.l_text] [ name = 'Text' ]
+        if [kind eq m.l_solid] [ name = 'Solid' ]
+        if [kind eq m.l_image] [ name = 'Picture' ]
+        if [kind eq m.l_camera] [ name = 'Camera' ]
+        if [kind eq m.l_light] [ name = 'Light' ]
+        if [kind eq m.l_adjust] [ name = 'Adjustment' ]
+        if [kind eq m.l_comp] [ name = m.comps[shows].name ]
+    ]
+    began = num node, 'st', 0.0
+    slow = num node, 'sr', 1.0
+    if [not [slow gt 0.0001]] [ slow = 1.0 ]
+    l = m.new_layer c, kind, name, shows
+    m.layers[l].start = began sub base
+    m.layers[l].stretch = slow mul 100.0
+    m.layers[l].first = m.high 0, [frame_up [[num node, 'ip', 0.0] sub base]]
+    m.layers[l].last = m.high [m.layers[l].first add 1], [m.low m.comps[c].frames, [frame_up [[num node, 'op', 0.0] sub base]]]
+    m.layers[l].visible = [num node, 'hd', 0.0] lt 0.5
+    int blend = [num node, 'bm', 0.0] as int
+    if [blend gt 0 and blend lt 18] [ m.layers[l].blend = blends[blend] ]
+    text_x = 0.0
+    text_y = 0.0
+    if [native] [ put_switches node ]
+    put_markers none, node, base
+    if [kind eq m.l_audio] [
+        put_settings none, [json.get node, 'own']
+        = l
+    ]
+    float fit_x = 1.0
+    float fit_y = 1.0
+    if [kind eq m.l_image or kind eq m.l_video] [
+        int asset = json.item [json.get root, 'assets'], index
+        float w = num asset, 'w', 0.0
+        float h = num asset, 'h', 0.0
+        if [w gt 0.0 and h gt 0.0] [
+            fit_x = m.assets[shows].w div w
+            fit_y = m.assets[shows].h div h
+        ]
+    ]
+    if [kind eq m.l_solid] [
+        put none, 'width', [num node, 'sw', 100.0], 0.0
+        put none, 'height', [num node, 'sh', 100.0], 0.0
+        str color = json.words [json.get node, 'sc']
+        if [[str.len color] ge 7] [ put_color none, 'color', [hex_pair color, 1], [hex_pair color, 3], [hex_pair color, 5] ]
+    ]
+    if [kind eq m.l_text] [ put_text node ]
+    if [kind eq m.l_camera and not native] [
+        copy_one none, 'zoom', [json.get node, 'pe']
+        copy_one none, 'focus', [json.get node, 'pe']
+    ]
+    if [[num node, 'ddd', 0.0] gt 0.5] [ m.layers[l].three = true ]
+    put_transform node, fit_x, fit_y
+    if [[num node, 'ao', 0.0] gt 0.5] [ face_along [] ]
+    int tm = json.get node, 'tm'
+    put_settings none, [json.get node, 'own']
+    if [tm ge 0 and [kind eq m.l_comp or [native and kind eq m.l_video]]] [
+        m.layers[l].remap = true
+        copy_one none, 'remap', tm
+    ]
+    if [kind eq m.l_shape] [ put_shapes node ]
+    put_masks node
+    put_effects node
+    = l
+]
+
+# What only a project says about a layer.
+# The markers of a composition, or of this layer (`comp` is -1).
+fn put_markers [int comp, int node, float from] int [
+    int at = json.first [json.get node, 'markers']
+    int n = 0
+    while [at ge 0 and n lt 10000] [
+        float t = on_frame [num at, 'tm', 0.0]
+        float long = on_frame [num at, 'dr', 0.0]
+        t = o.within [t sub from], -1000000.0, 1000000.0
+        long = o.within long, 0.0, 1000000.0
+        str text = lines_as_here [json.words [json.get at, 'cm']]
+        int long_ = str.len text
+        while [long_ gt 0 and [str.at text, [long_ sub 1]] le 32] [ long_ = long_ sub 1 ]
+        str words = str.slice text, 0, long_
+        sys.free text
+        int tint = [num at, 'label', 2.0] as int
+        if [comp ge 0] [ m.new_marker comp, none, t, long, tint, words ]
+        else [ m.new_marker none, l, [m.to_layer l, t], [long mul 100.0 div m.layers[l].stretch], tint, words ]
+        sys.free words
+        at = json.next at
+        n = n add 1
+    ]
+    = n
+]
+
+# A layer that runs backwards, made as if it did not.
+fn turn_around [int node] int [
+    float from = own_time [num node, 'ip', 0.0]
+    float to = own_time [num node, 'op', 0.0]
+    int kind = m.layers[l].kind
+    if [[kind eq m.l_comp or kind eq m.l_video or kind eq m.l_audio] and not m.layers[l].remap] [
+        m.layers[l].remap = true
+        int p = m.prop l, none, 'remap'
+        key_at p, from, [from div rate], 0.0
+        key_at p, to, [to div rate], 0.0
+    ]
+    = m.mirror_layer l, [from add to]
+]
+
+fn put_switches [int node] int [
+    m.layers[l].blend = [num node, 'blend', 0.0] as int
+    m.layers[l].tint = [num node, 'label', 11.0] as int
+    m.layers[l].audible = [num node, 'mute', 0.0] lt 0.5
+    m.layers[l].solo = [num node, 'solo', 0.0] gt 0.5
+    m.layers[l].locked = [num node, 'locked', 0.0] gt 0.5
+    m.layers[l].shy = [num node, 'shy', 0.0] gt 0.5
+    m.layers[l].blur = [num node, 'mb', 0.0] gt 0.5
+    m.layers[l].fx = [num node, 'nofx', 0.0] lt 0.5
+    m.layers[l].collapse = [num node, 'collapse', 0.0] gt 0.5
+    m.layers[l].guide = [num node, 'guide', 0.0] gt 0.5
+    if [m.layers[l].kind eq m.l_light] [
+        # Parallel, spot, point and ambient there.
+        int kind = [num node, 'light', 2.0] as int
+        if [kind eq 0] [ kind = 2 ] else [ if [kind eq 2] [ kind = 0 ] ]
+        put none, 'kind', [m.high 0, [m.low 3, kind]], 0.0
+    ]
+    = 0
+]
+
+# A layer whose effects change what lies below it, but only where it shows
+# something: an adjustment that has the layer itself, hidden, as its matte.
+fn lay_over [int c] int [
+    int shows = l
+    int a = m.new_layer c, m.l_adjust, m.layers[l].name, none
+    m.layers[a].start = m.layers[shows].start
+    m.layers[a].stretch = m.layers[shows].stretch
+    m.layers[a].first = m.layers[shows].first
+    m.layers[a].last = m.layers[shows].last
+    m.layers[a].visible = m.layers[shows].visible
+    m.layers[a].tint = m.layers[shows].tint
+    m.layers[a].blend = m.layers[shows].blend
+    m.layers[a].fx = m.layers[shows].fx
+    m.layers[a].matte = m.matte_alpha
+    m.layers[a].matte_layer = shows
+    m.layers[shows].blend = 0
+    m.layers[shows].visible = false
+    int i = 0
+    while [i lt m.layers[shows].parts] [
+        int part = m.layers[shows].part[i]
+        if [[m.part_space part] eq cat.in_effect] [ m.give_part part, a ]
+        else [ i = i add 1 ]
+    ]
+    = a
+]
+
+
+# Fills a composition with a list of layers, then says who follows whom.
+fn put_layers [int list] int [
+    int n = json.count list
+    if [n eq 0] [ = 0 ]
+    ptr int node = sys.alloc n
+    ptr int made = sys.alloc n
+    int i = 0
+    int at = json.first list
+    while [at ge 0] [
+        node[i] = at
+        i = i add 1
+        at = json.next at
+    ]
+    # The last one lies at the bottom.
+    wish_count = 0
+    i = n
+    while [i gt 0] [
+        i = i sub 1
+        made[i] = put_layer node[i]
+        if [made[i] ge 0 and [num node[i], 'back', 0.0] gt 0.5] [ turn_around node[i] ]
+        if [made[i] ge 0 and [num node[i], 'over', 0.0] gt 0.5] [ lay_over c ]
+    ]
+    while [wish_count gt 0] [
+        wish_count = wish_count sub 1
+        int j = with_index node, n, [wishes[wish_count mul 2 add 1] mul 1.0]
+        if [j ge 0 and wishes[wish_count mul 2] ge 0] [ if [made[j] ge 0] [ m.set wishes[wish_count mul 2], 0.0, [made[j] mul 1.0], 0.0, 0.0, 0.0 ] ]
+    ]
+    i = 0
+    while [i lt n] [
+        if [made[i] ge 0] [
+            int up = json.get node[i], 'parent'
+            if [up ge 0] [
+                int j = with_index node, n, [json.number up]
+                if [j ge 0] [ if [made[j] ge 0] [ if [m.parent_allowed made[i], made[j]] [ m.layers[made[i]].parent = made[j] ] ] ]
+            ]
+            int how = [num node[i], 'tt', 0.0] as int
+            if [how ge 1 and how le 4] [
+                # The one above, unless it says which.
+                int j = i sub 1
+                int says = json.get node[i], 'tp'
+                if [says ge 0] [ j = with_index node, n, [json.number says] ]
+                if [j ge 0] [
+                    if [made[j] ge 0] [
+                        m.layers[made[i]].matte = how
+                        m.layers[made[i]].matte_layer = made[j]
+                    ]
+                ]
+            ]
+            if [[num node[i], 'td', 0.0] gt 0.5] [ m.layers[made[i]].visible = false ]
+        ]
+        i = i add 1
+    ]
+    sys.free node
+    sys.free made
+    = n
+]
+fn with_index [ptr int node, int n, float want] int [
+    int i = 0
+    while [i lt n] [
+        if [[num node[i], 'ind', -1.0] eq want] [ = i ]
+        i = i add 1
+    ]
+    = none
+]
+
+# The size and length of a composition inside, from a layer that shows it and
+# from what it holds.
+float inner_w = 0.0
+float inner_h = 0.0
+fn find_size [int list, str id] bool [
+    int i = json.first list
+    while [i ge 0] [
+        if [str.eq [json.words [json.get i, 'refId']], id and [num i, 'w', 0.0] gt 0.0] [
+            inner_w = num i, 'w', 0.0
+            inner_h = num i, 'h', 0.0
+            = true
+        ]
+        i = json.next i
+    ]
+    = false
+]
+fn last_frame [int list] float [
+    float most = 1.0
+    int i = json.first list
+    while [i ge 0] [
+        most = o.most most, [num i, 'op', 0.0]
+        i = json.next i
+    ]
+    = most
+]
+
+pub fn is_name [str file] bool [
+    = ends_with file, '.json' or [ends_with file, '.lottie'] or [ends_with file, '.aep'] or [ends_with file, '.aepx']
+]
+fn ends_with [str text, str end] bool [
+    int n = str.len text
+    int k = str.len end
+    if [n lt k] [ = false ]
+    int i = 0
+    while [i lt k] [
+        int ch = str.at text, [n sub k add i]
+        if [ch ge 65 and ch le 90] [ ch = ch add 32 ]
+        if [ch ne str.at end, i] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# The animation itself: a .json as it is, or the first one in a package.
+bytes page = null
+int page_size = 0
+fn read_page [str file] bool [
+    page = null
+    if [ends_with file, '.lottie'] [
+        if [zip.open file] [
+            int entry = zip.find 'animations/', '.json'
+            if [entry lt 0] [ entry = zip.find 'a/', '.json' ]
+            if [entry lt 0] [ = false ]
+            page = zip.take entry
+            page_size = zip.length
+            = page
+        ]
+    ]
+    if [not sh.look file] [ = false ]
+    if [not sh.is_file [] or sh.size gt 1000000000.0] [ = false ]
+    int n = sh.size_low
+    int fd = sh.open_read file
+    if [fd lt 0] [ = false ]
+    page = bytes.alloc [n add 1]
+    page_size = sh.read_all fd, [[bytes.ptr page] as ptr int], n, 5000
+    sh.shut fd
+    = true
+]
+
+# Reads a file into the project. Returns the new composition, or -1 with the
+# reason in `problem`. Forgets what was in `json` before.
+pub fn load [str file] int [
+    int made = load_now file
+    zip.close []
+    = made
+]
+fn load_now [str file] int [
+    if [[str.len left_out] gt 0] [ sys.free left_out ]
+    left_out = str.slice '', 0, 0
+    unpacked = false
+    if [not read_page file] [
+        problem = 'That file can not be read.'
+        = none
+    ]
+    native = ends_with file, '.aep' or [ends_with file, '.aepx']
+    if [native and [aepx.is_xml page, page_size]] [
+        bytes turned = aepx.turn page, page_size
+        bytes.free page
+        page = turned
+        page_size = aepx.length
+        if [not page] [
+            problem = 'This is not an After Effects project.'
+            = none
+        ]
+    ]
+    ruled_count = 0
+    if [native] [
+        str text = aep.read page, page_size
+        bytes.free page
+        if [not text] [
+            problem = aep.problem
+            = none
+        ]
+        root = json.parse text
+        sys.free text
+        int i = json.first [json.get root, 'lost']
+        while [i ge 0] [
+            leave_out [json.words i]
+            i = json.next i
+        ]
+    ] else [
+        root = json.parse_bytes page, page_size
+        bytes.free page
+    ]
+    if [[json.kind [json.get root, 'layers']] ne json.k_list or [num root, 'w', 0.0] lt 1.0 or [json.get root, 'op'] lt 0] [
+        problem = 'This is not a Lottie animation.'
+        = none
+    ]
+    folder = path.dirname file
+    str name = path.basename file
+    int dot = str.len name
+    while [dot gt 1] [
+        dot = dot sub 1
+        if [[str.at name, dot] eq 46] [ break ]
+    ]
+    if [[str.at name, dot] ne 46] [ dot = str.len name ]
+    title = str.slice name, 0, dot
+    sys.free name
+    str own = json.words [json.get root, 'nm']
+    if [native and [str.len own] gt 0] [
+        sys.free title
+        title = m.own own
+    ]
+    rate = o.within [num root, 'fr', 30.0], 1.0, 240.0
+    float from = num root, 'ip', 0.0
+    int frames = m.high 1, [frame_up [[num root, 'op', 1.0] sub from]]
+    int main = m.new_comp title, [side [num root, 'w', 100.0]], [side [num root, 'h', 100.0]], rate, frames
+    put_about main, root
+    put_markers main, root, from
+    int assets = json.get root, 'assets'
+    asset_total = json.count assets
+    made_of = sys.alloc [asset_total add 1]
+    # All compositions first, so that layers can show them.
+    int i = 0
+    int at = json.first assets
+    while [at ge 0] [
+        made_of[i] = none
+        int list = json.get at, 'layers'
+        if [list ge 0] [
+            str id = json.words [json.get at, 'id']
+            inner_w = num root, 'w', 100.0
+            inner_h = num root, 'h', 100.0
+            if [native] [
+                inner_w = num at, 'w', 100.0
+                inner_h = num at, 'h', 100.0
+            ]
+            if [not native and not [find_size [json.get root, 'layers'], id]] [
+                int other = json.first assets
+                while [other ge 0] [
+                    if [find_size [json.get other, 'layers'], id] [ break ]
+                    other = json.next other
+                ]
+            ]
+            str called = json.words [json.get at, 'nm']
+            if [[str.len called] eq 0 and native] [ called = 'Composition' ]
+            if [[str.len called] eq 0] [ called = shown_as [json.get root, 'layers'], id ]
+            if [[str.len called] eq 0] [
+                int other = json.first assets
+                while [other ge 0 and [str.len called] eq 0] [
+                    called = shown_as [json.get other, 'layers'], id
+                    other = json.next other
+                ]
+            ]
+            if [[str.len called] eq 0] [ called = id ]
+            float speed = o.within [num at, 'fr', rate], 1.0, 240.0
+            float end = num at, 'op', -1.0
+            if [end lt 0.0] [ end = last_frame list ]
+            made_of[i] = m.new_comp called, [side inner_w], [side inner_h], speed, [m.high 1, [frame_up end]]
+            put_about made_of[i], at
+            put_markers made_of[i], at, 0.0
+        ]
+        i = i add 1
+        at = json.next at
+    ]
+    i = 0
+    at = json.first assets
+    base = 0.0
+    while [at ge 0] [
+        int list = json.get at, 'layers'
+        if [list ge 0] [
+            c = made_of[i]
+            put_layers list
+        ]
+        i = i add 1
+        at = json.next at
+    ]
+    c = main
+    base = from
+    put_layers [json.get root, 'layers']
+    if [ruled_count gt 0] [ try_rules [] ]
+    sys.free made_of
+    sys.free folder
+    sys.free title
+    = main
+]
+# What only a project says about a composition.
+fn put_about [int comp, int node] int [
+    if [not native] [ = 0 ]
+    int bg = json.first [json.get node, 'bg']
+    int red = [json.number bg] as int
+    int green = [json.number [json.next bg]] as int
+    int blue = [json.number [json.next [json.next bg]]] as int
+    m.comps[comp].background = [red shl 16] add [green shl 8] add blue
+    m.comps[comp].blur = [num node, 'mb', 0.0] gt 0.5
+    m.comps[comp].shutter = o.within [num node, 'shutter', 180.0], 0.0, 720.0
+    m.comps[comp].phase = o.within [num node, 'phase', -90.0], -360.0, 360.0
+    m.comps[comp].samples = m.high 2, [m.low 64, [[num node, 'samples', 16.0] as int]]
+    int work = json.first [json.get node, 'work']
+    if [work ge 0] [
+        int from = m.high 0, [frame_up [json.number work]]
+        int to = m.low m.comps[comp].frames, [frame_up [json.number [json.next work]]]
+        if [to gt from] [
+            m.comps[comp].work_first = from
+            m.comps[comp].work_last = to
+        ]
+    ]
+    = 0
+]
+fn side [float x] int [ = m.low 16384, [m.high 4, [[x add 0.5] as int]] ]

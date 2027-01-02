@@ -1,0 +1,605 @@
+# Reading and writing JSON, for programs that talk to Galva.
+#
+# `parse` turns a text into numbered nodes, and the other functions ask about
+# them. -1 is a node that is not there, and asking about it is fine: it has no
+# members, its number is 0 and its words are ''. The nodes and their words live
+# until the next `parse`.
+#
+# Writing goes to one sheet. Commas come by themselves:
+#   json.start []  json.object ''  json.text 'name', 'Zoom'  json.end []
+#   str out = json.finish []
+use './shared.zn' as sh
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+
+pub int k_none = 0
+pub int k_null = 1
+pub int k_flag = 2
+pub int k_number = 3
+pub int k_words = 4
+pub int k_list = 5
+pub int k_object = 6
+
+struct Node [
+    int kind
+    float number
+    # Words of the node itself, and its name inside an object.
+    str words
+    str name
+    int first
+    int next
+    int count
+    # Where it stands in the text.
+    int from
+    int to
+]
+ptr Node nodes = null
+int node_count = 0
+int node_room = 0
+
+bytes page = null
+int page_len = 0
+int at = 0
+bool wrong = false
+int depth = 0
+
+fn look [] int [
+    if [at ge page_len] [ = 0 ]
+    = [bytes.at page, at] band 255
+]
+fn gap [] int [
+    while [at lt page_len] [
+        int c = look []
+        if [c ne 32 and c ne 10 and c ne 13 and c ne 9] [ = 0 ]
+        at = at add 1
+    ]
+    = 0
+]
+fn bad [] int [
+    wrong = true
+    = 0 sub 1
+]
+
+fn new_node [int kind] int [
+    if [node_count eq node_room] [
+        node_room = node_room mul 2 add 256
+        if [nodes] [ nodes = sys.realloc nodes, node_room ]
+        else [ nodes = sys.alloc node_room ]
+    ]
+    nodes[node_count] = Node [kind, 0.0, null, null, [0 sub 1], [0 sub 1], 0, at, at]
+    node_count = node_count add 1
+    = node_count sub 1
+]
+
+fn hex [] int [
+    int n = 0
+    int i = 0
+    while [i lt 4] [
+        int c = look []
+        int d = 0 sub 1
+        if [c ge 48 and c le 57] [ d = c sub 48 ]
+        if [c ge 97 and c le 102] [ d = c sub 87 ]
+        if [c ge 65 and c le 70] [ d = c sub 55 ]
+        if [d lt 0] [
+            wrong = true
+            = 0
+        ]
+        n = n mul 16 add d
+        at = at add 1
+        i = i add 1
+    ]
+    = n
+]
+
+bytes scrap = null
+int scrap_room = 0
+int scrap_len = 0
+fn keep [int c] int [
+    if [scrap_len add 1 ge scrap_room] [
+        int room = scrap_room mul 2 add 1024
+        bytes bigger = bytes.alloc room
+        if [scrap] [
+            memcpy [[bytes.ptr bigger] as ptr int], [[bytes.ptr scrap] as ptr int], scrap_len
+            bytes.free scrap
+        ]
+        scrap = bigger
+        scrap_room = room
+    ]
+    bytes.set scrap, scrap_len, c
+    scrap_len = scrap_len add 1
+    = 0
+]
+fn keep_letter [int c] int [
+    if [c lt 128] [ = keep c ]
+    if [c lt 2048] [
+        keep [192 add [c shr 6]]
+        = keep [128 add [c band 63]]
+    ]
+    if [c lt 65536] [
+        keep [224 add [c shr 12]]
+        keep [128 add [[c shr 6] band 63]]
+        = keep [128 add [c band 63]]
+    ]
+    keep [240 add [c shr 18]]
+    keep [128 add [[c shr 12] band 63]]
+    keep [128 add [[c shr 6] band 63]]
+    = keep [128 add [c band 63]]
+]
+fn kept [] str [
+    if [scrap_len eq 0] [ = str.slice '', 0, 0 ]
+    bytes piece = bytes.slice scrap, 0, scrap_len
+    str text = bytes.to_str piece
+    bytes.free piece
+    = text
+]
+
+# The words of a string; the opening mark is under `at`.
+fn string [] str [
+    at = at add 1
+    scrap_len = 0
+    while [true] [
+        if [at ge page_len] [
+            wrong = true
+            = null
+        ]
+        int c = look []
+        at = at add 1
+        if [c eq 34] [ break ]
+        if [c lt 32] [
+            wrong = true
+            = null
+        ]
+        if [c ne 92] [
+            keep c
+            continue
+        ]
+        c = look []
+        at = at add 1
+        if [c eq 34 or c eq 92 or c eq 47] [
+            keep c
+            continue
+        ]
+        if [c eq 110] [ keep 10 continue ]
+        if [c eq 116] [ keep 9 continue ]
+        if [c eq 114] [ keep 13 continue ]
+        if [c eq 98] [ keep 8 continue ]
+        if [c eq 102] [ keep 12 continue ]
+        if [c ne 117] [
+            wrong = true
+            = null
+        ]
+        int n = hex []
+        # Two halves of one letter.
+        if [n ge 55296 and n lt 56320 and look [] eq 92] [
+            at = at add 1
+            if [look [] ne 117] [
+                wrong = true
+                = null
+            ]
+            at = at add 1
+            int low = hex []
+            if [low ge 56320 and low lt 57344] [ n = 65536 add [[n sub 55296] mul 1024] add [low sub 56320] ]
+            else [ n = 65533 ]
+        ]
+        if [n ge 55296 and n lt 57344] [ n = 65533 ]
+        # Words here end at a zero, so there can be none inside.
+        if [n eq 0] [ n = 65533 ]
+        keep_letter n
+    ]
+    = kept []
+]
+
+fn digits [] int [
+    int n = 0
+    while [look [] ge 48 and look [] le 57] [
+        at = at add 1
+        n = n add 1
+    ]
+    = n
+]
+fn read_number [] int [
+    int me = new_node k_number
+    float sign = 1.0
+    if [look [] eq 45] [
+        sign = 0.0 sub 1.0
+        at = at add 1
+    ]
+    float x = 0.0
+    if [look [] lt 48 or look [] gt 57] [ = bad [] ]
+    while [look [] ge 48 and look [] le 57] [
+        x = x mul 10.0 add [look [] sub 48]
+        at = at add 1
+    ]
+    if [look [] eq 46] [
+        at = at add 1
+        float unit = 1.0
+        if [look [] lt 48 or look [] gt 57] [ = bad [] ]
+        while [look [] ge 48 and look [] le 57] [
+            unit = unit div 10.0
+            x = x add [[look [] sub 48] mul unit]
+            at = at add 1
+        ]
+    ]
+    if [look [] eq 101 or look [] eq 69] [
+        at = at add 1
+        bool less = look [] eq 45
+        if [less or look [] eq 43] [ at = at add 1 ]
+        int n = 0
+        if [look [] lt 48 or look [] gt 57] [ = bad [] ]
+        while [look [] ge 48 and look [] le 57] [
+            if [n lt 400] [ n = n mul 10 add [look [] sub 48] ]
+            at = at add 1
+        ]
+        while [n gt 0] [
+            if [less] [ x = x div 10.0 ]
+            else [ x = x mul 10.0 ]
+            n = n sub 1
+        ]
+    ]
+    nodes[me].number = x mul sign
+    nodes[me].to = at
+    = me
+]
+
+fn word [str w, int kind, float number] int [
+    int n = str.len w
+    int me = new_node kind
+    int i = 0
+    while [i lt n] [
+        if [look [] ne [str.at w, i]] [ = bad [] ]
+        at = at add 1
+        i = i add 1
+    ]
+    nodes[me].number = number
+    nodes[me].to = at
+    = me
+]
+
+fn read [] int [
+    gap []
+    int c = look []
+    if [c eq 34] [
+        int me = new_node k_words
+        str text = string []
+        nodes[me].words = text
+        nodes[me].to = at
+        = me
+    ]
+    if [c eq 116] [ = word 'true', k_flag, 1.0 ]
+    if [c eq 102] [ = word 'false', k_flag, 0.0 ]
+    if [c eq 110] [ = word 'null', k_null, 0.0 ]
+    if [c ne 123 and c ne 91] [ = read_number [] ]
+    bool object = c eq 123
+    int close = 93
+    int kind = k_list
+    if [object] [
+        close = 125
+        kind = k_object
+    ]
+    int me = new_node kind
+    at = at add 1
+    if [depth gt 60] [ = bad [] ]
+    depth = depth add 1
+    int last = 0 sub 1
+    gap []
+    if [look [] eq close] [ at = at add 1 ]
+    else [
+        while [not wrong] [
+            str name = null
+            if [object] [
+                gap []
+                if [look [] ne 34] [ = bad [] ]
+                name = string []
+                gap []
+                if [look [] ne 58] [ = bad [] ]
+                at = at add 1
+            ]
+            int one = read []
+            if [wrong or one lt 0] [ = bad [] ]
+            nodes[one].name = name
+            if [last lt 0] [ nodes[me].first = one ]
+            else [ nodes[last].next = one ]
+            nodes[me].count = nodes[me].count add 1
+            last = one
+            gap []
+            int then = look []
+            at = at add 1
+            if [then eq close] [ break ]
+            if [then ne 44] [ = bad [] ]
+        ]
+    ]
+    depth = depth sub 1
+    nodes[me].to = at
+    = me
+]
+
+# The whole text as nodes. Returns the outermost one, or -1 when it is no JSON.
+pub fn parse_bytes [bytes text, int length] int [
+    int i = 0
+    while [i lt node_count] [
+        if [nodes[i].words] [ sys.free nodes[i].words ]
+        if [nodes[i].name] [ sys.free nodes[i].name ]
+        i = i add 1
+    ]
+    node_count = 0
+    page = text
+    page_len = length
+    at = 0
+    wrong = false
+    depth = 0
+    int top = read []
+    gap []
+    if [wrong or at lt page_len] [ = 0 sub 1 ]
+    = top
+]
+pub fn parse [str text] int [
+    int n = str.len text
+    bytes copy = bytes.alloc [n add 1]
+    memcpy [[bytes.ptr copy] as ptr int], [text as ptr int], n
+    int top = parse_bytes copy, n
+    bytes.free copy
+    = top
+]
+
+pub fn kind [int node] int [
+    if [node lt 0] [ = k_none ]
+    = nodes[node].kind
+]
+# The member of an object with this name, or -1.
+pub fn get [int node, str name] int [
+    if [kind node ne k_object] [ = 0 sub 1 ]
+    int i = nodes[node].first
+    while [i ge 0] [
+        if [str.eq nodes[i].name, name] [ = i ]
+        i = nodes[i].next
+    ]
+    = i
+]
+pub fn count [int node] int [
+    if [node lt 0] [ = 0 ]
+    = nodes[node].count
+]
+# The members of a list or an object one after the other; -1 after the last.
+pub fn first [int node] int [
+    if [node lt 0] [ = node ]
+    = nodes[node].first
+]
+pub fn next [int node] int [
+    if [node lt 0] [ = node ]
+    = nodes[node].next
+]
+pub fn item [int node, int n] int [
+    int i = first node
+    while [i ge 0 and n gt 0] [
+        i = nodes[i].next
+        n = n sub 1
+    ]
+    = i
+]
+pub fn name_of [int node] str [
+    if [node lt 0] [ = '' ]
+    if [not nodes[node].name] [ = '' ]
+    = nodes[node].name
+]
+# Its number; 1 and 0 for true and false.
+pub fn number [int node] float [
+    if [node lt 0] [ = 0.0 ]
+    = nodes[node].number
+]
+pub fn words [int node] str [
+    if [kind node ne k_words] [ = '' ]
+    = nodes[node].words
+]
+# Where it stands in the text that was parsed.
+pub fn start_of [int node] int [ = nodes[node].from ]
+pub fn end_of [int node] int [ = nodes[node].to ]
+
+# Writing.
+
+bytes sheet = null
+int sheet_room = 0
+pub int length = 0
+# For every open list or object how it closes, and whether it has members.
+arr int 64 closing = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+int open = 0
+bool some = false
+
+fn want [int more] int [
+    if [length add more ge sheet_room] [
+        int room = [length add more] mul 2 add 65536
+        bytes bigger = bytes.alloc room
+        if [sheet] [
+            memcpy [[bytes.ptr bigger] as ptr int], [[bytes.ptr sheet] as ptr int], length
+            bytes.free sheet
+        ]
+        sheet = bigger
+        sheet_room = room
+    ]
+    = 0
+]
+pub fn put [int c] int [
+    want 2
+    bytes.set sheet, length, c
+    length = length add 1
+    = 0
+]
+# Exactly this text, for what is JSON already. (Looking at one letter of a str
+# measures all of it, so long ones are copied first.)
+pub fn raw [str s] int [
+    int n = str.len s
+    want [n add 2]
+    memcpy [sh.byte_at [[bytes.ptr sheet] as ptr int], length], [s as ptr int], n
+    length = length add n
+    = 0
+]
+fn quoted [str s] int [
+    put 34
+    int n = 0
+    if [s] [ n = str.len s ]
+    bytes from = bytes.alloc [n add 1]
+    if [n gt 0] [ memcpy [[bytes.ptr from] as ptr int], [s as ptr int], n ]
+    int i = 0
+    while [i lt n] [
+        int c = [bytes.at from, i] band 255
+        i = i add 1
+        if [c eq 34 or c eq 92] [
+            put 92
+            put c
+            continue
+        ]
+        if [c ge 32] [
+            put c
+            continue
+        ]
+        put 92
+        if [c eq 10] [ put 110 continue ]
+        if [c eq 9] [ put 116 continue ]
+        if [c eq 13] [ put 114 continue ]
+        raw 'u00'
+        put [48 add [c div 16]]
+        int low = c mod 16
+        if [low lt 10] [ put [48 add low] ]
+        else [ put [87 add low] ]
+    ]
+    bytes.free from
+    = put 34
+]
+
+pub fn start [] int [
+    length = 0
+    open = 0
+    some = false
+    = 0
+]
+# What comes before a value: a comma, and the name inside an object.
+pub fn lead [str name] int [
+    if [some] [ put 44 ]
+    some = true
+    if [open gt 0] [
+        if [closing[open sub 1] eq 125] [
+            quoted name
+            put 58
+        ]
+    ]
+    = 0
+]
+pub fn object [str name] int [
+    lead name
+    put 123
+    closing[open] = 125
+    open = open add 1
+    some = false
+    = 0
+]
+pub fn list [str name] int [
+    lead name
+    put 91
+    closing[open] = 93
+    open = open add 1
+    some = false
+    = 0
+]
+pub fn end [] int [
+    open = open sub 1
+    put closing[open]
+    some = true
+    = 0
+]
+pub fn text [str name, str value] int [
+    lead name
+    = quoted value
+]
+pub fn flag [str name, bool on] int [
+    lead name
+    if [on] [ = raw 'true' ]
+    = raw 'false'
+]
+pub fn nothing [str name] int [
+    lead name
+    = raw 'null'
+]
+pub fn whole [str name, int n] int [
+    lead name
+    str s = int.str n
+    raw s
+    sys.free s
+    = 0
+]
+# Three decimals are enough for most things here.
+pub fn real [str name, float x] int [ = decimal name, x, 1000 ]
+pub fn exact [str name, float x] int [ = decimal name, x, 1000000 ]
+fn decimal [str name, float x, int parts] int [
+    lead name
+    if [x lt 0.0] [
+        x = 0.0 sub x
+        if [x mul parts ge 0.5] [ put 45 ]
+    ]
+    if [not [x lt 2000000000.0]] [ x = 2000000000.0 ]
+    int n = x as int
+    int part = [[x sub n] mul parts add 0.5] as int
+    if [part ge parts] [
+        n = n add 1
+        part = 0
+    ]
+    str s = int.str n
+    raw s
+    sys.free s
+    if [part gt 0] [
+        put 46
+        int unit = parts div 10
+        while [part gt 0] [
+            put [48 add [part div unit]]
+            part = part mod unit
+            unit = unit div 10
+        ]
+    ]
+    = 0
+]
+# Bytes as text: three of them become four letters.
+fn digit [int n] int [
+    if [n lt 26] [ = put [65 add n] ]
+    if [n lt 52] [ = put [71 add n] ]
+    if [n lt 62] [ = put [n sub 4] ]
+    if [n eq 62] [ = put 43 ]
+    = put 47
+]
+pub fn data [str name, bytes from, int n] int [
+    lead name
+    put 34
+    int i = 0
+    while [i lt n] [
+        int a = [bytes.at from, i] band 255
+        int b = 0
+        int c = 0
+        if [i add 1 lt n] [ b = [bytes.at from, [i add 1]] band 255 ]
+        if [i add 2 lt n] [ c = [bytes.at from, [i add 2]] band 255 ]
+        digit [a shr 2]
+        digit [[a band 3] shl 4 add [b shr 4]]
+        if [i add 1 lt n] [ digit [[b band 15] shl 2 add [c shr 6]] ]
+        else [ put 61 ]
+        if [i add 2 lt n] [ digit [c band 63] ]
+        else [ put 61 ]
+        i = i add 3
+    ]
+    = put 34
+]
+# JSON that is there already, on one line.
+pub fn insert [str name, str value] int [
+    lead name
+    int i = length
+    raw value
+    while [i lt length] [
+        if [[bytes.at sheet, i] eq 10] [ bytes.set sheet, i, 32 ]
+        i = i add 1
+    ]
+    = 0
+]
+# What was written; the caller frees it.
+pub fn finish [] str [
+    if [length eq 0] [ = str.slice '', 0, 0 ]
+    bytes piece = bytes.slice sheet, 0, length
+    str out = bytes.to_str piece
+    bytes.free piece
+    = out
+]
+# The same without a copy, until something is written again.
+pub fn written [] ptr int [ = [bytes.ptr sheet] as ptr int ]

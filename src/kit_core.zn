@@ -1,0 +1,1414 @@
+# The part of the kit that knows the window, the mouse and the keyboard, what
+# lies above what, and how words and shapes are painted. See kit.zn.
+use 'rve' as rve
+use './theme.zn' as theme
+use './icons.zn' as icons
+link 'm'
+pub extern fn floor [float x] float
+extern fn exp [float x] float
+extern fn SDL_SetHint [str name, str value] int
+
+pub bool fresh = true
+pub bool busy = false
+pub bool quit = false
+pub bool still = false
+pub float w = 0.0
+pub float h = 0.0
+pub int now = 0
+
+pub float mx = 0.0
+pub float my = 0.0
+pub float dx = 0.0
+pub float dy = 0.0
+pub int down = 0
+pub int pressed = 0
+pub int released = 0
+pub int clicks = 0
+pub float wheel_x = 0.0
+pub float wheel_y = 0.0
+pub float grab_x = 0.0
+pub float grab_y = 0.0
+pub float move_x = 0.0
+pub float move_y = 0.0
+pub bool moved = false
+
+pub int key = 0
+pub bool repeat = false
+pub bool shift = false
+pub bool ctrl = false
+pub bool alt = false
+pub bool super = false
+pub bool typing = false
+pub str typed = ''
+pub str composing = ''
+pub str dropped = null
+
+pub float tall = 28.0
+pub bool off = false
+pub bool bare = false
+pub str lead = null
+pub bool changed = false
+pub bool began = false
+pub bool settled = false
+pub str text = ''
+pub float last_w = 0.0
+pub float parsed = 0.0
+
+pub int key_enter = 13
+pub int key_escape = 27
+pub int key_tab = 9
+pub int key_space = 32
+pub int key_back = 8
+pub int key_delete = 127
+pub int key_right = 1073741903
+pub int key_left = 1073741904
+pub int key_down = 1073741905
+pub int key_up = 1073741906
+pub int key_home = 1073741898
+pub int key_end = 1073741901
+pub int key_page_up = 1073741899
+pub int key_page_down = 1073741902
+pub int key_num_enter = 1073741912
+
+# For the other parts of the kit.
+pub int frame = 0
+pub int focus = 0
+pub bool focus_by_key = false
+# The place of the last control, for hints.
+pub float last_x = 0.0
+pub float last_y = 0.0
+pub float last_h = 0.0
+# A field has to hand in what was typed so far, because something else is about
+# to happen.
+pub bool flush = false
+pub int active = 0
+# Is the mouse not holding anything?
+pub fn idle [] bool [ = active eq 0 ]
+# Below 1 while a menu or window comes or goes.
+pub float fade = 1.0
+
+int hot = 0
+int hot_next = 0
+int active_button = 0
+int active_seen = 0
+bool active_over = false
+int last_press = 0
+bool leaving = false
+int cursor_next = 0
+int cursor_now = 0
+float seen_x = 0.0
+float seen_y = 0.0
+int due = 0
+bool has_due = false
+bool was_busy = false
+int frame_time = 0
+float step_ms = 16.0
+bool painting = false
+
+# A press or key that has to wait for one frame in between.
+int pending = 0
+int pending_button = 0
+int pending_clicks = 0
+
+int focus_seen = 0
+int focus_wanted = 0
+int focus_layer = 0
+int typing_kind = 0
+int typing_next = 0
+float typing_x = 0.0
+float typing_y = 0.0
+float typing_w = 0.0
+float typing_h = 0.0
+str own_typed = null
+str own_composing = null
+str own_dropped = null
+
+int hold_room = 16
+ptr int holding_keys = null
+int holding_count = 0
+
+int tab_room = 0
+int tab_count = 0
+ptr int tab_ids = null
+ptr int tab_layers = null
+
+int temp_room = 0
+int temp_count = 0
+ptr str temps = null
+
+# Layers of this frame and of the last one. Layer 0 is the window itself.
+int layer_most = 32
+int layer_count = 1
+int layer_old_count = 1
+int layer = 0
+int layer_rank = 0
+ptr int layer_ids = null
+ptr bool layer_modal = null
+ptr float layer_box = null
+ptr int old_ids = null
+ptr bool old_modal = null
+ptr float old_box = null
+ptr int layer_stack = null
+int layer_depth = 0
+
+int clip_most = 64
+int clip_depth = 0
+ptr float clips = null
+
+int slot_room = 0
+int slot_used = 0
+ptr int slot_ids = null
+ptr int slot_seen = null
+ptr float slot_v = null
+
+int tip_id = 0
+int tip_next = 0
+int tip_since = 0
+int tip_left = 0
+bool tip_shown = false
+str tip_text = null
+str tip_keys = null
+float tip_x = 0.0
+float tip_y = 0.0
+float tip_w = 0.0
+float tip_h = 0.0
+
+pub fn low [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+pub fn high [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+pub fn clamp [float v, float lo, float hi] float [
+    if [v gt hi] [ v = hi ]
+    if [v lt lo] [ = lo ]
+    = v
+]
+
+# --- Strings
+
+pub fn temp [str owned] str [
+    if [not owned] [ = '' ]
+    if [temp_count eq temp_room] [
+        temp_room = temp_room mul 2 add 64
+        if [temps] [ temps = sys.realloc temps, temp_room ]
+        else [ temps = sys.alloc temp_room ]
+    ]
+    temps[temp_count] = owned
+    temp_count = temp_count add 1
+    = owned
+]
+pub fn copy [str s] str [
+    if [not s] [ = str.slice '', 0, 0 ]
+    = str.slice s, 0, [str.len s]
+]
+pub fn join [str a, str b] str [ = temp [str.concat a, b] ]
+pub fn join3 [str a, str b, str c] str [ = join [join a, b], c ]
+pub fn part [str s, int from, int to] str [ = temp [str.slice s, from, to] ]
+pub fn int_text [int n] str [ = temp [int.str n] ]
+
+pub fn find [str s, str what, int from] int [
+    int n = str.len s
+    int m = str.len what
+    while [from add m le n] [
+        int i = 0
+        while [i lt m] [
+            if [[str.at s, [from add i]] ne [str.at what, i]] [ break ]
+            i = i add 1
+        ]
+        if [i eq m] [ = from ]
+        from = from add 1
+    ]
+    = 0 sub 1
+]
+
+pub fn small_letter [int c] int [
+    if [c ge 65 and c le 90] [ = c add 32 ]
+    = c
+]
+
+pub fn same_letters [str s, int at, str what] bool [
+    int i = 0
+    int m = str.len what
+    while [i lt m] [
+        if [[small_letter [str.at s, [at add i]]] ne [small_letter [str.at what, i]]] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# Is `what` in it, whatever the case?
+pub fn has_words [str s, str what] bool [
+    int n = [str.len s] sub [str.len what]
+    int at = 0
+    while [at le n] [
+        if [same_letters s, at, what] [ = true ]
+        at = at add 1
+    ]
+    = false
+]
+
+# Lists in one string: entries are separated by new lines, or by commas when
+# there is no new line. An entry that starts with '-' is a heading.
+pub fn list_mark [str list] int [
+    if [[find list, '\n', 0] ge 0] [ = 10 ]
+    = 44
+]
+pub fn entry_end [str list, int mark, int from] int [
+    int n = str.len list
+    while [from lt n] [
+        if [[str.at list, from] eq mark] [ = from ]
+        from = from add 1
+    ]
+    = n
+]
+# The n-th entry, headings left out.
+pub fn entry [str list, int n] str [
+    int mark = list_mark list
+    int all = str.len list
+    int at = 0
+    while [at le all] [
+        int to = entry_end list, mark, at
+        if [[str.at list, at] ne 45] [
+            if [n eq 0] [ = part list, at, to ]
+            n = n sub 1
+        ]
+        at = to add 1
+    ]
+    = ''
+]
+pub fn entries [str list] int [
+    int mark = list_mark list
+    int all = str.len list
+    int at = 0
+    int n = 0
+    if [all eq 0] [ = 0 ]
+    while [at le all] [
+        if [[str.at list, at] ne 45] [ n = n add 1 ]
+        at = [entry_end list, mark, at] add 1
+    ]
+    = n
+]
+
+fn digit [float v] int [ = [v sub [floor [v div 10.0]] mul 10.0] as int ]
+
+pub fn number_text [float value, int places] str [
+    if [value ne value] [ = '0' ]
+    bool minus = value lt 0.0
+    if [minus] [ value = 0.0 sub value ]
+    if [value gt 999999999999.0] [ value = 999999999999.0 ]
+    if [places gt 6] [ places = 6 ]
+    if [places lt 0] [ places = 0 ]
+    float scale = 1.0
+    int i = 0
+    while [i lt places] [
+        scale = scale mul 10.0
+        i = i add 1
+    ]
+    float all = floor [value mul scale add 0.5]
+    if [all eq 0.0] [ = '0' ]
+    float whole = floor [all div scale]
+    float rest = all sub [whole mul scale]
+    str out = ''
+    while [places gt 0 and [digit rest] eq 0] [
+        rest = floor [rest div 10.0]
+        places = places sub 1
+    ]
+    while [places gt 0] [
+        out = join [int_text [digit rest]], out
+        rest = floor [rest div 10.0]
+        places = places sub 1
+    ]
+    if [[str.len out] gt 0] [ out = join '.', out ]
+    if [whole eq 0.0] [ out = join '0', out ]
+    while [whole gt 0.0] [
+        out = join [int_text [digit whole]], out
+        whole = floor [whole div 10.0]
+    ]
+    if [minus] [ = join '-', out ]
+    = out
+]
+
+fn two [int n] str [
+    if [n lt 10] [ = join '0', [int_text n] ]
+    = int_text n
+]
+
+pub fn round_fps [float fps] int [
+    int n = [fps add 0.5] as int
+    if [n lt 1] [ = 1 ]
+    = n
+]
+
+pub fn timecode [float at, float fps] str [
+    int base = round_fps fps
+    bool minus = at lt 0.0
+    if [minus] [ at = 0.0 sub at ]
+    int f = [floor [at add 0.0001]] as int
+    int s = f div base
+    f = f mod base
+    str out = join3 [two [s mod 60]], ':', [two f]
+    if [base gt 100 and f lt 100] [ out = join3 [two [s mod 60]], ':0', [two f] ]
+    out = join3 [two [s div 60 mod 60]], ':', out
+    out = join3 [int_text [s div 3600]], ':', out
+    if [minus] [ = join '-', out ]
+    = out
+]
+
+pub fn seconds_text [float seconds] str [
+    if [seconds lt 0.0] [ = join '-', [seconds_text [0.0 sub seconds]] ]
+    if [seconds lt 60.0] [ = join [number_text seconds, 2], ' s' ]
+    int s = [seconds add 0.5] as int
+    if [s lt 3600] [ = join3 [int_text [s div 60]], ':', [two [s mod 60]] ]
+    = join3 [join3 [int_text [s div 3600]], ':', [two [s div 60 mod 60]]], ':', [two [s mod 60]]
+]
+
+# --- Memory
+
+fn slot_place [int id] int [
+    int i = [id bxor [id shr 15]] band [slot_room sub 1]
+    while [slot_ids[i] ne 0 and slot_ids[i] ne id] [ i = [i add 1] band [slot_room sub 1] ]
+    = i
+]
+
+fn slot_grow [] int [
+    int old = slot_room
+    ptr int ids = slot_ids
+    ptr int seen = slot_seen
+    ptr float v = slot_v
+    slot_room = old mul 2
+    if [slot_room eq 0] [ slot_room = 1024 ]
+    slot_ids = sys.alloc slot_room
+    slot_seen = sys.alloc slot_room
+    slot_v = sys.alloc [slot_room mul 4]
+    int i = 0
+    while [i lt slot_room] [
+        slot_ids[i] = 0
+        i = i add 1
+    ]
+    i = 0
+    while [i lt old] [
+        if [ids[i] ne 0] [
+            int to = slot_place ids[i]
+            slot_ids[to] = ids[i]
+            slot_seen[to] = seen[i]
+            int n = 0
+            while [n lt 4] [
+                slot_v[to mul 4 add n] = v[i mul 4 add n]
+                n = n add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    if [old gt 0] [
+        sys.free ids
+        sys.free seen
+        sys.free v
+    ]
+    = 0
+]
+
+fn slot [int id] int [
+    if [slot_used mul 2 ge slot_room] [ slot_grow [] ]
+    int i = slot_place id
+    if [slot_ids[i] eq 0] [
+        slot_ids[i] = id
+        slot_seen[i] = 0 sub 9
+        slot_used = slot_used add 1
+        int n = 0
+        while [n lt 4] [
+            slot_v[i mul 4 add n] = 0.0
+            n = n add 1
+        ]
+    ]
+    = i
+]
+
+pub fn memory [int id, int n] float [
+    int i = slot id
+    = slot_v[i mul 4 add n]
+]
+pub fn remember [int id, int n, float value] int [
+    int i = slot id
+    slot_v[i mul 4 add n] = value
+    = 0
+]
+
+pub fn id [int a, int b] int [
+    int x = a mul 374761393 add b mul 668265263 add 1274126177
+    x = [x bxor [x shr 13]] mul 1274126177
+    x = x bxor [x shr 16]
+    if [x eq 0] [ = 1 ]
+    = x
+]
+
+pub fn again [] int [
+    busy = true
+    = 0
+]
+pub fn later [int ms] int [
+    int at = now add ms
+    if [not has_due or at sub due lt 0] [ due = at ]
+    has_due = true
+    = 0
+]
+
+pub fn ease_set [int who, float v] int [
+    int i = slot [id who, 90001]
+    slot_v[i mul 4] = v
+    slot_seen[i] = frame
+    = 0
+]
+pub fn ease [int who, float goal, float ms] float [
+    int i = slot [id who, 90001]
+    float v = slot_v[i mul 4]
+    if [slot_seen[i] lt [frame sub 1] or still] [ v = goal ]
+    slot_seen[i] = frame
+    if [v ne goal and ms gt 0.0] [
+        float left = goal sub v
+        v = v add left mul [1.0 sub [exp [0.0 sub [step_ms mul 4.6 div ms]]]]
+        left = goal sub v
+        float span = high 1.0, [high goal, [0.0 sub goal]]
+        if [left lt [0.004 mul span] and left gt [0.0 sub [0.004 mul span]]] [ v = goal ]
+        else [ busy = true ]
+    ]
+    slot_v[i mul 4] = v
+    = v
+]
+
+# --- What lies above what
+
+fn blocked [] bool [
+    int i = layer_rank add 1
+    while [i lt layer_old_count] [
+        if [old_modal[i]] [ = true ]
+        float x = mx sub old_box[i mul 4]
+        float y = my sub old_box[i mul 4 add 1]
+        if [x ge 0.0 and y ge 0.0 and x lt old_box[i mul 4 add 2] and y lt old_box[i mul 4 add 3]] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+# Does a window above this layer keep all keys to itself?
+fn keys_blocked [] bool [
+    int i = layer_rank add 1
+    while [i lt layer_old_count] [
+        if [old_modal[i]] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+
+# Panels that read `key` themselves ask this first: no window above wants it.
+pub fn keys_free [] bool [ = not keys_blocked [] ]
+# How much of its words a field marks when it is opened next, 0 for its own way.
+pub int marks_next = 0
+
+pub fn top_layer [] bool [ = layer_rank ge [layer_old_count sub 1] ]
+
+# Everything until layer_end lies above what was painted before. Modal ones also
+# keep the mouse and the keys from everything below.
+pub fn layer_begin [int id, float x, float y, float width, float height, bool modal] int [
+    if [layer_count ge layer_most or layer_depth ge layer_most] [ = 0 ]
+    layer_stack[layer_depth mul 2] = layer
+    layer_stack[layer_depth mul 2 add 1] = layer_rank
+    layer_depth = layer_depth add 1
+    layer = layer_count
+    layer_count = layer_count add 1
+    layer_ids[layer] = id
+    layer_modal[layer] = modal
+    layer_box[layer mul 4] = x
+    layer_box[layer mul 4 add 1] = y
+    layer_box[layer mul 4 add 2] = width
+    layer_box[layer mul 4 add 3] = height
+    # New ones count as the topmost.
+    layer_rank = layer_old_count
+    int i = 1
+    while [i lt layer_old_count] [
+        if [old_ids[i] eq id] [ layer_rank = i ]
+        i = i add 1
+    ]
+    if [layer_rank ge layer_old_count] [ busy = true ]
+    = 0
+]
+pub fn layer_end [] int [
+    if [layer_depth eq 0] [ = 0 ]
+    layer_depth = layer_depth sub 1
+    layer = layer_stack[layer_depth mul 2]
+    layer_rank = layer_stack[layer_depth mul 2 add 1]
+    = 0
+]
+
+# --- Clipping
+
+pub fn clip [float x, float y, float width, float height] int [
+    float x2 = x add width
+    float y2 = y add height
+    if [clip_depth gt 0] [
+        int p = [clip_depth sub 1] mul 4
+        x = high x, clips[p]
+        y = high y, clips[p add 1]
+        x2 = low x2, clips[p add 2]
+        y2 = low y2, clips[p add 3]
+    ]
+    x2 = high x, x2
+    y2 = high y, y2
+    if [clip_depth lt clip_most] [
+        int q = clip_depth mul 4
+        clips[q] = x
+        clips[q add 1] = y
+        clips[q add 2] = x2
+        clips[q add 3] = y2
+        clip_depth = clip_depth add 1
+    ]
+    = rve.paint_clip x, y, [x2 sub x], [y2 sub y]
+]
+pub fn unclip [] int [
+    if [clip_depth gt 0] [ clip_depth = clip_depth sub 1 ]
+    = rve.paint_unclip []
+]
+# Nothing of this can be seen, so it need not be painted.
+pub fn hidden [float x, float y, float width, float height] bool [
+    if [clip_depth eq 0] [ = x gt w or y gt h or x add width lt 0.0 or y add height lt 0.0 ]
+    int p = [clip_depth sub 1] mul 4
+    = x ge clips[p add 2] or y ge clips[p add 3] or x add width le clips[p] or y add height le clips[p add 1]
+]
+
+# --- The mouse
+
+pub fn on [float x, float y, float width, float height] bool [
+    if [mx lt x or my lt y or mx ge x add width or my ge y add height] [ = false ]
+    if [clip_depth gt 0] [
+        int p = [clip_depth sub 1] mul 4
+        if [mx lt clips[p] or my lt clips[p add 1] or mx ge clips[p add 2] or my ge clips[p add 3]] [ = false ]
+    ]
+    = not blocked []
+]
+pub fn over [float x, float y, float width, float height] bool [
+    if [active ne 0] [ = false ]
+    = on x, y, width, height
+]
+
+# The same, and it stays true while a press that began here is held. For rows
+# that show buttons only under the mouse: with `over` they would be gone as soon
+# as one is pressed, and never notice that it was let go.
+pub fn near [float x, float y, float width, float height] bool [
+    if [active eq 0] [ = on x, y, width, height ]
+    = grab_x ge x and grab_y ge y and grab_x lt x add width and grab_y lt y add height
+]
+
+pub fn cursor [int kind] int [
+    cursor_next = kind
+    = 0
+]
+
+pub fn hold [int id] int [
+    active = id
+    active_button = down
+    active_seen = frame
+    if [down eq 0] [ active = 0 ]
+    else [ rve.stage_capture true ]
+    = 0
+]
+pub fn drop_hold [] int [
+    active = 0
+    rve.stage_capture false
+    = 0
+]
+
+# Is the mouse on it, and is it the uppermost of all that asked? The answer
+# comes from the last frame, when all had asked.
+pub fn pointed [int id, float x, float y, float width, float height] bool [
+    if [active ne 0 and active ne id] [ = false ]
+    if [not on x, y, width, height] [ = false ]
+    hot_next = id
+    if [off] [ = false ]
+    = hot eq id
+]
+
+pub fn touch_with [int button, int id, float x, float y, float width, float height] bool [
+    if [active eq id] [
+        active_seen = frame
+        active_over = on x, y, width, height
+    ]
+    if [not [pointed id, x, y, width, height]] [ = false ]
+    if [pressed ne button or active ne 0] [ = false ]
+    active = id
+    active_button = button
+    active_seen = frame
+    active_over = true
+    grab_x = mx
+    grab_y = my
+    move_x = 0.0
+    move_y = 0.0
+    moved = false
+    if [button eq 1] [ focus_by_key = false ]
+    rve.stage_capture true
+    = true
+]
+pub fn touch [int id, float x, float y, float width, float height] bool [ = touch_with 1, id, x, y, width, height ]
+pub fn held [int id] bool [
+    if [active ne id or id eq 0] [ = false ]
+    active_seen = frame
+    = true
+]
+pub fn let_go [int id] bool [ = active eq id and id ne 0 and released eq active_button and released ne 0 ]
+
+pub fn double_click [float x, float y, float width, float height] bool [
+    if [clicks lt 2 or pressed ne 1 or off] [ = false ]
+    if [clicks mod 2 eq 1] [ = false ]
+    if [not on x, y, width, height] [ = false ]
+    clicks = 1
+    = true
+]
+pub fn right_click [float x, float y, float width, float height] bool [
+    if [pressed ne 3 or off] [ = false ]
+    if [not over x, y, width, height] [ = false ]
+    pressed = 0
+    = true
+]
+
+# --- The keyboard
+
+pub fn focus_on [int id] int [
+    if [focus ne id] [
+        focus = id
+        focus_seen = frame add 1
+        focus_by_key = false
+        busy = true
+    ]
+    = 0
+]
+pub fn focused [int id] bool [ = focus eq id and id ne 0 ]
+
+# This control can have the keyboard; Tab goes through them in the order they
+# are painted. Returns whether it has it now.
+pub fn focusable [int id] bool [
+    if [off] [ = false ]
+    if [tab_count eq tab_room] [
+        tab_room = tab_room mul 2 add 128
+        if [tab_ids] [
+            tab_ids = sys.realloc tab_ids, tab_room
+            tab_layers = sys.realloc tab_layers, tab_room
+        ] else [
+            tab_ids = sys.alloc tab_room
+            tab_layers = sys.alloc tab_room
+        ]
+    ]
+    tab_ids[tab_count] = id
+    tab_layers[tab_count] = layer
+    tab_count = tab_count add 1
+    if [focus eq id] [
+        focus_seen = frame
+        = true
+    ]
+    = false
+]
+
+fn go_tab [int step] int [
+    if [tab_count eq 0] [ = 0 ]
+    # Only within the uppermost window that keeps the keys to itself.
+    int from = 0
+    int i = 1
+    while [i lt layer_old_count] [
+        if [old_modal[i]] [ from = i ]
+        i = i add 1
+    ]
+    int at = 0 sub 1
+    i = 0
+    while [i lt tab_count] [
+        if [tab_ids[i] eq focus] [ at = i ]
+        i = i add 1
+    ]
+    if [at lt 0 and step lt 0] [ at = 0 ]
+    int tries = 0
+    while [tries lt tab_count] [
+        at = [at add step add tab_count] mod tab_count
+        if [tab_layers[at] ge from] [
+            focus = tab_ids[at]
+            focus_seen = frame add 1
+            focus_by_key = true
+            = 0
+        ]
+        tries = tries add 1
+    ]
+    = 0
+]
+
+# The control with the keyboard is a text control, and its text is here.
+# Kind 1 is a field of the kit, 2 is text edited by a panel.
+pub fn typing_at [int kind, float x, float y, float width, float height] int [
+    typing_next = kind
+    typing = true
+    typing_kind = kind
+    typing_x = x
+    typing_y = y
+    typing_w = width
+    typing_h = height
+    = 0
+]
+pub fn type_here [int id, float x, float y, float width, float height] int [
+    if [focus ne id] [ focus_on id ]
+    focus_seen = frame
+    typing_at 2, x, y, width, height
+    = 0
+]
+
+pub fn use_key [] int [
+    key = 0
+    = 0
+]
+pub fn holding [int code] bool [
+    int i = 0
+    while [i lt holding_count] [
+        if [holding_keys[i] eq code] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+fn hold_key [int code, bool on] int [
+    int i = 0
+    while [i lt holding_count] [
+        if [holding_keys[i] eq code] [
+            if [not on] [
+                holding_count = holding_count sub 1
+                holding_keys[i] = holding_keys[holding_count]
+            ]
+            = 0
+        ]
+        i = i add 1
+    ]
+    if [on and holding_count lt hold_room] [
+        holding_keys[holding_count] = code
+        holding_count = holding_count add 1
+    ]
+    = 0
+]
+
+fn key_code [str s, int at] int [
+    int n = [str.len s] sub at
+    if [n eq 1] [ = small_letter [str.at s, at] ]
+    int c = small_letter [str.at s, at]
+    int f = 1073741824
+    if [c eq 102 and n le 3 and [str.at s, [at add 1]] ge 48 and [str.at s, [at add 1]] le 57] [
+        int number = [str.at s, [at add 1]] sub 48
+        if [n eq 3] [ number = number mul 10 add [str.at s, [at add 2]] sub 48 ]
+        = f add 57 add number
+    ]
+    if [same_letters s, at, 'num ']  [
+        int d = str.at s, [at add 4]
+        if [d eq 48] [ = f add 98 ]
+        if [d ge 49 and d le 57] [ = f add 89 add d sub 49 ]
+        if [d eq 46] [ = f add 99 ]
+        if [d eq 43] [ = f add 87 ]
+        if [d eq 45] [ = f add 86 ]
+        if [d eq 42] [ = f add 85 ]
+        if [d eq 47] [ = f add 84 ]
+        = key_num_enter
+    ]
+    if [same_letters s, at, 'space'] [ = 32 ]
+    if [same_letters s, at, 'enter'] [ = 13 ]
+    if [same_letters s, at, 'esc'] [ = 27 ]
+    if [same_letters s, at, 'tab'] [ = 9 ]
+    if [same_letters s, at, 'del'] [ = 127 ]
+    if [same_letters s, at, 'backspace'] [ = 8 ]
+    if [same_letters s, at, 'left'] [ = key_left ]
+    if [same_letters s, at, 'right'] [ = key_right ]
+    if [same_letters s, at, 'up'] [ = key_up ]
+    if [same_letters s, at, 'down'] [ = key_down ]
+    if [same_letters s, at, 'home'] [ = key_home ]
+    if [same_letters s, at, 'end'] [ = key_end ]
+    if [same_letters s, at, 'page up'] [ = key_page_up ]
+    if [same_letters s, at, 'page down'] [ = key_page_down ]
+    if [same_letters s, at, 'plus'] [ = 43 ]
+    if [same_letters s, at, 'minus'] [ = 45 ]
+    if [same_letters s, at, 'insert'] [ = f add 73 ]
+    = 0
+]
+
+# Keys that edit text also with Ctrl held.
+fn edits_text [int code] bool [
+    if [code eq 97 or code eq 99 or code eq 118 or code eq 120] [ = true ]
+    if [typing_kind eq 1 and [code eq 122 or code eq 121]] [ = true ]
+    if [code eq key_back or code eq key_delete or code eq key_home or code eq key_end] [ = true ]
+    = code eq key_left or code eq key_right or code eq key_up or code eq key_down
+]
+
+pub fn chord_is [str keys] bool [
+    if [key eq 0 or not keys] [ = false ]
+    bool c = false
+    bool s = false
+    bool a = false
+    int at = 0
+    while [true] [
+        if [same_letters keys, at, 'ctrl+'] [
+            c = true
+            at = at add 5
+        ] else [
+            if [same_letters keys, at, 'shift+'] [
+                s = true
+                at = at add 6
+            ] else [
+                if [same_letters keys, at, 'alt+'] [
+                    a = true
+                    at = at add 4
+                ] else [ break ]
+            ]
+        ]
+    ]
+    if [c ne ctrl or s ne shift or a ne alt] [ = false ]
+    int code = key_code keys, at
+    if [code eq 13 and key eq key_num_enter] [ = true ]
+    = code eq key
+]
+pub fn chord [str keys] bool [
+    if [key eq 0] [ = false ]
+    if [typing] [
+        # F1 to F12 never write anything.
+        bool f = key ge 1073741882 and key le 1073741893
+        if [not ctrl and not alt and not f] [ = false ]
+        if [ctrl and edits_text key] [ = false ]
+    ]
+    if [keys_blocked []] [ = false ]
+    if [not chord_is keys] [ = false ]
+    key = 0
+    = true
+]
+# For what lies on top: nobody above wants the key.
+pub fn key_here [int code] bool [
+    if [key ne code] [ = false ]
+    = not keys_blocked []
+]
+
+pub fn click [int id, float x, float y, float width, float height] bool [
+    touch id, x, y, width, height
+    if [focused id and [key eq 13 or key eq 32 or key eq key_num_enter]] [
+        if [not ctrl and not alt and not repeat and not keys_blocked []] [
+            key = 0
+            = true
+        ]
+    ]
+    if [not let_go id] [ = false ]
+    = active_over
+]
+
+# --- Events
+
+fn clear [] int [
+    pressed = 0
+    released = 0
+    clicks = 0
+    wheel_x = 0.0
+    wheel_y = 0.0
+    key = 0
+    repeat = false
+    dx = 0.0
+    dy = 0.0
+    flush = false
+    if [own_typed] [ sys.free own_typed ]
+    if [own_dropped] [ sys.free own_dropped ]
+    own_typed = null
+    own_dropped = null
+    typed = ''
+    dropped = null
+    = 0
+]
+
+fn set_composing [str s] int [
+    if [own_composing] [ sys.free own_composing ]
+    own_composing = null
+    composing = ''
+    if [s] [
+        if [[str.len s] gt 0] [
+            own_composing = copy s
+            composing = own_composing
+        ]
+    ]
+    = 0
+]
+
+fn place [] int [
+    float x = rve.stage_x []
+    float y = rve.stage_y []
+    dx = dx add x sub mx
+    dy = dy add y sub my
+    mx = x
+    my = y
+    move_x = mx sub grab_x
+    move_y = my sub grab_y
+    if [active ne 0 and [move_x mul move_x add move_y mul move_y] gt 9.0] [ moved = true ]
+    = 0
+]
+
+fn read_mods [] int [
+    shift = rve.stage_shift []
+    ctrl = rve.stage_ctrl []
+    alt = rve.stage_alt []
+    super = rve.stage_super []
+    = 0
+]
+
+fn press [int button, int count] int [
+    if [down ne 0] [ = 0 ]
+    down = button
+    pressed = button
+    clicks = count
+    tip_shown = false
+    tip_since = now
+    = 0
+]
+
+pub fn event [int kind] int [
+    now = rve.stage_ticks []
+    if [kind eq 0] [ = 0 ]
+    # The hand moved and pressed: see first what is under it, then press.
+    fresh = true
+    if [kind eq rve.stage_quit] [ quit = true ]
+    if [kind eq rve.stage_move] [ place [] ]
+    if [kind eq rve.stage_leave and active eq 0] [
+        mx = 0.0 sub 9999.0
+        my = 0.0 sub 9999.0
+    ]
+    if [kind eq rve.stage_down] [
+        read_mods []
+        float was_x = seen_x
+        float was_y = seen_y
+        place []
+        bool waits = mx ne was_x or my ne was_y
+        if [typing and typing_kind eq 1] [
+            bool inside = mx ge typing_x and my ge typing_y and mx lt typing_x add typing_w and my lt typing_y add typing_h
+            if [not inside and active eq 0] [
+                leaving = true
+                waits = true
+            ]
+        ]
+        if [waits and pending eq 0] [
+            pending = rve.stage_down
+            pending_button = rve.stage_button []
+            pending_clicks = rve.stage_clicks []
+        ] else [ press [rve.stage_button []], [rve.stage_clicks []] ]
+    ]
+    if [kind eq rve.stage_up] [
+        place []
+        if [rve.stage_button [] eq down] [
+            down = 0
+            released = rve.stage_button []
+        ]
+    ]
+    if [kind eq rve.stage_wheel] [
+        read_mods []
+        place []
+        wheel_x = wheel_x add rve.stage_wheel_x []
+        wheel_y = wheel_y add rve.stage_wheel_y []
+        if [shift and wheel_x eq 0.0] [
+            wheel_x = 0.0 sub wheel_y
+            wheel_y = 0.0
+        ]
+    ]
+    if [kind eq rve.stage_key] [
+        read_mods []
+        key = rve.stage_code []
+        repeat = rve.stage_repeat []
+        hold_key key, true
+        tip_shown = false
+        if [typing and typing_kind eq 1] [
+            # A letter comes again as text; only that is worth a new picture.
+            if [not ctrl and not alt and key ge 32 and key lt 127] [ fresh = busy ]
+            if [ctrl or alt or key ge 1073741882 and key le 1073741893] [
+                if [not edits_text key and key ne 1073742048 and key ne 1073742052 and key ne 1073742050 and key ne 1073742054] [
+                    if [not flush and pending eq 0] [
+                        pending = rve.stage_key
+                        pending_button = key
+                        flush = true
+                        key = 0
+                    ]
+                ]
+            ]
+        ]
+    ]
+    if [kind eq rve.stage_key_up] [
+        read_mods []
+        hold_key [rve.stage_code []], false
+    ]
+    if [kind eq rve.stage_text] [
+        if [own_typed] [
+            str more = str.concat own_typed, [rve.stage_input []]
+            sys.free own_typed
+            own_typed = more
+        ] else [ own_typed = copy [rve.stage_input []] ]
+        typed = own_typed
+        set_composing null
+    ]
+    if [kind eq rve.stage_compose] [ set_composing [rve.stage_input []] ]
+    if [kind eq rve.stage_drop] [
+        place []
+        if [own_dropped] [ sys.free own_dropped ]
+        own_dropped = copy [rve.stage_input []]
+        dropped = own_dropped
+    ]
+    if [kind eq rve.stage_blur] [
+        holding_count = 0
+        shift = false
+        ctrl = false
+        alt = false
+        super = false
+        tip_shown = false
+    ]
+    = 0
+]
+
+# Was this event a part of writing plain letters?
+fn is_letter [int kind] bool [
+    if [kind eq rve.stage_text or kind eq rve.stage_key_up] [ = true ]
+    if [kind ne rve.stage_key or ctrl or alt or super] [ = false ]
+    = key ge 32 and key lt 127
+]
+
+pub fn wait [int ms] int [
+    now = rve.stage_ticks []
+    if [fresh and frame gt 0] [
+        # Something of the last frame is left, like a press that waited.
+        if [pressed ne 0 or key ne 0] [ = rve.stage_redraw ]
+    ]
+    if [frame eq 0] [ = rve.stage_redraw ]
+    int time = ms
+    if [has_due] [
+        int left = due sub now
+        if [left lt 0] [ left = 0 ]
+        if [time lt 0 or left lt time] [ time = left ]
+    ]
+    if [busy or fresh] [ time = 0 ]
+    int kind = rve.stage_wait time
+    event kind
+    # Fast typing: letters that came meanwhile share one picture. Anything else,
+    # like Enter, waits for the next, so the order stays.
+    int more = 0
+    while [typing and pending eq 0 and more lt 64 and is_letter kind] [
+        int next = rve.stage_wait 0
+        if [next eq 0] [ break ]
+        event next
+        kind = next
+        more = more add 1
+    ]
+    if [has_due and due sub now le 0] [ fresh = true ]
+    if [busy] [ fresh = true ]
+    = kind
+]
+
+# --- A frame
+
+pub fn start [] int [
+    SDL_SetHint 'SDL_KEYCODE_OPTIONS', 'french_numbers,latin_letters'
+    if [holding_keys] [ = 0 ]
+    holding_keys = sys.alloc hold_room
+    layer_ids = sys.alloc layer_most
+    layer_modal = sys.alloc layer_most
+    layer_box = sys.alloc [layer_most mul 4]
+    old_ids = sys.alloc layer_most
+    old_modal = sys.alloc layer_most
+    old_box = sys.alloc [layer_most mul 4]
+    layer_stack = sys.alloc [layer_most mul 2]
+    clips = sys.alloc [clip_most mul 4]
+    old_ids[0] = 0
+    layer_ids[0] = 0
+    slot_grow []
+    rve.text_numbers true
+    now = rve.stage_ticks []
+    frame_time = now
+    = 0
+]
+
+pub fn stop [] int [
+    clear []
+    set_composing null
+    int i = 0
+    while [i lt temp_count] [
+        sys.free temps[i]
+        i = i add 1
+    ]
+    temp_count = 0
+    = 0
+]
+
+pub fn begin [] int [
+    int i = 0
+    while [i lt temp_count] [
+        sys.free temps[i]
+        i = i add 1
+    ]
+    temp_count = 0
+    now = rve.stage_ticks []
+    float passed = now sub frame_time
+    frame_time = now
+    step_ms = 16.0
+    if [was_busy] [ step_ms = clamp passed, 1.0, 50.0 ]
+    was_busy = false
+    busy = false
+    if [has_due and due sub now le 0] [ has_due = false ]
+    frame = frame add 1
+    w = rve.stage_w []
+    h = rve.stage_h []
+    tall = theme.control
+    off = false
+    bare = false
+    fade = 1.0
+    lead = null
+    changed = false
+    began = false
+    settled = false
+    text = ''
+    cursor_next = rve.cursor_arrow
+    layer = 0
+    layer_rank = 0
+    layer_count = 1
+    layer_depth = 0
+    clip_depth = 0
+    hot = hot_next
+    hot_next = 0
+    # Seeing what is under the mouse takes one more frame.
+    typing_next = 0
+    tip_next = 0
+    if [leaving] [
+        focus = 0
+        leaving = false
+    ]
+    if [key eq key_tab and not ctrl and not alt and typing_kind ne 2 and typing_kind ne 3] [
+        if [shift] [ go_tab [0 sub 1] ]
+        else [ go_tab 1 ]
+        key = 0
+    ]
+    if [pressed ne 0] [ focus_by_key = false ]
+    tab_count = 0
+    painting = true
+    seen_x = mx
+    seen_y = my
+    rve.stage_begin theme.bg
+    = 0
+]
+
+pub fn tip_on [float x, float y, float width, float height, str words, str keys] int [
+    if [not words] [ = 0 ]
+    if [not over x, y, width, height or down ne 0] [ = 0 ]
+    int who = id [[x mul 7.0 add y mul 1013.0] as int], [[width mul 31.0 add layer mul 4099] as int]
+    tip_next = who
+    if [tip_id ne who] [
+        tip_id = who
+        tip_shown = false
+        tip_since = now
+        # Right after another hint the next one comes at once.
+        if [now sub tip_left lt 400] [ tip_since = now sub 600 ]
+        if [tip_text] [ sys.free tip_text ]
+        if [tip_keys] [ sys.free tip_keys ]
+        tip_text = copy words
+        tip_keys = null
+        if [keys] [
+            if [[str.len keys] gt 0] [ tip_keys = copy keys ]
+        ]
+    ]
+    tip_x = x
+    tip_y = y
+    tip_w = width
+    tip_h = height
+    = 0
+]
+pub fn tip [str words, str keys] int [ = tip_on last_x, last_y, last_w, last_h, words, keys ]
+
+fn paint_tip [] int [
+    if [tip_next eq 0] [
+        if [tip_shown] [ tip_left = now ]
+        tip_id = 0
+        tip_shown = false
+        = 0
+    ]
+    if [not tip_shown] [
+        int left = 550 sub [now sub tip_since]
+        if [left gt 0] [ = later left ]
+        tip_shown = true
+    ]
+    float size = theme.small
+    float a = width_of tip_text, size, 500
+    float b = 0.0
+    if [tip_keys] [ b = 10.0 add width_of tip_keys, size, 400 ]
+    float tw = a add b add 20.0
+    float th = 28.0
+    float x = clamp [tip_x add [tip_w sub tw] div 2.0], 6.0, [w sub tw sub 6.0]
+    float y = tip_y add tip_h add 6.0
+    if [y add th gt h sub 4.0] [ y = tip_y sub th sub 6.0 ]
+    rve.paint_shadow x, [y add 4.0], tw, th, 8.0, 16.0, 0, 90
+    rve.paint_round x, y, tw, th, 8.0, theme.s3, 255
+    words_at [x add 10.0], y, a, th, tip_text, size, 500, theme.tx, 0
+    if [tip_keys] [ words_at [x add 20.0 add a], y, b, th, tip_keys, size, 400, theme.mu, 0 ]
+    = 0
+]
+
+pub fn finish [] int [
+    paint_tip []
+    painting = false
+    layer_old_count = layer_count
+    int i = 0
+    while [i lt layer_count] [
+        old_ids[i] = layer_ids[i]
+        old_modal[i] = layer_modal[i]
+        old_box[i mul 4] = layer_box[i mul 4]
+        old_box[i mul 4 add 1] = layer_box[i mul 4 add 1]
+        old_box[i mul 4 add 2] = layer_box[i mul 4 add 2]
+        old_box[i mul 4 add 3] = layer_box[i mul 4 add 3]
+        i = i add 1
+    ]
+    if [active ne 0] [
+        # Let go, or its control is gone.
+        if [released eq active_button or down eq 0 or active_seen lt frame] [ drop_hold [] ]
+        busy = busy or active eq 0
+    ]
+    if [focus ne 0 and focus_seen lt frame] [ focus = 0 ]
+    typing_kind = typing_next
+    typing = typing_next ne 0
+    if [not typing] [ set_composing null ]
+    rve.stage_typing typing, typing_x, typing_y, typing_w, typing_h
+    if [hot ne hot_next and down eq 0] [ busy = true ]
+    if [cursor_next ne cursor_now or active eq 0] [
+        cursor_now = cursor_next
+        rve.stage_cursor cursor_next
+    ]
+    rve.stage_end []
+    bool more = busy
+    clear []
+    fresh = false
+    if [pending eq rve.stage_down] [
+        press pending_button, pending_clicks
+        fresh = true
+    ]
+    if [pending eq rve.stage_key] [
+        key = pending_button
+        fresh = true
+    ]
+    pending = 0
+    was_busy = more
+    = 0
+]
+
+# --- Painting
+
+pub fn snap [float v] float [
+    float s = rve.stage_scale []
+    = [floor [v mul s add 0.5]] div s
+]
+# Controls that are off are faint.
+pub fn strength [] int [
+    if [off] [ = [100.0 mul fade] as int ]
+    = [255.0 mul fade] as int
+]
+# The same for something that is only partly there.
+pub fn part_of [float share] int [ = [share mul strength []] as int ]
+
+pub fn width_of [str s, float size, int weight] float [
+    if [not s] [ = 0.0 ]
+    = rve.text_measure s, size, weight
+]
+
+pub fn words_at [float x, float y, float width, float height, str s, float size, int weight, int color, int side] float [
+    if [not s or width le 0.0] [ = 0.0 ]
+    if [[str.at s, 0] eq 0] [ = 0.0 ]
+    float full = width
+    if [side ne 0] [
+        full = width_of s, size, weight
+        if [full lt width] [
+            if [side eq 1] [ x = x add [width sub full] div 2.0 ]
+            else [ x = x add width sub full ]
+        ]
+    ]
+    y = snap [y add [height sub rve.text_line size] div 2.0]
+    = rve.paint_text_fit [snap x], y, s, size, weight, color, [strength []], [width add 0.5]
+]
+pub fn words [float x, float y, float width, float height, str s, float size, int weight, int color, int side] float [
+    = words_at x, y, width, height, s, size, weight, color, side
+]
+pub fn label [float x, float y, float width, str s] float [
+    = words_at x, y, width, tall, s, theme.text, 400, theme.mu, 0
+]
+
+# Paints it when `paint` is set. Breaks at spaces and at new lines.
+fn flow [float x, float y, float width, str s, float size, int color, bool paint] float [
+    if [not s] [ = 0.0 ]
+    float line = floor [size mul 1.5]
+    float top = y
+    int n = str.len s
+    int from = 0
+    while [from lt n] [
+        int to = from
+        int best = from
+        while [true] [
+            while [to lt n and [str.at s, to] ne 32 and [str.at s, to] ne 10] [ to = to add 1 ]
+            str piece = str.slice s, from, to
+            float wide = width_of piece, size, 400
+            sys.free piece
+            if [wide gt width and best gt from] [ break ]
+            best = to
+            if [to ge n or [str.at s, to] eq 10] [ break ]
+            to = to add 1
+        ]
+        if [paint] [
+            str piece = str.slice s, from, best
+            words_at x, y, width, line, piece, size, 400, color, 0
+            sys.free piece
+        ]
+        y = y add line
+        from = best add 1
+    ]
+    = y sub top
+]
+pub fn paragraph [float x, float y, float width, str s, float size, int color] float [ = flow x, y, width, s, size, color, true ]
+pub fn paragraph_height [float width, str s, float size] float [ = flow 0.0, 0.0, width, s, size, 0, false ]
+
+pub fn box [float x, float y, float width, float height, float radius, int color] int [
+    = rve.paint_round x, y, width, height, radius, color, [strength []]
+]
+pub fn panel [float x, float y, float width, float height] int [
+    = rve.paint_round x, y, width, height, theme.round_panel, theme.s1, 255
+]
+pub fn icon [str data, float x, float y, float size, int color] int [
+    if [not data] [ = 0 ]
+    = rve.paint_icon data, x, y, size, color, [strength []]
+]
+pub fn ring [float x, float y, float width, float height, float radius] int [
+    = rve.paint_ring [x sub 2.0], [y sub 2.0], [width add 4.0], [height add 4.0], [radius add 2.0], 2.0, theme.ring, 255
+]
+
+pub fn mix [int from, int to, float part] int [
+    if [part le 0.0] [ = from ]
+    if [part ge 1.0] [ = to ]
+    int r = [from shr 16] band 255
+    int g = [from shr 8] band 255
+    int b = from band 255
+    r = r add [[[[[to shr 16] band 255] sub r] mul part] as int]
+    g = g add [[[[[to shr 8] band 255] sub g] mul part] as int]
+    b = b add [[[[to band 255] sub b] mul part] as int]
+    = [r shl 16] bor [g shl 8] bor b
+]
+
+pub fn key_mark [float x, float y, float size, int shape, int color, bool picked] int [
+    str data = match shape [
+        is 1 [ icons.key_ease ]
+        is 2 [ icons.key_hold ]
+        is 3 [ icons.key_auto ]
+        else [ icons.key ]
+    ]
+    float half = size div 2.0
+    if [picked] [
+        rve.paint_icon data, [x sub half sub 1.5], [y sub half sub 1.5], [size add 3.0], theme.tx, 255
+        = rve.paint_icon data, [x sub half add 0.5], [y sub half add 0.5], [size sub 1.0], theme.ac, 255
+    ]
+    = rve.paint_icon data, [x sub half], [y sub half], size, color, 255
+]
+
+# Sets the place that hints and the caller look at.
+pub fn done_at [float x, float y, float width, float height] int [
+    last_x = x
+    last_y = y
+    last_w = width
+    last_h = height
+    = 0
+]

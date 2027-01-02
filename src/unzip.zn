@@ -1,0 +1,351 @@
+# Takes files out of a zip, for .lottie packages. Knows the two ways that are
+# used: stored as it is, and "deflate". Whatever a broken file says, nothing is
+# read or written outside of the memory it has.
+use './shared.zn' as sh
+
+bytes zip = null
+int size = 0
+int where = 0
+int entries = 0
+
+fn byte [int at] int [
+    if [at lt 0 or at ge size] [ = 0 ]
+    = [bytes.at zip, at] band 255
+]
+fn two [int at] int [ = [byte at] add [[byte [at add 1]] shl 8] ]
+fn four [int at] int [ = [two at] add [[two [at add 2]] shl 16] ]
+
+pub fn close [] int [
+    if [zip] [ bytes.free zip ]
+    zip = null
+    size = 0
+    entries = 0
+    = 0
+]
+
+pub fn is_open [] bool [ = entries gt 0 ]
+
+# Opens a zip of up to 500 megabytes. False when it is none.
+pub fn open [str file] bool [
+    close []
+    if [not sh.look file] [ = false ]
+    if [not sh.is_file [] or sh.size lt 22.0 or sh.size gt 500000000.0] [ = false ]
+    int n = sh.size_low
+    int fd = sh.open_read file
+    if [fd lt 0] [ = false ]
+    zip = bytes.alloc [n add 1]
+    int got = sh.read_all fd, [[bytes.ptr zip] as ptr int], n, 5000
+    sh.shut fd
+    size = got
+    # The list of files is found from the end: "PK" 5 6.
+    int at = size sub 22
+    int stop = size sub 65557
+    while [at ge 0 and at ge stop] [
+        if [[four at] eq 101010256] [
+            entries = two [at add 10]
+            where = four [at add 16]
+            = where ge 0 and where lt size
+        ]
+        at = at sub 1
+    ]
+    close []
+    = false
+]
+
+# Where the entry with this number begins in the list, or -1.
+fn entry_at [int entry] int [
+    int at = where
+    int i = 0
+    while [i lt entries] [
+        if [at lt 0 or at add 46 gt size] [ = -1 ]
+        if [[four at] ne 33639248] [ = -1 ]
+        if [i eq entry] [ = at ]
+        at = at add 46 add [two [at add 28]] add [two [at add 30]] add [two [at add 32]]
+        i = i add 1
+    ]
+    = -1
+]
+# Does the name begin and end like this?
+fn fits [int at, str start, str end] bool [
+    int n = two [at add 28]
+    int a = str.len start
+    int b = str.len end
+    if [n lt a or n lt b] [ = false ]
+    int i = 0
+    while [i lt a] [
+        if [[byte [at add 46 add i]] ne str.at start, i] [ = false ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt b] [
+        if [[byte [at add 46 add n sub b add i]] ne str.at end, i] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+# The first file whose name begins and ends like this, or -1.
+pub fn find [str start, str end] int [
+    int i = 0
+    while [i lt entries] [
+        int at = entry_at i
+        if [at lt 0] [ = -1 ]
+        if [fits at, start, end] [ = i ]
+        i = i add 1
+    ]
+    = -1
+]
+pub fn find_name [str name] int [
+    int i = 0
+    while [i lt entries] [
+        int at = entry_at i
+        if [at lt 0] [ = -1 ]
+        if [[two [at add 28]] eq str.len name] [ if [fits at, name, ''] [ = i ] ]
+        i = i add 1
+    ]
+    = -1
+]
+
+# What `take` found: `length` bytes. They belong to the caller.
+pub int length = 0
+pub fn take [int entry] bytes [
+    length = 0
+    int at = entry_at entry
+    if [at lt 0] [ = null ]
+    int way = two [at add 10]
+    int packed = four [at add 20]
+    int full = four [at add 24]
+    int local = four [at add 42]
+    if [packed lt 0 or full lt 0 or full gt 500000000 or local lt 0 or local add 30 gt size] [ = null ]
+    int from = local add 30 add [two [local add 26]] add [two [local add 28]]
+    if [from add packed gt size] [ = null ]
+    bytes made = bytes.alloc [full add 1]
+    if [way eq 0 and packed eq full] [
+        int i = 0
+        while [i lt full] [
+            bytes.set made, i, [byte [from add i]]
+            i = i add 1
+        ]
+        length = full
+        = made
+    ]
+    if [way eq 8] [
+        if [inflate from, [from add packed], made, full] [
+            length = full
+            = made
+        ]
+    ]
+    bytes.free made
+    = null
+]
+
+# Deflate, as in RFC 1951. Bits come lowest first.
+int bit_at = 0
+int bit_end = 0
+int held = 0
+int have = 0
+bool wrong = false
+fn bits [int n] int [
+    while [have lt n] [
+        if [bit_at ge bit_end] [
+            wrong = true
+            = 0
+        ]
+        held = held bor [[byte bit_at] shl have]
+        bit_at = bit_at add 1
+        have = have add 8
+    ]
+    int v = held band [[1 shl n] sub 1]
+    held = held shr n
+    have = have sub n
+    = v
+]
+
+# A code: how many there are of each length, and their symbols in order.
+ptr int counts = null
+ptr int symbols = null
+ptr int lengths = null
+# `which` is 0 for letters and lengths, 1 for distances.
+fn build [int which, int from, int n] int [
+    int c = which mul 16
+    int s = which mul 320
+    int i = 0
+    while [i lt 16] [
+        counts[c add i] = 0
+        i = i add 1
+    ]
+    i = 0
+    while [i lt n] [
+        int k = c add lengths[from add i]
+        counts[k] = counts[k] add 1
+        i = i add 1
+    ]
+    counts[c] = 0
+    arr int 16 next = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    i = 1
+    while [i lt 15] [
+        next[i add 1] = next[i] add counts[c add i]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt n] [
+        int k = lengths[from add i]
+        if [k gt 0] [
+            symbols[s add next[k]] = i
+            next[k] = next[k] add 1
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+fn symbol [int which] int [
+    int code = 0
+    int first = 0
+    int index = 0
+    int k = 1
+    while [k lt 16] [
+        code = code bor [bits 1]
+        int n = counts[which mul 16 add k]
+        if [code sub n lt first] [ = symbols[which mul 320 add index add [code sub first]] ]
+        index = index add n
+        first = [first add n] shl 1
+        code = code shl 1
+        k = k add 1
+    ]
+    wrong = true
+    = 0
+]
+
+arr int 19 order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+fn read_codes [] int [
+    int letters = [bits 5] add 257
+    int distances = [bits 5] add 1
+    int n = [bits 4] add 4
+    int i = 0
+    while [i lt 320] [
+        lengths[i] = 0
+        i = i add 1
+    ]
+    i = 0
+    while [i lt n] [
+        lengths[order[i]] = bits 3
+        i = i add 1
+    ]
+    build 0, 0, 19
+    int all = letters add distances
+    i = 0
+    while [i lt all and not wrong] [
+        int s = symbol 0
+        if [s lt 16] [
+            lengths[i] = s
+            i = i add 1
+        ] else [
+            int again = 0
+            int value = 0
+            if [s eq 16] [
+                if [i eq 0] [
+                    wrong = true
+                    = 0
+                ]
+                value = lengths[i sub 1]
+                again = [bits 2] add 3
+            ]
+            if [s eq 17] [ again = [bits 3] add 3 ]
+            if [s eq 18] [ again = [bits 7] add 11 ]
+            if [i add again gt all] [
+                wrong = true
+                = 0
+            ]
+            while [again gt 0] [
+                lengths[i] = value
+                i = i add 1
+                again = again sub 1
+            ]
+        ]
+    ]
+    # The second code is built first: the lengths of the first are still needed.
+    build 1, letters, distances
+    = build 0, 0, letters
+]
+fn fixed_codes [] int [
+    int i = 0
+    while [i lt 318] [
+        int k = 8
+        if [i ge 144] [ k = 9 ]
+        if [i ge 256] [ k = 7 ]
+        if [i ge 280] [ k = 8 ]
+        if [i ge 288] [ k = 5 ]
+        lengths[i] = k
+        i = i add 1
+    ]
+    build 0, 0, 288
+    = build 1, 288, 30
+]
+
+fn inflate [int from, int until, bytes to, int full] bool [
+    if [not counts] [
+        counts = sys.alloc 32
+        symbols = sys.alloc 640
+        lengths = sys.alloc 640
+    ]
+    bit_at = from
+    bit_end = until
+    held = 0
+    have = 0
+    wrong = false
+    int n = 0
+    bool last = false
+    while [not last and not wrong] [
+        last = [bits 1] eq 1
+        int kind = bits 2
+        if [kind eq 3] [ = false ]
+        if [kind eq 0] [
+            held = 0
+            have = 0
+            int long = two bit_at
+            bit_at = bit_at add 4
+            if [bit_at add long gt bit_end or n add long gt full] [ = false ]
+            while [long gt 0] [
+                bytes.set to, n, [byte bit_at]
+                n = n add 1
+                bit_at = bit_at add 1
+                long = long sub 1
+            ]
+        ] else [
+            if [kind eq 1] [ fixed_codes [] ] else [ read_codes [] ]
+            while [not wrong] [
+                int s = symbol 0
+                if [wrong or s eq 256] [ break ]
+                if [s lt 256] [
+                    if [n ge full] [ = false ]
+                    bytes.set to, n, s
+                    n = n add 1
+                ] else [
+                    int long = 0
+                    if [s lt 265] [ long = s sub 254 ]
+                    else [
+                        if [s eq 285] [ long = 258 ]
+                        else [
+                            if [s gt 285] [ = false ]
+                            int extra = [s sub 261] shr 2
+                            long = [[4 add [[s sub 265] band 3]] shl extra] add 3 add [bits extra]
+                        ]
+                    ]
+                    int d = symbol 1
+                    int back = d add 1
+                    if [d gt 29] [ = false ]
+                    if [d gt 3] [
+                        int extra = [d shr 1] sub 1
+                        back = [[2 add [d band 1]] shl extra] add 1 add [bits extra]
+                    ]
+                    if [wrong or back gt n or n add long gt full] [ = false ]
+                    while [long gt 0] [
+                        bytes.set to, n, [bytes.at to, [n sub back]]
+                        n = n add 1
+                        long = long sub 1
+                    ]
+                ]
+            ]
+        ]
+    ]
+    = not wrong and n eq full
+]

@@ -1,0 +1,117 @@
+use '../src/model.zn' as m
+use '../src/space.zn' as s
+use '../src/value.zn' as value
+int bad = 0
+int none = 0
+fn near [float a, float b] bool [
+    float d = a sub b
+    = d lt 0.001 and d gt [0.0 sub 0.001]
+]
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn lands [int l, float x, float y, float wx, float wy, str what] int [
+    bool ok = s.layer_matrix l, 0.0
+    s.map x, y
+    float gx = s.px
+    float gy = s.py
+    if [not ok or not near gx, wx or not near gy, wy] [
+        io.print 'FAIL [what]: [gx] [gy] not [wx] [wy]'
+        bad = bad add 1
+    ]
+    if [s.inverse []] [
+        s.unmap gx, gy
+        check [near s.px, x and near s.py, y and s.pw gt 0.0], what
+    ] else [ check false, what ]
+    = 0
+]
+fn give [int l, str key, float a, float b, float c] int [
+    m.set [m.prop l, none, key], 0.0, a, b, c, 0.0
+    = 0
+]
+fn main [] int [
+    m.init []
+    none = 0 sub 1
+    int c = m.new_comp 'Main', 1920, 1080, 30.0, 300
+    int a = m.new_layer c, m.l_solid, 'A', none
+    lands a, 10.0, 20.0, 10.0, 20.0, 'a new solid fills the picture'
+    give a, 'rotation', 90.0, 0.0, 0.0
+    # Clockwise: what was right of the middle is below it now.
+    lands a, 1060.0, 540.0, 960.0, 640.0, 'turned'
+    give a, 'scale', 200.0, 50.0, 100.0
+    lands a, 1060.0, 640.0, 910.0, 740.0, 'scaled, then turned'
+    give a, 'scale', 0.0, 100.0, 100.0
+    check [not s.layer_matrix a, 0.0], 'flat is not seen'
+    give a, 'scale', 100.0, 100.0, 100.0
+    give a, 'rotation', 0.0, 0.0, 0.0
+    int up = m.new_layer c, m.l_null, 'Up', none
+    give up, 'position', 100.0, 200.0, 0.0
+    give up, 'rotation', 90.0, 0.0, 0.0
+    give up, 'scale', 200.0, 200.0, 100.0
+    int kid = m.new_layer c, m.l_shape, 'Kid', none
+    m.layers[kid].parent = up
+    give kid, 'position', 10.0, 0.0, 0.0
+    # (15, 0) doubled is (30, 0), turned (0, 30).
+    lands kid, 5.0, 0.0, 100.0, 230.0, 'parent'
+    give up, 'opacity', 10.0, 0.0, 0.0
+    check [near [s.opacity kid, 0.0], 1.0], 'opacity stays with the parent'
+    # Three dimensions, seen from 1920 away.
+    int deep = m.new_layer c, m.l_shape, 'Deep', none
+    m.layers[deep].three = true
+    lands deep, 100.0, 50.0, 1060.0, 590.0, 'at depth 0 as flat'
+    give deep, 'position', 960.0, 540.0, 1920.0
+    lands deep, 100.0, 50.0, 1010.0, 565.0, 'twice as far is half as large'
+    check [near [s.depth deep, 0.0], 3840.0], 'depth'
+    give deep, 'position', 960.0, 540.0, 0.0
+    give deep, 'rotation_y', 60.0, 0.0, 0.0
+    # x = 100 cos 60 = 50, z = -100 sin 60 = -86.6025: nearer.
+    lands deep, 100.0, 0.0, [960.0 add 52.361805], 540.0, 'the right side comes nearer'
+    give deep, 'rotation_y', 90.0, 0.0, 0.0
+    check [not s.layer_matrix deep, 0.0], 'from its edge'
+    give deep, 'rotation_y', 0.0, 0.0, 0.0
+    give deep, 'orientation', 0.0, 60.0, 0.0
+    lands deep, 100.0, 0.0, [960.0 add 52.361805], 540.0, 'the orientation turns alike'
+    # First by the rotation, then by the orientation: (100, 0) goes down, then
+    # is turned over to the back, away from who looks.
+    give deep, 'orientation', 60.0, 0.0, 0.0
+    give deep, 'rotation', 90.0, 0.0, 0.0
+    lands deep, 100.0, 100.0, [960.0 sub [192000.0 div 2006.6025403784438]], [540.0 add [96000.0 div 2006.6025403784438]], 'and after the rotation'
+    give deep, 'rotation', 0.0, 0.0, 0.0
+    give deep, 'orientation', 0.0, 0.0, 0.0
+    give deep, 'position', 960.0, 540.0, [0.0 sub 2500.0]
+    check [not s.layer_matrix deep, 0.0], 'behind the camera'
+    give deep, 'position', 960.0, 540.0, 0.0
+    int cam = m.new_layer c, m.l_camera, 'Cam', none
+    lands deep, 100.0, 50.0, 1060.0, 590.0, 'a new camera changes nothing'
+    give cam, 'position', 1060.0, 540.0, [0.0 sub 1920.0]
+    lands deep, 0.0, 0.0, 860.0, 540.0, 'the camera goes right'
+    give cam, 'zoom', 3840.0, 0.0, 0.0
+    lands deep, 0.0, 0.0, 760.0, 540.0, 'zoom'
+    lands kid, 5.0, 0.0, 100.0, 230.0, 'flat layers do not care'
+    give cam, 'position', 960.0, 540.0, [0.0 sub 1920.0]
+    give cam, 'zoom', 1920.0, 0.0, 0.0
+    give cam, 'rotation', 90.0, 0.0, 0.0
+    lands deep, 100.0, 0.0, 960.0, 440.0, 'the camera turns, the picture turns back'
+    give cam, 'rotation', 0.0, 0.0, 0.0
+    # Partly behind the camera: the rest is cut off, not turned inside out.
+    give deep, 'rotation_x', 90.0, 0.0, 0.0
+    give deep, 'position', 960.0, 640.0, 0.0
+    check [s.layer_matrix deep, 0.0], 'a floor'
+    check [s.bounds [0.0 sub 100.0], [0.0 sub 4000.0], 100.0, 4000.0], 'its bounds'
+    check [near s.top_edge, [540.0 add [100.0 mul 1920.0 div 5920.0]] and s.bottom_edge gt 10000.0], 'far end near the horizon'
+    check [not s.quad deep, 0.0, [0.0 sub 100.0], [0.0 sub 4000.0], 100.0, 4000.0], 'no four corners'
+    check [s.quad a, 0.0, 0.0, 0.0, 10.0, 20.0], 'corners'
+    check [near s.qx[2], 10.0 and near s.qy[2], 20.0 and near s.qy[1], 0.0], 'corners in order'
+    check [s.visible kid, 0.0 and not s.visible kid, 300.0], 'time range'
+    m.layers[a].solo = true
+    check [not s.visible kid, 0.0 and s.visible a, 0.0 and s.visible cam, 0.0], 'solo'
+    check [s.blur_count c eq 1], 'no motion blur'
+    m.comps[c].blur = true
+    check [near [s.blur_time c, 10.0, 0, 2], 9.875 and near [s.blur_time c, 10.0, 1, 2], 10.125], 'the shutter is centered'
+    if [bad eq 0] [ io.print 'space ok' ]
+    = bad
+]

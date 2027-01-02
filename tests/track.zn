@@ -1,0 +1,352 @@
+# Track points from end to end: four marks move in a known way inside a
+# composition, the points follow them, and other layers use what was found.
+use '../src/catalog.zn' as cat
+use '../src/model.zn' as m
+use '../src/space.zn' as space
+use '../src/value.zn' as value
+use '../src/track.zn' as track
+use '../src/latch.zn' as latch
+link 'm'
+extern fn sin [float x] float
+extern fn sqrt [float x] float
+
+int bad = 0
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn no_one [] int [ = 0 sub 1 ]
+fn t_put [int l, str key, float a, float b, float c] int [ = m.set [m.prop l, [no_one []], key], 0.0, a, b, c, 1.0 ]
+fn t_key [int l, str key, float t, float a, float b, float c] int [
+    int p = m.prop l, [no_one []], key
+    m.add_key p, t
+    = m.set p, t, a, b, c, 1.0
+]
+
+int inner = 0
+int main_comp = 0
+int shot = 0
+arr int 4 mark = [0, 0, 0, 0]
+arr int 4 point = [0, 0, 0, 0]
+arr float 4 mark_x = [0.0, 100.0, 100.0, 0.0]
+arr float 4 mark_y = [0.0, 0.0, 80.0, 80.0]
+int frames = 24
+
+# 1 drifts, 2 also turns and grows, 3 shakes.
+fn t_scene [int kind] int [
+    m.clear []
+    inner = m.new_comp 'Shot', 400, 300, 24.0, 60
+    int ground = m.new_layer inner, m.l_solid, 'Ground', [no_one []]
+    t_put ground, 'width', 400.0, 0.0, 0.0
+    t_put ground, 'height', 300.0, 0.0, 0.0
+    t_put ground, 'color', 0.2, 0.3, 0.4
+    int rig = m.new_layer inner, m.l_null, 'Rig', [no_one []]
+    t_put rig, 'anchor', 0.0, 0.0, 0.0
+    int f = 0
+    while [f le frames] [
+        float x = 120.0 add [2.3 mul f]
+        float y = 90.0 add [0.9 mul f]
+        if [kind eq 3] [
+            x = 150.0 add [1.1 mul f] add [6.0 mul [sin [f mul 2.1]]]
+            y = 110.0 add [5.0 mul [sin [f mul 2.9]]]
+        ]
+        t_key rig, 'position', f, x, y, 0.0
+        if [kind eq 2] [
+            t_key rig, 'rotation', f, [1.2 mul f], 0.0, 0.0
+            t_key rig, 'scale', f, [100.0 add f], [100.0 add f], 100.0
+        ]
+        f = f add 1
+    ]
+    int i = 0
+    while [i lt 4] [
+        int l = m.new_layer inner, m.l_solid, 'Mark', [no_one []]
+        t_put l, 'width', 15.0, 0.0, 0.0
+        t_put l, 'height', 13.0, 0.0, 0.0
+        t_put l, 'anchor', 7.5, 6.5, 0.0
+        t_put l, 'position', mark_x[i], mark_y[i], 0.0
+        t_put l, 'color', 1.0, [0.9 sub [0.1 mul i]], 0.7
+        m.layers[l].parent = rig
+        mark[i] = l
+        i = i add 1
+    ]
+    main_comp = m.new_comp 'Main', 400, 300, 24.0, 60
+    shot = m.new_layer main_comp, m.l_comp, 'Shot', inner
+    = 0
+]
+# Where a mark is in the picture of the inner composition.
+float true_x = 0.0
+float true_y = 0.0
+fn t_true [int i, float f] int [
+    space.layer_matrix mark[i], f
+    space.map 7.5, 6.5
+    true_x = space.px
+    true_y = space.py
+    = 0
+]
+# The same seen from outside.
+fn t_seen [int i, float f] int [
+    t_true i, f
+    space.layer_matrix shot, f
+    space.map true_x, true_y
+    true_x = space.px
+    true_y = space.py
+    = 0
+]
+fn far [float x, float y] float [
+    x = x sub true_x
+    y = y sub true_y
+    = sqrt [[x mul x] add [y mul y]]
+]
+fn t_points [int count, float at_frame] int [
+    int i = 0
+    while [i lt count] [
+        point[i] = m.new_part shot, [cat.find_entry cat.in_effect, 'track_point']
+        t_true i, at_frame
+        m.set [m.prop shot, point[i], 'point'], 0.0, true_x, true_y, 0.0, 0.0
+        m.set [m.prop shot, point[i], 'wide'], 0.0, 34.0, 0.0, 0.0, 0.0
+        m.set [m.prop shot, point[i], 'reach'], 0.0, 14.0, 0.0, 0.0, 0.0
+        i = i add 1
+    ]
+    = 0
+]
+fn t_say [str what, float worst, float most] int [
+    if [worst gt most] [
+        int w = [worst mul 1000.0] as int
+        io.print 'FAIL [what]: off by [w] thousandths of a pixel'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn t_run [int from, int way, int count] int [
+    if [not [track.start shot, from, way, count, false]] [
+        io.print track.problem
+        bad = bad add 1
+        = 0
+    ]
+    = track.finish []
+]
+fn t_points_right [str what, int count, int from, int to, float most] int [
+    float worst = 0.0
+    int f = from
+    while [f le to] [
+        int i = 0
+        while [i lt count] [
+            t_true i, f
+            value.at [m.prop shot, point[i], 'point'], f
+            float off = far value.r0, value.r1
+            if [off gt worst] [ worst = off ]
+            i = i add 1
+        ]
+        f = f add 1
+    ]
+    = t_say what, worst, most
+]
+
+fn tracking [] int [
+    t_scene 1
+    t_points 1, 0
+    t_run 0, 1, frames
+    int p = m.prop shot, point[0], 'point'
+    check [m.props[p].count eq frames add 1], 'a keyframe on every frame'
+    check [track.ends[0] eq track.fine], 'ends well'
+    t_points_right 'forwards', 1, 0, frames, 0.12
+    # Once more over it leaves no old keyframes.
+    t_run 0, 1, frames
+    check [m.props[p].count eq frames add 1], 'the same keyframes'
+
+    t_scene 2
+    t_points 4, 12
+    t_run 12, 1, 12
+    t_run 12, [0 sub 1], 0
+    t_points_right 'both ways', 4, 0, frames, 0.15
+    value.at [m.prop shot, point[2], 'match'], 20.0
+    check [value.r0 gt 80.0], 'match'
+
+    # One frame at a time.
+    t_scene 1
+    t_points 1, 0
+    t_run 0, 1, 1
+    t_run 1, 1, 1
+    check [m.props[m.prop shot, point[0], 'point'].count eq 3], 'single frames'
+
+    # Something in front for a while.
+    int cover = m.new_layer inner, m.l_solid, 'Cover', [no_one []]
+    t_put cover, 'width', 400.0, 0.0, 0.0
+    t_put cover, 'height', 300.0, 0.0, 0.0
+    t_put cover, 'color', 0.0, 0.0, 0.0
+    m.layers[cover].first = 8
+    m.layers[cover].last = 12
+    t_run 0, 1, frames
+    check [track.ends[0] eq track.lost and track.end_frames[0] eq 7], 'lost behind it'
+    m.set [m.prop shot, point[0], 'lost'], 0.0, 1.0, 0.0, 0.0, 0.0
+    t_run 0, 1, frames
+    check [track.ends[0] eq track.fine], 'looked further'
+    t_points_right 'bridged', 1, 0, frames, 0.15
+
+    # Nothing there, and a point that leaves.
+    t_scene 1
+    t_points 1, 0
+    m.set [m.prop shot, point[0], 'point'], 0.0, 300.0, 250.0, 0.0, 0.0
+    t_run 0, 1, 5
+    check [track.ends[0] eq track.flat], 'nothing to follow'
+    t_key mark[0], 'position', 0.0, 0.0, 0.0, 0.0
+    t_key mark[0], 'position', 20.0, 0.0, [0.0 sub 160.0], 0.0
+    t_points 1, 0
+    m.parts[point[0]].picked = true
+    track.start shot, 0, 1, 0, true
+    check [track.point_count eq 1], 'only the selected one'
+    track.finish []
+    check [track.ends[0] ne track.fine], 'left the picture'
+    check [track.end_frames[0] gt 8 and track.end_frames[0] lt 14], 'where it left'
+    = 0
+]
+
+fn using [] int [
+    # The shot is turned, smaller, and has a parent. So has the follower.
+    t_scene 2
+    int up = m.new_layer main_comp, m.l_null, 'Up', [no_one []]
+    t_put up, 'position', 30.0, 12.0, 0.0
+    t_put up, 'rotation', 20.0, 0.0, 0.0
+    t_put up, 'scale', 150.0, 120.0, 100.0
+    t_put shot, 'scale', 80.0, 80.0, 100.0
+    t_put shot, 'rotation', 9.0, 0.0, 0.0
+    t_points 4, 0
+    t_run 0, 1, frames
+    int tag = m.new_layer main_comp, m.l_solid, 'Tag', [no_one []]
+    m.layers[tag].parent = up
+    t_put tag, 'width', 20.0, 0.0, 0.0
+    t_put tag, 'height', 20.0, 0.0, 0.0
+    t_put tag, 'anchor', 10.0, 10.0, 0.0
+    # On the third mark at frame 6.
+    t_seen 2, 6.0
+    space.parent_matrix tag, 6.0
+    space.inverse []
+    space.unmap true_x, true_y
+    t_put tag, 'position', space.px, space.py, 0.0
+    check [latch.attach shot, tag, 6, true, true, false, false], 'attaches'
+    float worst = 0.0
+    int f = 0
+    while [f le frames] [
+        t_seen 2, f
+        space.layer_matrix tag, f
+        space.map 10.0, 10.0
+        float off = far space.px, space.py
+        if [off gt worst] [ worst = off ]
+        f = f add 1
+    ]
+    t_say 'goes along', worst, 0.2
+    value.at [m.prop tag, [no_one []], 'rotation'], 24.0
+    check [value.r0 gt 21.0 and value.r0 lt 22.2], 'turns along'
+    value.at [m.prop tag, [no_one []], 'scale'], 24.0
+    check [value.r0 gt 116.0 and value.r0 lt 118.0], 'grows along'
+    check [not [latch.attach shot, shot, 0, true, true, false, false]], 'not itself'
+
+    # Pinned between all four.
+    int card = m.new_layer main_comp, m.l_solid, 'Card', [no_one []]
+    if [not [latch.pin shot, card, 0, false]] [ = check false, latch.problem ]
+    int part = m.layers[card].part[0]
+    worst = 0.0
+    f = 0
+    while [f le frames] [
+        int i = 0
+        while [i lt 4] [
+            t_seen i, f
+            str key = 'top_left'
+            if [i eq 1] [ key = 'top_right' ]
+            if [i eq 2] [ key = 'bottom_right' ]
+            if [i eq 3] [ key = 'bottom_left' ]
+            value.at [m.prop card, part, key], f
+            float x = value.r0
+            float y = value.r1
+            space.layer_matrix card, f
+            space.map x, y
+            float off = far space.px, space.py
+            if [off gt worst] [ worst = off ]
+            i = i add 1
+        ]
+        f = f add 1
+    ]
+    t_say 'corners', worst, 0.2
+
+    # Held still: the marks stay where they are at frame 10.
+    arr float 4 x0 = [0.0, 0.0, 0.0, 0.0]
+    arr float 4 y0 = [0.0, 0.0, 0.0, 0.0]
+    int i = 0
+    while [i lt 4] [
+        t_seen i, 10.0
+        x0[i] = true_x
+        y0[i] = true_y
+        i = i add 1
+    ]
+    check [latch.steady shot, 10, true, true, 0.0, false, false], 'holds'
+    worst = 0.0
+    f = 0
+    while [f le frames] [
+        i = 0
+        while [i lt 4] [
+            t_seen i, f
+            float off = far x0[i], y0[i]
+            if [off gt worst] [ worst = off ]
+            i = i add 1
+        ]
+        f = f add 1
+    ]
+    t_say 'held still', worst, 0.2
+
+    # Only the shaking goes, and the edges do not show.
+    t_scene 3
+    t_points 2, 0
+    t_run 0, 1, frames
+    float before = t_shaking []
+    check [latch.steady shot, 0, true, true, 0.5, true, false], 'calms'
+    float after = t_shaking []
+    check [after lt before mul 0.08], 'calmer'
+    t_seen 0, 0.0
+    float x = true_x
+    t_seen 0, 24.0
+    check [true_x sub x gt 15.0], 'still on its way'
+    check [latch.zoomed gt 101.0 and latch.zoomed lt 112.0], 'grew a little'
+    f = 0
+    bool open = false
+    while [f le frames] [
+        space.layer_matrix shot, f
+        space.inverse []
+        i = 0
+        while [i lt 4] [
+            space.unmap [400.0 mul [i mod 2]], [300.0 mul [i div 2]]
+            if [space.px lt 0.0 sub 0.01 or space.py lt 0.0 sub 0.01 or space.px gt 400.01 or space.py gt 300.01] [ open = true ]
+            i = i add 1
+        ]
+        f = f add 1
+    ]
+    check [not open], 'no open edge'
+    = 0
+]
+# How much the first mark changes its speed.
+fn t_shaking [] float [
+    float all = 0.0
+    int f = 1
+    while [f lt frames] [
+        t_seen 0, [f sub 1]
+        float x = true_x
+        float y = true_y
+        t_seen 0, [f add 1]
+        x = [x add true_x] div 2.0
+        y = [y add true_y] div 2.0
+        t_seen 0, f
+        all = all add [far x, y]
+        f = f add 1
+    ]
+    = all
+]
+
+fn main [] int [
+    m.init []
+    tracking []
+    using []
+    if [bad eq 0] [ io.print 'track ok' ]
+    = bad
+]

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Galva
+GenericName=Motion graphics editor
+Comment=Animate shapes, text, pictures and video
+Exec=galva %f
+Icon=galva
+Terminal=false
+Categories=AudioVideo;Video;Graphics;
+MimeType=application/x-galva;
+Keywords=animation;motion;compositing;effects;keyframes;video;
+StartupNotify=true

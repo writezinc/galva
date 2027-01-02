@@ -1,0 +1,1242 @@
+# Frames made by worker processes and kept in shared memory.
+#
+# `start` forks a keeper before the window opens. The keeper forks the workers
+# and replaces those that die. The editor writes the project as text into
+# shared memory and puts jobs on a table; workers take the first one in order,
+# load the text it belongs to, and draw straight into the memory the editor
+# gave the frame. Only the editor decides what is kept. A frame that is done is
+# packed, see squeeze.zn, and opened again when it is shown.
+#
+# A frame is known by its signature, so it stays good through undo and through
+# changes that do not touch it. With no workers `pump` draws by itself.
+use './model.zn' as m
+use './value.zn' as value
+use './media.zn' as media
+use './render.zn' as render
+use './rects.zn' as rects
+use './shared.zn' as sh
+use './shelf.zn' as shelf
+use './squeeze.zn' as squeeze
+use './pix.zn' as pix
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+
+# The size of the picture that `frame` or `nearest` returned last.
+pub int frame_w = 0
+pub int frame_h = 0
+# A number that no other frame has, to see whether it is another picture.
+pub int frame_mark = 0
+pub int workers = 0
+# Milliseconds the last frames took, all workers together.
+pub int cost = 10
+# No frames are made ahead while this is on.
+pub bool quiet = false
+# Transparent background, for exports with alpha.
+pub bool alpha = false
+# Only these frames, once, instead of the work area. Used by exports.
+pub int only_first = 0
+pub int only_last = 0
+# After this many milliseconds without a sign of life a worker is replaced.
+pub int patience = 20000
+
+# Shared words: two bells, the numbers of the texts, the workers, the jobs.
+ptr int page = null
+int page_words = 4096
+int at_jobs_bell = 16
+int at_done_bell = 32
+int at_serial = 48
+int at_worker = 64
+int at_job = 2048
+
+int w_pid = 0
+int w_births = 1
+int w_beat = 2
+int w_stop = 3
+fn worker_word [int k, int what] int [ = at_worker add [k mul 16] add what ]
+
+int job_count = 64
+int j_stage = 0
+int j_order = 1
+int j_serial = 2
+int j_comp = 3
+int j_frame = 4
+int j_div = 5
+int j_alpha = 6
+int j_top = 7
+int j_bottom = 8
+int j_seg = 9
+int j_offset = 10
+int j_entry = 11
+int j_worker = 12
+int j_birth = 13
+int j_took = 14
+# Asks the worker to pack the frame; then the words it has become, or 0.
+int j_pack = 15
+fn job_word [int j, int what] int [ = at_job add [j mul 16] add what ]
+fn job_stage [int j] int [ = sh.load [sh.at page, [job_word j, j_stage]] ]
+fn set_stage [int j, int to] int [ = sh.store [sh.at page, [job_word j, j_stage]], to ]
+
+# Stages of a job.
+int unused = 0
+int waiting = 1
+int taken = 2
+int good = 3
+int bad = 4
+int dropped = 5
+
+# The last four texts. Each is a length in two words and then the bytes.
+int text_words = 16777216
+struct Block [
+    ptr int d
+]
+ptr Block sheets = null
+int serial = 0
+int sent = 0
+
+# The picture memory: segments of a gigabyte, handed out in units of 16 KB.
+# There are four times as many as may be in use, so there is always a place for
+# a whole frame between the small packed ones.
+ptr Block segments = null
+int unit = 4096
+int seg_units = 65536
+int unit_count = 0
+int unit_most = 0
+int units_used = 0
+# 0 for a unit nobody uses, 1 for one that is used, 2 for one that was used and
+# may still cost memory.
+ptr int owner = null
+# No unit before this one is free.
+int lowest = 0
+int warm = 0
+int warm_most = 4096
+
+# Stages of an entry.
+int making = 1
+int ready = 2
+int broken = 3
+
+struct Entry [
+    int stage
+    int sig0
+    int sig1
+    int w
+    int h
+    int div
+    bool alpha
+    int comp
+    int frame
+    int first_unit
+    int units
+    # The words of a packed frame, 0 for one that is as it was drawn. `stiff`
+    # when packing did not help.
+    int packed
+    bool stiff
+    int mark
+    int next
+    # When it was last shown, and when it was finished.
+    int seen
+    int born
+    # Jobs that are still out, the time they took, and how they went.
+    int parts
+    int spent
+    bool retried
+    bool torn
+    bool failed
+    # Somebody is waiting for this one.
+    bool looked
+    # Its place in the current plan.
+    int plan
+    int near
+]
+ptr Entry entries = null
+int entry_most = 16384
+int entry_count = 0
+ptr int buckets = null
+int bucket_count = 8192
+int tick = 0
+int plan = 0
+int shown = 0
+
+# What is being looked at.
+int v_comp = 0
+# The size of what is on show: one of so many pixels each way.
+pub int v_div = 1
+int v_frame = 0
+bool v_playing = false
+int v_time = 0
+bool moved = false
+
+# For every frame of that composition: its signature and entry. -2 means the
+# signature is not known yet, -1 that there is no entry.
+ptr int slots = null
+ptr int s0 = null
+ptr int s1 = null
+int slot_room = 0
+int slot_count = 0
+int unsigned = 0
+int files_stamp = 0
+int files_time = 0
+int told = 0
+
+int keeper = 0
+ptr int beats = null
+ptr int beat_times = null
+
+fn none [] int [ = 0 sub 1 ]
+
+# Workers.
+
+int loaded = 0
+bytes own_text = null
+int own_room = 0
+
+# Loads the text with this number, unless it has been replaced already.
+fn load_text [int wanted] bool [
+    if [loaded eq wanted] [ = true ]
+    ptr int mark = sh.at page, [at_serial add [wanted mod 4]]
+    if [[sh.load mark] ne wanted] [ = false ]
+    ptr int from = sheets[wanted mod 4].d
+    int n = from[0]
+    if [n add 1 gt own_room] [
+        if [own_text] [ bytes.free own_text ]
+        own_room = n mul 3 div 2 add 4096
+        own_text = bytes.alloc own_room
+    ]
+    memcpy [[bytes.ptr own_text] as ptr int], [sh.at from, 2], n
+    if [[sh.load mark] ne wanted] [ = false ]
+    loaded = 0
+    if [not [m.load_bytes own_text, n]] [ = false ]
+    loaded = wanted
+    = true
+]
+
+fn draw [int j] bool [
+    int comp = page[job_word j, j_comp]
+    int div = page[job_word j, j_div]
+    if [comp lt 0 or comp ge m.comp_count] [ = false ]
+    if [not m.comps[comp].used] [ = false ]
+    int seg = page[job_word j, j_seg]
+    ptr int out = sh.at segments[seg].d, page[job_word j, j_offset]
+    render.keep_alpha = page[job_word j, j_alpha] ne 0
+    float t = page[job_word j, j_frame]
+    int top = page[job_word j, j_top]
+    int bottom = page[job_word j, j_bottom]
+    int wide = render.size_w comp, div
+    bool ok = render.frame comp, t, div, out, 0, top, wide, bottom
+    media.tidy []
+    = ok
+]
+
+# The waiting job that comes first, now taken by us, or -1.
+fn claim [] int [
+    while [true] [
+        int best = none []
+        int order = 0
+        int j = 0
+        while [j lt job_count] [
+            if [[job_stage j] eq waiting] [
+                int o = page[job_word j, j_order]
+                if [best lt 0 or o lt order] [
+                    best = j
+                    order = o
+                ]
+            ]
+            j = j add 1
+        ]
+        if [best lt 0] [ = best ]
+        if [sh.swap [sh.at page, [job_word best, j_stage]], waiting, taken] [ = best ]
+    ]
+    = none []
+]
+
+# Packs the frame of a job where it lies. Returns the words it takes now, or -1
+# when it is better left as it is.
+fn pack_job [int j] int [
+    int comp = page[job_word j, j_comp]
+    int w = render.size_w comp, page[job_word j, j_div]
+    int n = w mul page[job_word j, j_bottom]
+    ptr int at = sh.at segments[page[job_word j, j_seg]].d, page[job_word j, j_offset]
+    int room = n div 4 mul 3
+    int img = pix.take_raw 0, 0, [room div 4 add 1], 1
+    if [img lt 0] [ = none [] ]
+    int words = squeeze.pack at, w, n, pix.imgs[img].d, room
+    if [words gt 0] [ memcpy at, pix.imgs[img].d, [words mul 4] ]
+    pix.drop img
+    if [words eq 0] [ = none [] ]
+    = words
+]
+
+fn work [int k] int [
+    ptr int halt = sh.at page, [worker_word k, w_stop]
+    media.halt = halt
+    media.heart = sh.at page, [worker_word k, w_beat]
+    media.patient = true
+    sh.calm_down 5
+    render.keeps = true
+    sh.be_thrifty []
+    shelf.enter k
+    loaded = 0
+    int rested = 0
+    while [true] [
+        int j = claim []
+        while [j ge 0] [
+            sh.store halt, 0
+            sh.bump media.heart, 1
+            page[job_word j, j_birth] = page[worker_word k, w_births]
+            sh.store [sh.at page, [job_word j, j_worker]], k
+            int t = sh.now []
+            int result = dropped
+            if [load_text page[job_word j, j_serial]] [
+                result = bad
+                if [draw j] [ result = good ]
+                if [[sh.load halt] ne 0] [ result = dropped ]
+                if [result eq good and page[job_word j, j_pack] eq 1] [ page[job_word j, j_pack] = pack_job j ]
+                else [ page[job_word j, j_pack] = 0 ]
+            ]
+            page[job_word j, j_took] = [sh.now []] sub t
+            set_stage j, result
+            sh.ring [sh.at page, at_done_bell]
+            j = claim []
+        ]
+        # With nothing to do, memory goes back: first what is only kept to be
+        # quick, and after a minute the finished pictures of layers too.
+        int ms = 60000
+        if [rested eq 0] [ ms = 1500 ]
+        if [media.tidy []] [ ms = 100 ]
+        if [[sh.listen [sh.at page, at_jobs_bell], ms]] [ rested = 0 ]
+        else [
+            if [ms ge 1500] [
+                rested = rested add 1
+                if [rested eq 1] [
+                    render.forget []
+                    media.put_away []
+                    shelf.rest []
+                    sh.shake_out []
+                ]
+                if [rested eq 2] [ shelf.clear [] ]
+            ]
+        ]
+    ]
+    = 0
+]
+
+# Keeps every worker alive. Runs in its own process and never returns.
+fn keep_workers [] int [
+    ptr int pids = sys.alloc workers
+    int k = 0
+    while [k lt workers] [
+        pids[k] = 0
+        k = k add 1
+    ]
+    while [true] [
+        k = 0
+        while [k lt workers] [
+            if [pids[k] le 0] [
+                sh.bump [sh.at page, [worker_word k, w_births]], 1
+                int pid = sh.split []
+                if [pid eq 0] [
+                    work k
+                    sh.leave 0
+                ]
+                pids[k] = pid
+                sh.store [sh.at page, [worker_word k, w_pid]], pid
+            ]
+            k = k add 1
+        ]
+        int gone = sh.any_ended []
+        if [gone lt 0] [ sh.rest 200000 ]
+        k = 0
+        while [k lt workers] [
+            if [pids[k] eq gone] [ pids[k] = 0 ]
+            k = k add 1
+        ]
+        if [[sh.load page] ne 0] [
+            # Word 0 says that this is the end.
+            k = 0
+            while [k lt workers] [
+                sh.stop pids[k]
+                k = k add 1
+            ]
+            sh.leave 0
+        ]
+        # A worker that dies at once must not keep the machine busy.
+        sh.rest 20000
+    ]
+    = 0
+]
+
+fn start_keeper [] bool [
+    keeper = sh.split []
+    if [keeper eq 0] [
+        keep_workers []
+        sh.leave 0
+    ]
+    = keeper gt 0
+]
+
+fn filled [int n, int with] ptr int [
+    ptr int d = sys.alloc n
+    int i = 0
+    while [i lt n] [
+        d[i] = with
+        i = i add 1
+    ]
+    = d
+]
+
+# Shared memory for the pictures, and `count` workers. Call it before the
+# window opens, after the model, the type and the renderer are set up. With no
+# workers this process draws. False when there is not enough memory.
+pub fn start [int count, int megabytes] bool [
+    count = m.high 0, [m.low 64, count]
+    megabytes = m.high 64, [m.low 65536, megabytes]
+    workers = 0
+    unit_most = megabytes mul 64
+    unit_count = unit_most mul 4
+    if [unit_count gt 1048576] [ unit_count = m.high 1048576, unit_most ]
+    units_used = 0
+    lowest = 0
+    warm = 0
+    page = sh.memory page_words
+    if [not page] [ = false ]
+    int n = [unit_count add seg_units sub 1] div seg_units
+    segments = sys.alloc n
+    int i = 0
+    int left = unit_count
+    while [i lt n] [
+        segments[i].d = sh.memory [[m.low left, seg_units] mul unit]
+        if [not segments[i].d] [
+            page = null
+            = false
+        ]
+        left = left sub seg_units
+        i = i add 1
+    ]
+    sheets = sys.alloc 4
+    i = 0
+    while [i lt 4 and count gt 0] [
+        sheets[i].d = sh.memory text_words
+        if [not sheets[i].d] [ count = 0 ]
+        i = i add 1
+    ]
+    owner = filled unit_count, 0
+    entries = sys.alloc entry_most
+    buckets = filled bucket_count, [none []]
+    beats = filled 64, 0
+    beat_times = filled 64, 0
+    entry_count = 0
+    open_mark = 0
+    side_mark = 0
+    serial = 0
+    sent = 0
+    shown = none []
+    v_comp = none []
+    slot_count = 0
+    unsigned = 0
+    sh.bell [sh.at page, at_jobs_bell]
+    sh.bell [sh.at page, at_done_bell]
+    keeper = 0
+    workers = count
+    if [count eq 0] [ = true ]
+    shelf.open [render.shelf_size []]
+    media.patient = false
+    = start_keeper []
+]
+
+# Ends the workers.
+pub fn stop [] int [
+    if [keeper gt 0] [
+        sh.store page, 1
+        sh.hit [worker_pid 0]
+        int naps = 0
+        while [naps lt 300] [
+            if [sh.ended keeper] [ break ]
+            sh.rest 1000
+            naps = naps add 1
+        ]
+        if [naps eq 300] [ sh.stop keeper ]
+    ]
+    keeper = 0
+    workers = 0
+    = 0
+]
+
+# Entries and their memory.
+
+fn bucket_of [int a, int b] int [ = [a bxor [b mul 16777619]] band [bucket_count sub 1] ]
+
+fn find [int a, int b, int w, int h] int [
+    int e = buckets[bucket_of a, b]
+    while [e ge 0] [
+        if [entries[e].sig0 eq a and entries[e].sig1 eq b and entries[e].w eq w and entries[e].h eq h] [
+            if [entries[e].div eq v_div and entries[e].alpha eq alpha and entries[e].comp eq v_comp] [ = e ]
+        ]
+        e = entries[e].next
+    ]
+    = e
+]
+
+fn let_go [int e] int [
+    if [entries[e].stage eq 0] [ = 0 ]
+    int b = bucket_of entries[e].sig0, entries[e].sig1
+    if [buckets[b] eq e] [ buckets[b] = entries[e].next ]
+    else [
+        int x = buckets[b]
+        while [x ge 0] [
+            if [entries[x].next eq e] [
+                entries[x].next = entries[e].next
+                break
+            ]
+            x = entries[x].next
+        ]
+    ]
+    free_units entries[e].first_unit, entries[e].units
+    entries[e].stage = 0
+    if [shown eq e] [ shown = none [] ]
+    int i = 0
+    while [i lt slot_count] [
+        if [slots[i] eq e] [ slots[i] = none [] ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# The first of `n` empty units in a row inside one segment, or -1. The lowest
+# place is taken, so everything stays close together.
+fn room_for [int n] int [
+    while [lowest lt unit_count and owner[lowest] eq 1] [ lowest = lowest add 1 ]
+    int i = lowest
+    int run = 0
+    while [i lt unit_count] [
+        if [[i mod seg_units] eq 0] [ run = 0 ]
+        if [owner[i] ne 1] [ run = run add 1 ]
+        else [ run = 0 ]
+        if [run eq n] [ = i sub n add 1 ]
+        i = i add 1
+    ]
+    = none []
+]
+
+fn use_units [int first, int n] int [
+    int i = first
+    while [i lt first add n] [
+        if [owner[i] eq 2] [ warm = warm sub 1 ]
+        owner[i] = 1
+        i = i add 1
+    ]
+    units_used = units_used add n
+    = first
+]
+fn free_units [int first, int n] int [
+    int i = first
+    while [i lt first add n] [
+        owner[i] = 2
+        i = i add 1
+    ]
+    units_used = units_used sub n
+    warm = warm add n
+    if [first lt lowest] [ lowest = first ]
+    if [warm gt warm_most] [ cool_down [] ]
+    = 0
+]
+# Gives the memory of units that are not used back to the computer.
+fn cool_down [] int [
+    int i = 0
+    while [i lt unit_count and warm gt 0] [
+        if [owner[i] ne 2] [
+            i = i add 1
+            continue
+        ]
+        int from = i
+        int stop = m.low unit_count, [[i div seg_units add 1] mul seg_units]
+        while [i lt stop and owner[i] eq 2] [
+            owner[i] = 0
+            i = i add 1
+        ]
+        warm = warm sub [i sub from]
+        sh.give_back [memory_of from], [[i sub from] mul unit]
+    ]
+    warm = 0
+    = 0
+]
+fn memory_of [int place] ptr int [ = sh.at segments[place div seg_units].d, [[place mod seg_units] mul unit] ]
+
+# Moves a packed frame close to the others and frees what it does not need any
+# more.
+fn settle_down [int e, int words] int [
+    int n = [words add unit sub 1] div unit
+    int old = entries[e].first_unit
+    int had = entries[e].units
+    entries[e].packed = words
+    entries[e].units = n
+    int place = room_for n
+    if [place ge 0 and place lt old] [
+        memcpy [memory_of place], [memory_of old], [words mul 4]
+        use_units place, n
+        entries[e].first_unit = place
+        free_units old, had
+    ] else [ free_units [old add n], [had sub n] ]
+    = 0
+]
+
+# Packs one frame that was drawn in parts, when there is time. True when it did
+# something.
+ptr int bench = null
+int bench_room = 0
+fn pack_one [] bool [
+    int e = 0
+    while [e lt entry_count] [
+        if [entries[e].stage eq ready and entries[e].packed eq 0 and not entries[e].stiff and e ne shown] [
+            int n = entries[e].w mul entries[e].h
+            if [bench_room lt n] [
+                if [bench] [ sys.free bench ]
+                bench = sys.alloc n
+                bench_room = n
+            ]
+            int words = squeeze.pack [memory_of entries[e].first_unit], entries[e].w, n, bench, [n div 4 mul 3]
+            if [words gt 0] [
+                memcpy [memory_of entries[e].first_unit], bench, [words mul 4]
+                settle_down e, words
+            ] else [ entries[e].stiff = true ]
+            = true
+        ]
+        e = e add 1
+    ]
+    if [bench] [ sys.free bench ]
+    bench = null
+    bench_room = 0
+    = false
+]
+
+# The entry that can go to make room for something `near` frames away: first
+# what belongs to no frame of the plan, longest unseen, then what is farther.
+fn victim [int near] int [
+    int old = none []
+    int far = none []
+    int e = 0
+    while [e lt entry_count] [
+        if [entries[e].stage ge ready and e ne shown] [
+            if [entries[e].plan ne plan] [
+                if [old lt 0] [ old = e ]
+                else [ if [entries[e].seen lt entries[old].seen] [ old = e ] ]
+            ] else [
+                if [entries[e].near gt near] [
+                    if [far lt 0] [ far = e ]
+                    else [ if [entries[e].near gt entries[far].near] [ far = e ] ]
+                ]
+            ]
+        ]
+        e = e add 1
+    ]
+    if [old ge 0] [ = old ]
+    = far
+]
+
+# A new entry with memory for a frame of the plan, or -1 when nothing may go.
+fn new_entry [int f, int near] int [
+    int w = render.size_w v_comp, v_div
+    int h = render.size_h v_comp, v_div
+    int units = [w mul h add unit sub 1] div unit
+    if [units gt seg_units or units gt unit_most] [ = none [] ]
+    warm_most = m.high 1024, [units mul [workers add 2]]
+    int place = none []
+    if [units_used add units le unit_most] [ place = room_for units ]
+    while [place lt 0] [
+        int out = victim near
+        if [out lt 0] [ = out ]
+        let_go out
+        if [units_used add units le unit_most] [ place = room_for units ]
+    ]
+    int e = 0
+    while [e lt entry_count] [
+        if [entries[e].stage eq 0] [ break ]
+        e = e add 1
+    ]
+    if [e eq entry_most] [
+        e = victim near
+        if [e lt 0] [ = e ]
+        let_go e
+    ]
+    if [e eq entry_count] [ entry_count = entry_count add 1 ]
+    int b = bucket_of s0[f], s1[f]
+    entries[e] = Entry [making, s0[f], s1[f], w, h, v_div, alpha, v_comp, f, place, units, 0, false, marks, buckets[b], tick, 0, 0, 0, false, false, false, false, plan, near]
+    marks = marks add 1
+    buckets[b] = e
+    use_units place, units
+    slots[f] = e
+    = e
+]
+
+# Signatures.
+
+fn sign [int f] int [
+    if [slots[f] ne [0 sub 2]] [ = 0 ]
+    value.signature v_comp, f
+    # Boxes that expressions ask for may have to be measured first.
+    int round = 0
+    while [round lt 12 and rects.settle []] [
+        value.signature v_comp, f
+        round = round add 1
+    ]
+    s0[f] = value.sig0 bxor files_stamp
+    s1[f] = value.sig1
+    slots[f] = find s0[f], s1[f], [render.size_w v_comp, v_div], [render.size_h v_comp, v_div]
+    unsigned = unsigned sub 1
+    = 0
+]
+
+fn sign_all_again [] int [
+    int n = 0
+    if [v_comp ge 0 and v_comp lt m.comp_count] [
+        if [m.comps[v_comp].used] [ n = m.high 1, m.comps[v_comp].frames ]
+    ]
+    if [n eq 0] [ v_comp = none [] ]
+    if [n gt slot_room] [
+        slot_room = n mul 3 div 2 add 512
+        if [slots] [
+            sys.free slots
+            sys.free s0
+            sys.free s1
+        ]
+        slots = sys.alloc slot_room
+        s0 = sys.alloc slot_room
+        s1 = sys.alloc slot_room
+    ]
+    int i = 0
+    while [i lt n] [
+        slots[i] = 0 sub 2
+        i = i add 1
+    ]
+    slot_count = n
+    unsigned = n
+    v_frame = m.high 0, [m.low v_frame, [n sub 1]]
+    moved = true
+    = 0
+]
+
+# The plan: which frame comes at place k, or -1 behind the last.
+int plan_from = 0
+int plan_to = 0
+bool plan_wraps = false
+fn range [] int [
+    plan_wraps = only_last le only_first
+    plan_from = m.comps[v_comp].work_first
+    plan_to = m.comps[v_comp].work_last
+    if [not plan_wraps] [
+        plan_from = only_first
+        plan_to = only_last
+    ]
+    plan_from = m.high plan_from, 0
+    plan_to = m.low plan_to, slot_count
+    = 0
+]
+fn planned [int k] int [
+    if [k eq 0] [ = v_frame ]
+    if [plan_to le plan_from] [ = none [] ]
+    if [v_frame ge plan_from and v_frame lt plan_to] [
+        int f = v_frame add k
+        if [f lt plan_to] [ = f ]
+        if [not plan_wraps] [ = none [] ]
+        f = f sub [plan_to sub plan_from]
+        if [f ge v_frame] [ = none [] ]
+        = f
+    ]
+    int g = plan_from add k sub 1
+    if [g ge plan_to] [ = none [] ]
+    = g
+]
+
+# Jobs.
+
+fn put_job [int e, int order, int top, int bottom] bool [
+    int j = 0
+    while [j lt job_count] [
+        if [[job_stage j] eq unused] [ break ]
+        j = j add 1
+    ]
+    if [j eq job_count] [ = false ]
+    page[job_word j, j_order] = order
+    page[job_word j, j_serial] = serial
+    page[job_word j, j_comp] = entries[e].comp
+    page[job_word j, j_frame] = entries[e].frame
+    page[job_word j, j_div] = entries[e].div
+    page[job_word j, j_alpha] = 0
+    if [entries[e].alpha] [ page[job_word j, j_alpha] = 1 ]
+    page[job_word j, j_top] = top
+    page[job_word j, j_bottom] = bottom
+    page[job_word j, j_seg] = entries[e].first_unit div seg_units
+    page[job_word j, j_offset] = [entries[e].first_unit mod seg_units] mul unit
+    page[job_word j, j_entry] = e
+    page[job_word j, j_worker] = none []
+    page[job_word j, j_pack] = 0
+    # An export looks at every frame once, so it is not worth it there.
+    if [plan_wraps and workers gt 0 and top eq 0 and bottom eq entries[e].h] [ page[job_word j, j_pack] = 1 ]
+    entries[e].parts = entries[e].parts add 1
+    set_stage j, waiting
+    if [workers gt 0] [ sh.ring [sh.at page, at_jobs_bell] ]
+    = true
+]
+
+fn jobs_out [] int [
+    int n = 0
+    int j = 0
+    while [j lt job_count] [
+        if [[job_stage j] ne unused] [ n = n add 1 ]
+        j = j add 1
+    ]
+    = n
+]
+
+fn begun [int e] bool [
+    int j = 0
+    while [j lt job_count] [
+        if [page[job_word j, j_entry] eq e and [job_stage j] gt waiting] [ = true ]
+        j = j add 1
+    ]
+    = false
+]
+
+# Takes back every job that nobody has begun. A frame somebody waits for is
+# finished once a part of it was begun, so there is something to see while the
+# project keeps changing.
+fn recall [] int [
+    int j = 0
+    while [j lt job_count] [
+        if [[job_stage j] eq waiting] [
+            int e = page[job_word j, j_entry]
+            bool stays = false
+            if [entries[e].looked] [ stays = begun e ]
+            if [not stays] [ if [sh.swap [sh.at page, [job_word j, j_stage]], waiting, unused] [
+                entries[e].parts = entries[e].parts sub 1
+                entries[e].torn = true
+                if [entries[e].parts eq 0] [ let_go e ]
+            ] ]
+        ]
+        j = j add 1
+    ]
+    = 0
+]
+
+# Interrupts work on frames that are not in the plan any more.
+fn stop_unwanted [] int [
+    int j = 0
+    while [j lt job_count] [
+        if [[job_stage j] eq taken] [
+            int e = page[job_word j, j_entry]
+            int k = page[job_word j, j_worker]
+            if [entries[e].plan ne plan and not entries[e].looked and k ge 0] [
+                sh.store [sh.at page, [worker_word k, w_stop]], 1
+            ]
+        ]
+        j = j add 1
+    ]
+    = 0
+]
+
+# Takes in what the workers have finished. True when a frame is new.
+bool look_done = false
+# Is there a frame that could still be packed?
+bool unpacked = false
+fn collect [] bool [
+    bool any = false
+    int j = 0
+    while [j lt job_count] [
+        int result = job_stage j
+        if [result ge good] [
+            int e = page[job_word j, j_entry]
+            set_stage j, unused
+            entries[e].parts = entries[e].parts sub 1
+            entries[e].spent = entries[e].spent add page[job_word j, j_took]
+            if [result eq bad] [ entries[e].failed = true ]
+            if [result eq dropped] [ entries[e].torn = true ]
+            int words = page[job_word j, j_pack]
+            if [entries[e].parts eq 0] [
+                if [entries[e].torn] [ let_go e ]
+                else [
+                    any = true
+                    entries[e].stage = ready
+                    if [entries[e].failed] [ entries[e].stage = broken ]
+                    entries[e].born = tick
+                    if [result eq good and words gt 0] [ settle_down e, words ]
+                    if [words lt 0] [ entries[e].stiff = true ]
+                    if [entries[e].looked] [ look_done = true ]
+                    entries[e].looked = false
+                    cost = [cost add entries[e].spent add 1] div 2
+                ]
+            ]
+        ]
+        j = j add 1
+    ]
+    = any
+]
+
+# Finds workers that died or hang. Their job is tried once more.
+fn check_workers [] int [
+    int t = sh.now []
+    int j = 0
+    while [j lt job_count] [
+        int k = none []
+        if [[job_stage j] eq taken] [ k = sh.load [sh.at page, [job_word j, j_worker]] ]
+        if [k ge 0] [
+            int e = page[job_word j, j_entry]
+            int births = sh.load [sh.at page, [worker_word k, w_births]]
+            int beat = page[worker_word k, w_beat]
+            if [page[job_word j, j_birth] ne births] [
+                page[job_word j, j_worker] = none []
+                page[job_word j, j_took] = 0
+                if [entries[e].retried] [ set_stage j, bad ]
+                else [
+                    entries[e].retried = true
+                    set_stage j, waiting
+                    sh.ring [sh.at page, at_jobs_bell]
+                ]
+            ] else [
+                if [beat ne beats[k]] [
+                    beats[k] = beat
+                    beat_times[k] = t
+                ]
+                if [t sub beat_times[k] gt patience] [
+                    beat_times[k] = t
+                    sh.hit page[worker_word k, w_pid]
+                ]
+            ]
+        ]
+        j = j add 1
+    ]
+    if [keeper gt 0] [ if [sh.ended keeper] [ start_keeper [] ] ]
+    = 0
+]
+
+# The frame somebody waits for, in bands when it is slow. False when an
+# earlier one has to be finished first.
+fn schedule_look [] bool [
+    sign v_frame
+    if [slots[v_frame] ge 0] [
+        int have = slots[v_frame]
+        if [entries[have].stage eq making] [ entries[have].looked = true ]
+        = true
+    ]
+    int out = 0
+    int e = 0
+    while [e lt entry_count] [
+        if [entries[e].stage eq making and entries[e].looked] [ out = out add 1 ]
+        e = e add 1
+    ]
+    int most = 1
+    if [cost le 30] [ most = m.high 1, workers ]
+    if [out ge most] [ = false ]
+    e = new_entry v_frame, 0
+    if [e lt 0] [ = true ]
+    entries[e].looked = true
+    int bands = 1
+    if [cost gt 30 and not v_playing] [ bands = m.high 1, [m.low workers, 8] ]
+    int h = entries[e].h
+    if [bands gt h] [ bands = 1 ]
+    int b = 0
+    while [b lt bands] [
+        if [not [put_job e, 0, [h mul b div bands], [h mul [b add 1] div bands]]] [
+            # The table is full, the next round tries again.
+            entries[e].torn = true
+            if [entries[e].parts eq 0] [ let_go e ]
+            = true
+        ]
+        b = b add 1
+    ]
+    = true
+]
+
+# Decides what is made next.
+fn schedule [] int [
+    if [v_comp lt 0 or slot_count eq 0] [ = 0 ]
+    int t = sh.now []
+    if [moved] [ recall [] ]
+    plan = plan add 1
+    range []
+    # Which entries belong to a frame of the plan, and how far away they are.
+    int k = 0
+    int f = v_frame
+    while [f ge 0] [
+        int e = slots[f]
+        if [e ge 0] [ if [entries[e].plan ne plan] [
+            entries[e].plan = plan
+            entries[e].near = k
+        ] ]
+        k = k add 1
+        f = planned k
+    ]
+    if [moved] [ stop_unwanted [] ]
+    moved = false
+    if [not [schedule_look []]] [ = 0 ]
+    if [quiet] [ = 0 ]
+    if [not v_playing and t sub v_time lt 250 and plan_wraps] [ = 0 ]
+    # Then what comes after it, enough to keep everybody busy for a while.
+    int goal = [workers mul 2] add [workers mul 25 div [m.high 1, cost]]
+    goal = m.high 1, [m.low goal, [job_count sub 8]]
+    int out = jobs_out []
+    k = 1
+    f = planned k
+    while [f ge 0 and out lt goal] [
+        sign f
+        if [slots[f] lt 0] [
+            int e = new_entry f, k
+            if [e lt 0] [ break ]
+            if [not [put_job e, k, 0, entries[e].h]] [
+                let_go e
+                break
+            ]
+            out = out add 1
+        ] else [
+            int e = slots[f]
+            if [entries[e].plan ne plan] [
+                entries[e].plan = plan
+                entries[e].near = k
+            ]
+        ]
+        if [[k mod 16] eq 0] [ if [[sh.now []] sub t gt 6] [ break ] ]
+        k = k add 1
+        f = planned k
+    ]
+    = 0
+]
+
+# For the panels.
+
+# Another project was opened: the frames of the last one are of no use. Those
+# that are still being made belong to no composition from now on.
+pub fn other_project [] int [
+    int e = 0
+    while [e lt entry_count] [
+        if [entries[e].stage ge ready] [ let_go e ]
+        else [ entries[e].comp = none [] ]
+        e = e add 1
+    ]
+    moved = true
+    = 0
+]
+
+# Says which project the frames are for. Whoever takes frames right after a
+# project was opened, before the window comes around to it, says it first.
+int known_work = 0
+pub fn belongs [int work] int [
+    if [work eq known_work] [ = 0 ]
+    known_work = work
+    = other_project []
+]
+
+# After changes: gives the workers the project as it is now. Costs nothing when
+# there are none.
+pub fn sync [] int [
+    if [not page] [ = 0 ]
+    int t = sh.now []
+    bool other_files = false
+    if [files_time eq 0 or t sub files_time gt 1000] [
+        files_time = t
+        int now = media.stamp []
+        other_files = now ne files_stamp
+        files_stamp = now
+    ]
+    if [sent eq m.revision and not other_files] [ = 0 ]
+    sent = m.revision
+    serial = serial add 1
+    if [workers gt 0] [
+        int n = m.write_project []
+        if [n lt 67000000] [
+            ptr int to = sheets[serial mod 4].d
+            ptr int mark = sh.at page, [at_serial add [serial mod 4]]
+            sh.store mark, 0
+            memcpy [sh.at to, 2], [[bytes.ptr [m.sheet_bytes []]] as ptr int], n
+            to[0] = n
+            to[1] = 0
+            sh.store mark, serial
+        ]
+    ]
+    v_time = t
+    if [v_comp lt 0] [ = 0 ]
+    sign_all_again []
+    = schedule []
+]
+
+# Says what matters now. Cheap when nothing changed, so call it every frame.
+pub fn view [int comp, int div, float playhead, bool playing] int [
+    if [not page or comp lt 0 or comp ge m.comp_count] [ = 0 ]
+    if [not m.comps[comp].used] [ = 0 ]
+    if [sent ne m.revision] [ sync [] ]
+    div = m.high div, 1
+    int f = 0
+    if [playhead gt 0.0] [ f = playhead as int ]
+    f = m.low f, [m.high 0, [m.comps[comp].frames sub 1]]
+    if [comp eq v_comp and div eq v_div and f eq v_frame and playing eq v_playing] [ = 0 ]
+    bool other = comp ne v_comp or div ne v_div
+    v_playing = playing
+    v_comp = comp
+    v_div = div
+    v_frame = f
+    v_time = sh.now []
+    moved = true
+    if [other] [ sign_all_again [] ]
+    = schedule []
+]
+
+# Every tick. True when there is something new to show.
+pub fn pump [] bool [
+    if [not page] [ = false ]
+    tick = tick add 1
+    look_done = false
+    if [workers eq 0] [
+        int j = claim []
+        if [j ge 0] [
+            int began = sh.now []
+            int result = bad
+            if [draw j] [ result = good ]
+            page[job_word j, j_took] = [sh.now []] sub began
+            set_stage j, result
+        ]
+    ]
+    bool any = collect []
+    if [workers gt 0] [ check_workers [] ]
+    if [v_comp lt 0] [ = any ]
+    # Signatures of the rest, a few milliseconds at a time.
+    int t = sh.now []
+    if [unsigned gt 0 and [v_playing or t sub v_time gt 100]] [
+        int f = v_frame
+        int done = 0
+        while [done lt slot_count and unsigned gt 0] [
+            sign f
+            f = f add 1
+            if [f ge slot_count] [ f = 0 ]
+            done = done add 1
+            if [[done mod 8] eq 0] [ if [[sh.now []] sub t ge 4] [ break ] ]
+        ]
+        any = true
+    ]
+    schedule []
+    # With nothing else to do: pack what was drawn in parts, then rest.
+    if [not v_playing and unsigned eq 0 and t sub v_time gt 400 and [jobs_out []] eq 0] [
+        unpacked = pack_one []
+        if [not unpacked and warm gt 0] [ cool_down [] ]
+    ]
+    if [look_done] [ = true ]
+    # The green line does not have to follow every single frame.
+    if [any] [
+        if [t sub told ge 0 and t sub told lt 80] [ = false ]
+        told = t
+    ]
+    = any
+]
+
+# Something is on its way, so look again soon.
+pub fn busy [] bool [
+    if [not page or v_comp lt 0] [ = false ]
+    if [unsigned gt 0] [ = true ]
+    if [[sh.now []] sub v_time lt 500] [ = true ]
+    if [unpacked] [ = true ]
+    = [jobs_out []] gt 0
+]
+
+# Sleeps until a worker has finished something.
+pub fn wait [int ms] int [
+    if [workers gt 0] [ sh.listen [sh.at page, at_done_bell], ms ]
+    = 0
+]
+
+# Packed frames that are open.
+ptr int open_d = null
+int open_room = 0
+int open_mark = 0
+ptr int side_d = null
+int side_room = 0
+int side_mark = 0
+int marks = 1
+
+fn give [int e] ptr int [
+    entries[e].seen = tick
+    shown = e
+    frame_w = entries[e].w
+    frame_h = entries[e].h
+    frame_mark = entries[e].mark
+    ptr int from = memory_of entries[e].first_unit
+    if [entries[e].packed eq 0] [ = from ]
+    int n = frame_w mul frame_h
+    # The frame of the viewer and one more stay open, so asking for both again
+    # and again costs nothing.
+    if [frame_mark eq open_mark] [ = open_d ]
+    if [frame_mark eq side_mark] [ = side_d ]
+    if [entries[e].comp eq v_comp] [
+        if [open_room ne n] [
+            if [open_d] [ sys.free open_d ]
+            open_d = sys.alloc n
+            open_room = n
+        ]
+        squeeze.unpack from, open_d, frame_w, n
+        open_mark = frame_mark
+        = open_d
+    ]
+    if [side_room ne n] [
+        if [side_d] [ sys.free side_d ]
+        side_d = sys.alloc n
+        side_room = n
+    ]
+    squeeze.unpack from, side_d, frame_w, n
+    side_mark = frame_mark
+    = side_d
+]
+
+fn stage_of [int comp, int f, int div] int [
+    if [comp ne v_comp or div ne v_div or f lt 0 or f ge slot_count] [ = 0 ]
+    if [slots[f] lt 0] [ = 0 ]
+    = entries[slots[f]].stage
+]
+
+# The finished frame as rows of 0xAARRGGBB, or null. Valid until the next
+# `pump`, `view` or `sync`.
+pub fn frame [int comp, int f, int div] ptr int [
+    if [[stage_of comp, f, div] eq ready] [ = give slots[f] ]
+    = null
+]
+pub fn cached [int comp, int f, int div] bool [ = [stage_of comp, f, div] eq ready ]
+# This frame could not be made, even by another worker.
+pub fn failed [int comp, int f, int div] bool [ = [stage_of comp, f, div] eq broken ]
+
+# The same, or the best there is instead of it: while playing the one before,
+# otherwise the newest picture of the closest frame.
+pub fn nearest [int comp, int f, int div] ptr int [
+    if [not page] [ = null ]
+    if [[stage_of comp, f, div] eq ready] [ = give slots[f] ]
+    int back = 1
+    while [v_playing and back lt 30] [
+        if [[stage_of comp, [f sub back], div] eq ready] [ = give slots[f sub back] ]
+        back = back add 1
+    ]
+    int best = none []
+    int best_far = 0
+    int e = 0
+    while [e lt entry_count] [
+        if [entries[e].stage eq ready and entries[e].comp eq comp and entries[e].alpha eq alpha] [
+            int far = entries[e].frame sub f
+            if [far lt 0] [ far = 0 sub far ]
+            bool better = best lt 0
+            if [not better] [
+                if [far eq best_far] [ better = entries[e].born gt entries[best].born ]
+                else [ better = far lt best_far ]
+            ]
+            if [better] [
+                best = e
+                best_far = far
+            ]
+        ]
+        e = e add 1
+    ]
+    if [best lt 0] [ = null ]
+    = give best
+]
+
+# How many frames are ready, and the process of a worker.
+pub fn ready_count [] int [
+    int n = 0
+    int e = 0
+    while [e lt entry_count] [
+        if [entries[e].stage eq ready] [ n = n add 1 ]
+        e = e add 1
+    ]
+    = n
+]
+pub fn worker_pid [int k] int [ = sh.load [sh.at page, [worker_word k, w_pid]] ]

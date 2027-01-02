@@ -1,0 +1,288 @@
+# Where things are: matrices of layers with parents, three dimensions and the
+# camera. A matrix is nine numbers, row by row. It takes (x, y, 1) on the
+# layer to (X, Y, W) in the pixels of the composition; divide by W. A point
+# with W at or below zero lies behind the camera.
+#
+# Times here are the composition's, in frames.
+use './model.zn' as model
+use './value.zn' as value
+use './expr_run.zn' as run
+
+pub arr float 9 mat = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+pub arr float 9 inv = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+pub float px = 0.0
+pub float py = 0.0
+pub float pw = 1.0
+
+# Nearer to the camera than this share of the zoom is not seen.
+float near = 0.001
+
+# The matrix of a layer into `mat`. False when it can not be seen: flat, seen
+# from its edge, or behind the camera.
+pub fn layer_matrix [int l, float t] bool [
+    if [model.layers[l].kind eq model.l_audio] [ = false ]
+    run.project l, t
+    mat = run.screen_m
+    int i = 0
+    while [i lt 9] [
+        # Not a number, or far too large to draw.
+        if [not [mat[i] gt [0.0 sub 1000000000.0] and mat[i] lt 1000000000.0]] [ = false ]
+        i = i add 1
+    ]
+    float d = determinant []
+    if [d gt [0.0 sub 0.000000001] and d lt 0.000000001] [ = false ]
+    if [not model.layers[l].three] [ = true ]
+    box l
+    if [w_at bx0, by0 gt near] [ = true ]
+    if [w_at bx1, by0 gt near] [ = true ]
+    if [w_at bx0, by1 gt near] [ = true ]
+    = [w_at bx1, by1] gt near
+]
+
+fn w_at [float x, float y] float [ = [mat[6] mul x] add [mat[7] mul y] add mat[8] ]
+
+fn determinant [] float [
+    = [mat[0] mul [[mat[4] mul mat[8]] sub [mat[5] mul mat[7]]]] sub [mat[1] mul [[mat[3] mul mat[8]] sub [mat[5] mul mat[6]]]] add [mat[2] mul [[mat[3] mul mat[7]] sub [mat[4] mul mat[6]]]]
+]
+
+# The edges of a layer in its own pixels, as `box l` found them. Shapes and
+# text can be larger; ask vector and type for theirs.
+pub float bx0 = 0.0
+pub float by0 = 0.0
+pub float bx1 = 0.0
+pub float by1 = 0.0
+
+pub fn box [int l] int [
+    float w = model.layer_w l
+    float h = model.layer_h l
+    bx0 = 0.0
+    by0 = 0.0
+    if [model.centered l] [
+        bx0 = 0.0 sub [w div 2.0]
+        by0 = 0.0 sub [h div 2.0]
+    ]
+    bx1 = bx0 add w
+    by1 = by0 add h
+    = 0
+]
+
+# The way back from `mat`, into `inv`. False when there is none. Points in front
+# of the camera come back with `pw` above zero.
+pub fn inverse [] bool [
+    float d = determinant []
+    if [d gt [0.0 sub 0.000000000001] and d lt 0.000000000001] [ = false ]
+    inv[0] = [[mat[4] mul mat[8]] sub [mat[5] mul mat[7]]] div d
+    inv[1] = [[mat[2] mul mat[7]] sub [mat[1] mul mat[8]]] div d
+    inv[2] = [[mat[1] mul mat[5]] sub [mat[2] mul mat[4]]] div d
+    inv[3] = [[mat[5] mul mat[6]] sub [mat[3] mul mat[8]]] div d
+    inv[4] = [[mat[0] mul mat[8]] sub [mat[2] mul mat[6]]] div d
+    inv[5] = [[mat[2] mul mat[3]] sub [mat[0] mul mat[5]]] div d
+    inv[6] = [[mat[3] mul mat[7]] sub [mat[4] mul mat[6]]] div d
+    inv[7] = [[mat[1] mul mat[6]] sub [mat[0] mul mat[7]]] div d
+    inv[8] = [[mat[0] mul mat[4]] sub [mat[1] mul mat[3]]] div d
+    = true
+]
+
+# Sets px, py to where `mat` puts this point, and pw to its W.
+pub fn map [float x, float y] int [
+    pw = [mat[6] mul x] add [mat[7] mul y] add mat[8]
+    px = [mat[0] mul x] add [mat[1] mul y] add mat[2]
+    py = [mat[3] mul x] add [mat[4] mul y] add mat[5]
+    if [pw ne 0.0 and pw ne 1.0] [
+        px = px div pw
+        py = py div pw
+    ]
+    = 0
+]
+
+# The same through `inv`, from the composition to the layer.
+pub fn unmap [float x, float y] int [
+    pw = [inv[6] mul x] add [inv[7] mul y] add inv[8]
+    px = [inv[0] mul x] add [inv[1] mul y] add inv[2]
+    py = [inv[3] mul x] add [inv[4] mul y] add inv[5]
+    if [pw ne 0.0 and pw ne 1.0] [
+        px = px div pw
+        py = py div pw
+    ]
+    = 0
+]
+
+# How far a layer's anchor point is from the camera, along its view.
+pub fn depth [int l, float t] float [
+    run.place l, t
+    float own = model.to_layer l, t
+    run.at model.layers[l].props[run.place_anchor], own
+    float ax = run.r0
+    float ay = run.r1
+    float az = run.r2
+    if [not model.layers[l].three] [ az = 0.0 ]
+    run.place l, t
+    float x = [run.world_m[0] mul ax] add [run.world_m[1] mul ay] add [run.world_m[2] mul az] add run.world_m[3]
+    float y = [run.world_m[4] mul ax] add [run.world_m[5] mul ay] add [run.world_m[6] mul az] add run.world_m[7]
+    float z = [run.world_m[8] mul ax] add [run.world_m[9] mul ay] add [run.world_m[10] mul az] add run.world_m[11]
+    run.view model.layers[l].comp, t
+    = [run.world_m[8] mul x] add [run.world_m[9] mul y] add [run.world_m[10] mul z] add run.world_m[11]
+]
+
+# Where the pixels of a picture of a layer lie, `s` pixels for one unit of the
+# composition. For (X, Y, 1) in pixels, `back` gives x, y, z and w: divide by w
+# for the place in the space of the composition. False when it is not seen.
+pub arr float 12 back = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+pub fn surface [int l, float t, float s] bool [
+    if [not layer_matrix l, t] [ = false ]
+    if [not inverse []] [ = false ]
+    run.place l, t
+    int k = 0
+    while [k lt 3] [
+        float unit = 1.0
+        if [k lt 2] [ unit = 1.0 div s ]
+        int row = 0
+        while [row lt 3] [
+            int at = row mul 4
+            back[row mul 3 add k] = [[run.world_m[at] mul inv[k]] add [run.world_m[at add 1] mul inv[3 add k]] add [run.world_m[at add 3] mul inv[6 add k]]] mul unit
+            row = row add 1
+        ]
+        back[9 add k] = inv[6 add k] mul unit
+        k = k add 1
+    ]
+    = true
+]
+
+# The space a layer's position is in, into `mat`: its parent's, or the
+# composition's.
+pub fn parent_matrix [int l, float t] bool [
+    int up = model.layers[l].parent
+    if [up ge 0] [
+        if [model.layers[up].kind ne model.l_audio] [ = layer_matrix up, t ]
+    ]
+    arr float 9 same = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    mat = same
+    if [not model.layers[l].three] [ = true ]
+    flat_view model.layers[l].comp, t
+    = true
+]
+
+# The plane z = 0 of the composition as the camera sees it, into `mat`.
+fn flat_view [int c, float t] int [
+    float zoom = run.view c, t
+    float midx = model.comps[c].w div 2.0
+    float midy = model.comps[c].h div 2.0
+    int k = 0
+    while [k lt 3] [
+        int col = k
+        if [k eq 2] [ col = 3 ]
+        float z = run.world_m[col add 8] div zoom
+        mat[k] = run.world_m[col] add [z mul midx]
+        mat[k add 3] = run.world_m[col add 4] add [z mul midy]
+        mat[k add 6] = z
+        k = k add 1
+    ]
+    = 0
+]
+
+pub fn opacity [int l, float t] float [
+    if [model.layers[l].kind eq model.l_audio] [ = 0.0 ]
+    run.at model.layers[l].props[run.place_opacity], [model.to_layer l, t]
+    float o = run.r0 div 100.0
+    if [o gt 1.0] [ = 1.0 ]
+    if [not [o gt 0.0]] [ = 0.0 ]
+    = o
+]
+
+# Is the layer on at this time? When some layers of a composition are solo,
+# only those are, and cameras and lights.
+pub fn visible [int l, float t] bool [
+    if [not model.layers[l].visible] [ = false ]
+    if [not run.in_time l, t] [ = false ]
+    if [model.layers[l].solo or [model.looks_on model.layers[l].kind]] [ = true ]
+    int c = model.layers[l].comp
+    int i = 0
+    while [i lt model.comps[c].count] [
+        if [model.layers[model.comps[c].order[i]].solo] [ = false ]
+        i = i add 1
+    ]
+    = true
+]
+
+# The corners of a rectangle of the layer on the screen: top left, top right,
+# bottom right, bottom left. False when one of them is behind the camera.
+pub arr float 4 qx = [0.0, 0.0, 0.0, 0.0]
+pub arr float 4 qy = [0.0, 0.0, 0.0, 0.0]
+
+pub fn quad [int l, float t, float x0, float y0, float x1, float y1] bool [
+    if [not layer_matrix l, t] [ = false ]
+    int i = 0
+    while [i lt 4] [
+        float x = x0
+        float y = y0
+        if [i eq 1 or i eq 2] [ x = x1 ]
+        if [i ge 2] [ y = y1 ]
+        map x, y
+        if [pw lt near] [ = false ]
+        qx[i] = px
+        qy[i] = py
+        i = i add 1
+    ]
+    = true
+]
+
+# The smallest upright rectangle around a rectangle seen through `mat`, with
+# whatever is behind the camera cut off. False when nothing is left.
+pub float left_edge = 0.0
+pub float top_edge = 0.0
+pub float right_edge = 0.0
+pub float bottom_edge = 0.0
+
+fn cover [float x, float y] int [
+    if [x lt left_edge] [ left_edge = x ]
+    if [x gt right_edge] [ right_edge = x ]
+    if [y lt top_edge] [ top_edge = y ]
+    if [y gt bottom_edge] [ bottom_edge = y ]
+    = 0
+]
+
+pub fn bounds [float x0, float y0, float x1, float y1] bool [
+    float huge = 1000000000000.0
+    left_edge = huge
+    top_edge = huge
+    right_edge = 0.0 sub huge
+    bottom_edge = 0.0 sub huge
+    arr float 4 x = [x0, x1, x1, x0]
+    arr float 4 y = [y0, y0, y1, y1]
+    int i = 0
+    while [i lt 4] [
+        int j = [i add 1] mod 4
+        float a = w_at x[i], y[i]
+        float b = w_at x[j], y[j]
+        if [a ge near] [
+            map x[i], y[i]
+            cover px, py
+        ]
+        if [[a lt near] ne [b lt near]] [
+            float u = [near sub a] div [b sub a]
+            float ex = x[i] add [[x[j] sub x[i]] mul u]
+            float ey = y[i] add [[y[j] sub y[i]] mul u]
+            float fx = [mat[0] mul ex] add [mat[1] mul ey] add mat[2]
+            float fy = [mat[3] mul ex] add [mat[4] mul ey] add mat[5]
+            cover [fx div near], [fy div near]
+        ]
+        i = i add 1
+    ]
+    = left_edge le right_edge
+]
+
+# Motion blur: how many times to draw a frame, and when.
+pub fn blur_count [int c] int [
+    if [not model.comps[c].blur or model.comps[c].shutter le 0.0] [ = 1 ]
+    int count = model.comps[c].samples
+    if [count lt 2] [ = 2 ]
+    if [count gt 256] [ = 256 ]
+    = count
+]
+
+# The time of one of `count` samples of the frame at t: the middle of its
+# share of the open shutter.
+pub fn blur_time [int c, float t, int i, int count] float [
+    float open = model.comps[c].shutter div 360.0
+    = t add [model.comps[c].phase div 360.0] add [open mul [i add 0.5] div count]
+]

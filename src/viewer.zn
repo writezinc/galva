@@ -1,0 +1,1132 @@
+# The viewer: the picture of the open composition, and everything that is done
+# to it with the mouse. This file decides what a press means and what shows;
+# the work is in the viewer_ files next to it:
+#
+#   viewer_eye     where the picture is on the screen, and small marks
+#   viewer_geo     from the numbers of a layer to its place, and back
+#   viewer_snap    guides, grid and what catches a moving layer
+#   viewer_move    moving, scaling, turning, the anchor point
+#   viewer_path    masks, drawn shapes and the pen
+#   viewer_text    typing in the picture
+#   viewer_ways    motion paths, depth arrows, points of effects, the camera
+#   viewer_strip   the picture itself and the strip below it
+use 'rve' as rve
+use './model.zn' as m
+use './space.zn' as space
+use './session.zn' as s
+use './kit.zn' as kit
+use './theme.zn' as look
+use './icons.zn' as icons
+use './value.zn' as value
+use './viewer_eye.zn' as eye
+use './viewer_soft.zn' as soft
+use './viewer_geo.zn' as geo
+use './viewer_snap.zn' as snap
+use './viewer_move.zn' as move
+use './viewer_path.zn' as draft
+use './viewer_text.zn' as writer
+use './viewer_ways.zn' as ways
+use './viewer_strip.zn' as strip
+use './viewer_lamps.zn' as bulbs
+use './viewer_track.zn' as zones
+use './track.zn' as track
+use './timeline_menus.zn' as menus
+
+int panel_id = 1400
+float strip_h = 40.0
+bool started = false
+
+# What the mouse is on, found the same way for the look and for the press.
+int h_none = 0
+int h_path = 1
+int h_point = 2
+int h_way = 3
+int h_arrow = 4
+int h_handle = 5
+int h_turn = 6
+int h_anchor = 7
+int h_mask = 8
+int h_guide = 9
+int h_layer = 10
+int h_soft = 11
+int h_aim = 12
+int h_zone = 13
+int hot = 0
+int hot_item = 0
+
+# What the drag that goes on does.
+int d_none = 0
+int d_pan = 1
+int d_move = 2
+int d_box = 3
+int d_scale = 4
+int d_turn = 5
+int d_anchor = 6
+int d_zoom = 7
+int d_shape = 8
+int d_path = 9
+int d_point = 10
+int d_way = 11
+int d_arrow = 12
+int d_camera = 13
+int d_guide = 14
+int d_text = 15
+int d_words = 16
+int d_soft = 17
+int d_aim = 18
+int d_zone = 19
+int drag = 0
+int drag_item = 0
+# The drag has really begun, so there is something to finish or to take back.
+bool begun = false
+bool changed_it = false
+# Where it started, in pixels of the composition.
+float from_x = 0.0
+float from_y = 0.0
+bool was_picked = false
+# The last press went into the picture, so keys mean what is selected there.
+bool mine = false
+int seen_count = 0
+
+fn canvas [] int [ = kit.id panel_id, 1 ]
+
+# --- Shapes
+
+str shape_key = ''
+int shape_layer = 0
+int shape_path = 0
+float shape_points = 0.0
+
+fn is_shape_tool [int tool] bool [ = tool ge s.tool_rect and tool le s.tool_polygon ]
+fn shape_name [int tool] str [
+    if [tool eq s.tool_ellipse] [ = 'ellipse' ]
+    if [tool eq s.tool_star] [ = 'star' ]
+    if [tool eq s.tool_polygon] [ = 'polygon' ]
+    = 'rect'
+]
+fn draws_mask [] bool [
+    if [s.tool eq s.tool_star or s.tool eq s.tool_polygon] [ = false ]
+    = draft.mask_target [] ge 0
+]
+
+fn shape_begin [] bool [
+    shape_key = shape_name s.tool
+    shape_layer = 0 sub 1
+    shape_path = 0 sub 1
+    if [draws_mask []] [
+        int l = draft.mask_target []
+        shape_path = m.prop l, [draft.new_mask l], 'path'
+        = true
+    ]
+    shape_layer = s.add_shape shape_key
+    if [shape_layer lt 0] [ = false ]
+    shape_points = 5.0
+    if [s.tool eq s.tool_polygon] [ shape_points = 6.0 ]
+    = true
+]
+fn shape_set [str key, float a, float b] int [
+    int p = m.prop shape_layer, m.layers[shape_layer].part[0], key
+    if [p lt 0] [ = 0 ]
+    = m.set p, 0.0, a, b, 0.0, 0.0
+]
+
+# Whole pixels, unless one can be seen to be large.
+fn plain [float x] float [
+    if [eye.eye_mag gt 2.0] [ = x ]
+    = eye.nearest_whole x
+]
+
+float drawn_w = 0.0
+float drawn_h = 0.0
+fn shape_drag [] int [
+    snap.snap_point [eye.comp_x kit.mx], [eye.comp_y kit.my]
+    float x = plain geo.got_x
+    float y = plain geo.got_y
+    float dx = x sub from_x
+    float dy = y sub from_y
+    if [shape_layer ge 0 and [s.tool eq s.tool_star or s.tool eq s.tool_polygon]] [
+        float far = eye.distance dx, dy, 0.0, 0.0
+        float turn = [geo.angle_between 0.0, [0.0 sub 1.0], dx, dy]
+        if [kit.shift] [ turn = 0.0 ]
+        shape_set 'outer', [eye.nearest_whole far], 0.0
+        if [s.tool eq s.tool_star] [ shape_set 'inner', [eye.nearest_whole [far mul 0.45]], 0.0 ]
+        shape_set 'spin', [eye.nearest_whole turn], 0.0
+        shape_set 'points', shape_points, 0.0
+        geo.write_position shape_layer, from_x, from_y, 0.0
+        drawn_w = far
+        drawn_h = far
+        = s.live []
+    ]
+    float w = eye.magnitude dx
+    float h = eye.magnitude dy
+    if [kit.shift] [
+        w = eye.most w, h
+        h = w
+        if [dx lt 0.0] [ dx = 0.0 sub w ] else [ dx = w ]
+        if [dy lt 0.0] [ dy = 0.0 sub h ] else [ dy = h ]
+    ]
+    float x0 = from_x
+    float y0 = from_y
+    if [kit.alt] [
+        x0 = from_x sub dx
+        y0 = from_y sub dy
+        w = w mul 2.0
+        h = h mul 2.0
+    ]
+    float x1 = from_x add dx
+    float y1 = from_y add dy
+    drawn_w = w
+    drawn_h = h
+    if [shape_path ge 0] [
+        draft.mask_shape shape_path, [s.tool eq s.tool_ellipse], [eye.least x0, x1], [eye.least y0, y1], [eye.most x0, x1], [eye.most y0, y1]
+        = s.live []
+    ]
+    shape_set 'size', w, h
+    geo.write_position shape_layer, [[x0 add x1] div 2.0], [[y0 add y1] div 2.0], 0.0
+    = s.live []
+]
+# Arrow keys while a star or polygon is drawn.
+fn shape_keys [] int [
+    if [drag ne d_shape or not begun or shape_layer lt 0] [ = 0 ]
+    if [s.tool ne s.tool_star and s.tool ne s.tool_polygon] [ = 0 ]
+    if [kit.key eq kit.key_up] [ shape_points = eye.least [shape_points add 1.0], 100.0 ]
+    if [kit.key eq kit.key_down] [ shape_points = eye.most [shape_points sub 1.0], 3.0 ]
+    if [kit.key eq kit.key_up or kit.key eq kit.key_down] [ kit.use_key [] ]
+    = 0
+]
+
+# --- What is under the mouse
+
+# The frame shows only where it does not get in the way of a draft.
+fn frame_shown [] bool [
+    if [move.frame_kind eq 0 or draft.path_now ge 0 or writer.text_layer ge 0 or s.playing or not strip.shapes_on] [ = false ]
+    = s.tool eq s.tool_select or s.tool eq s.tool_rotate or s.tool eq s.tool_anchor
+]
+# A light has arrows but no frame.
+fn arrows_shown [] bool [
+    if [frame_shown []] [ = true ]
+    if [not ways.arrows_on or draft.path_now ge 0 or s.playing or not strip.shapes_on or s.tool ne s.tool_select] [ = false ]
+    = m.layers[s.first_picked []].kind eq m.l_light
+]
+fn side_long [int a, int b] float [
+    = [eye.distance move.frame_x[a], move.frame_y[a], move.frame_x[b], move.frame_y[b]] mul eye.eye_zoom
+]
+fn handle_shown [int i] bool [
+    if [i mod 2 eq 0] [ = true ]
+    if [i eq 1 or i eq 5] [ = side_long 0, 2 ge 44.0 ]
+    = side_long 0, 6 ge 44.0
+]
+fn in_frame [float x, float y] bool [
+    int i = 0
+    int sign = 0
+    while [i lt 4] [
+        int a = i mul 2
+        int b = [a add 2] mod 8
+        float side = [[move.frame_x[b] sub move.frame_x[a]] mul [y sub move.frame_y[a]]] sub [[move.frame_y[b] sub move.frame_y[a]] mul [x sub move.frame_x[a]]]
+        int now = 1
+        if [side lt 0.0] [ now = 0 sub 1 ]
+        if [sign ne 0 and now ne sign] [ = false ]
+        sign = now
+        i = i add 1
+    ]
+    = true
+]
+
+fn put_hot [int kind, int item] int [
+    hot = kind
+    hot_item = item
+    = kind
+]
+
+fn find_hot [] int [
+    put_hot h_none, [0 sub 1]
+    float sx = kit.mx
+    float sy = kit.my
+    float x = eye.comp_x sx
+    float y = eye.comp_y sy
+    int tool = s.tool
+    bool select = tool eq s.tool_select
+    if [strip.shapes_on and [select or tool eq s.tool_pen] and draft.path_now ge 0] [
+        int near = draft.path_near sx, sy, true
+        if [near gt 0 and [near lt 4 or tool eq s.tool_pen]] [ = put_hot h_path, near ]
+        if [near eq 4 and select] [ = put_hot h_path, near ]
+    ]
+    if [tool eq s.tool_pen] [ = h_none ]
+    if [select and strip.shapes_on] [
+        int one = soft.soft_near sx, sy
+        if [one gt 0] [ = put_hot h_soft, one ]
+    ]
+    if [select] [
+        int p = ways.point_near sx, sy
+        if [p ge 0] [ = put_hot h_point, p ]
+        if [zones.box_near sx, sy] [ if [m.parts[zones.box_part].picked] [ = put_hot h_zone, zones.box_kind ] ]
+        if [ways.way_near sx, sy gt 0 and strip.shapes_on] [ = put_hot h_way, ways.way_kind ]
+        int arrow = ways.arrow_near sx, sy
+        if [arrow ge 0 and arrows_shown []] [ = put_hot h_arrow, arrow ]
+    ]
+    if [strip.shapes_on and [select or tool eq s.tool_rotate]] [
+        if [bulbs.aim_near sx, sy] [ = put_hot h_aim, bulbs.aim_layer ]
+        int lamp = bulbs.lamp_near sx, sy
+        if [lamp ge 0] [ = put_hot h_layer, lamp ]
+    ]
+    if [frame_shown []] [
+        if [tool eq s.tool_anchor and move.frame_anchor] [
+            if [eye.distance sx, sy, [eye.across move.frame_ax], [eye.down_at move.frame_ay] lt 11.0] [ = put_hot h_anchor, 0 ]
+        ]
+        if [select] [
+            float best = 8.0
+            int found = 0 sub 1
+            int turning = 0 sub 1
+            float near = 24.0
+            int i = 0
+            while [i lt 8] [
+                float far = eye.distance sx, sy, [eye.across move.frame_x[i]], [eye.down_at move.frame_y[i]]
+                if [handle_shown i and far lt best] [
+                    best = far
+                    found = i
+                ]
+                if [i mod 2 eq 0 and far lt near] [
+                    near = far
+                    turning = i
+                ]
+                i = i add 1
+            ]
+            if [found ge 0] [ = put_hot h_handle, found ]
+            if [turning ge 0 and not in_frame x, y] [ = put_hot h_turn, turning ]
+        ]
+    ]
+    if [select and strip.shapes_on and s.picked_count [] eq 1] [
+        int l = s.first_picked []
+        if [not m.layers[l].locked] [
+            int part = draft.mask_near l, sx, sy
+            if [part ge 0] [ = put_hot h_mask, part ]
+        ]
+    ]
+    if [select] [
+        int guide = strip.guide_near sx, sy
+        if [guide ge 0] [ = put_hot h_guide, guide ]
+    ]
+    if [select or tool eq s.tool_rotate or tool eq s.tool_anchor or tool eq s.tool_text] [
+        int l = geo.pick_at x, y, [0 sub 1]
+        if [l ge 0] [ = put_hot h_layer, l ]
+    ]
+    = h_none
+]
+
+# --- Cursors
+
+# The arrow across the frame at a handle, whichever way the frame is turned.
+fn handle_cursor [int i] int [
+    int j = [i add 4] mod 8
+    float x = move.frame_x[i] sub move.frame_x[j]
+    float y = move.frame_y[i] sub move.frame_y[j]
+    float turn = geo.angle_between 1.0, 0.0, x, y
+    if [turn lt 0.0] [ turn = turn add 180.0 ]
+    if [turn lt 22.5 or turn ge 157.5] [ = rve.cursor_ew ]
+    if [turn lt 67.5] [ = rve.cursor_nwse ]
+    if [turn lt 112.5] [ = rve.cursor_ns ]
+    = rve.cursor_nesw
+]
+
+fn mouse_icon [str icon, float dx, float dy] int [
+    kit.cursor rve.cursor_none
+    float x = kit.mx add dx
+    float y = kit.my add dy
+    rve.paint_icon icon, [x sub 1.0], y, 20.0, 0, 130
+    rve.paint_icon icon, [x add 1.0], y, 20.0, 0, 130
+    rve.paint_icon icon, x, [y add 1.0], 20.0, 0, 130
+    = rve.paint_icon icon, x, y, 20.0, eye.grip_white, 255
+]
+
+fn show_cursor [bool panning] int [
+    if [panning or drag eq d_pan] [ = kit.cursor rve.cursor_grab ]
+    if [kit.sampling] [ = kit.cursor rve.cursor_cross ]
+    if [drag eq d_turn or [drag eq d_none and hot eq h_turn] or [s.tool eq s.tool_rotate and drag eq d_none]] [ = mouse_icon icons.rotate, [0.0 sub 10.0], [0.0 sub 10.0] ]
+    if [drag eq d_scale] [ = kit.cursor [handle_cursor drag_item] ]
+    if [drag eq d_move] [ if [begun] [ = kit.cursor rve.cursor_move ] ]
+    if [drag eq d_guide or hot eq h_guide] [
+        int i = hot_item
+        if [drag eq d_guide] [ i = drag_item ]
+        if [i lt m.guide_count] [
+            if [snap.guide_upright i] [ = kit.cursor rve.cursor_ew ]
+            = kit.cursor rve.cursor_ns
+        ]
+    ]
+    if [drag ne d_none] [
+        if [s.tool eq s.tool_camera] [ = mouse_icon icons.orbit, [0.0 sub 10.0], [0.0 sub 10.0] ]
+        = 0
+    ]
+    if [hot eq h_handle] [ = kit.cursor [handle_cursor hot_item] ]
+    if [hot eq h_anchor or hot eq h_arrow or hot eq h_point or hot eq h_way or hot eq h_mask or hot eq h_soft or hot eq h_aim] [ = kit.cursor rve.cursor_hand ]
+    if [hot eq h_zone] [ = kit.cursor rve.cursor_move ]
+    if [hot eq h_path and s.tool eq s.tool_select] [ = kit.cursor rve.cursor_hand ]
+    if [s.tool eq s.tool_text] [ = kit.cursor rve.cursor_text ]
+    if [s.tool eq s.tool_zoom] [ = kit.cursor rve.cursor_cross ]
+    if [s.tool eq s.tool_pen] [
+        if [hot eq h_path] [ = kit.cursor rve.cursor_hand ]
+        = kit.cursor rve.cursor_cross
+    ]
+    if [is_shape_tool s.tool] [ = kit.cursor rve.cursor_cross ]
+    if [s.tool eq s.tool_camera] [ = mouse_icon icons.orbit, [0.0 sub 10.0], [0.0 sub 10.0] ]
+    = 0
+]
+
+# --- Pressing
+
+fn start_drag [int kind, int item] int [
+    drag = kind
+    drag_item = item
+    begun = false
+    changed_it = false
+    = kind
+]
+
+fn enter [int l] int [
+    if [m.layers[l].kind eq m.l_text] [
+        writer.text_start l, false
+        writer.text_press from_x, from_y, false, false
+        = 1
+    ]
+    if [m.layers[l].kind eq m.l_comp and m.layers[l].asset ge 0] [ = s.open_comp m.layers[l].asset ]
+    # A drawn shape or a mask shows its points.
+    int i = 0
+    while [i lt m.layers[l].parts] [
+        int part = m.layers[l].part[i]
+        i = i add 1
+        if [m.prop l, part, 'path' ge 0] [
+            s.clear_rows []
+            m.parts[part].picked = true
+            = 1
+        ]
+    ]
+    = 0
+]
+
+fn press_layer [int l, int then] int [
+    was_picked = m.layers[l].picked
+    if [kit.ctrl] [
+        # Another press goes one deeper.
+        int below = geo.pick_at from_x, from_y, [m.layer_index l]
+        if [was_picked or path_below_picked l] [
+            int at = l
+            while [at ge 0] [
+                if [m.layers[at].picked] [ break ]
+                at = geo.pick_at from_x, from_y, [m.layer_index at]
+            ]
+            if [at ge 0] [ below = geo.pick_at from_x, from_y, [m.layer_index at] ]
+            if [below ge 0] [ l = below ]
+        ]
+        was_picked = false
+        s.pick_layer l, 0
+    ] else [
+        if [kit.shift] [ if [not was_picked] [ s.pick_layer l, 1 ] ]
+        else [
+            if [not was_picked] [ s.pick_layer l, 0 ]
+        ]
+    ]
+    s.clear_rows []
+    = start_drag then, l
+]
+fn path_below_picked [int l] bool [
+    int at = l
+    while [at ge 0] [
+        if [m.layers[at].picked] [ = true ]
+        at = geo.pick_at from_x, from_y, [m.layer_index at]
+    ]
+    = false
+]
+
+fn press [bool double] int [
+    float sx = kit.mx
+    float sy = kit.my
+    from_x = eye.comp_x sx
+    from_y = eye.comp_y sy
+    mine = true
+    int tool = s.tool
+    if [writer.text_layer ge 0] [
+        int under = geo.pick_at from_x, from_y, [0 sub 1]
+        if [under eq writer.text_layer] [
+            writer.text_press from_x, from_y, kit.shift, double
+            = start_drag d_text, under
+        ]
+        writer.text_stop []
+        # The press that ends typing does nothing else.
+        if [tool eq s.tool_text and under lt 0] [
+            s.tool = s.tool_select
+            = 0
+        ]
+    ]
+    find_hot []
+    if [hot eq h_path or tool eq s.tool_pen] [
+        if [draft.path_press sx, sy, [tool eq s.tool_pen], double] [ = start_drag d_path, 0 ]
+        if [tool eq s.tool_pen] [
+            draft.pen_press from_x, from_y
+            = start_drag d_path, 0
+        ]
+    ]
+    if [tool eq s.tool_zoom] [ = start_drag d_zoom, 0 ]
+    if [tool eq s.tool_camera] [
+        int way = 0
+        if [kit.shift] [ way = 1 ]
+        if [kit.ctrl] [ way = 2 ]
+        = start_drag d_camera, way
+    ]
+    if [is_shape_tool tool] [
+        snap.snap_start false
+        snap.snap_point from_x, from_y
+        from_x = plain geo.got_x
+        from_y = plain geo.got_y
+        snap.snap_clear []
+        = start_drag d_shape, 0
+    ]
+    if [tool eq s.tool_text] [
+        if [hot eq h_layer] [
+            if [m.layers[hot_item].kind eq m.l_text] [
+                s.pick_layer hot_item, 0
+                writer.text_start hot_item, false
+                writer.text_press from_x, from_y, false, false
+                = start_drag d_text, hot_item
+            ]
+        ]
+        = start_drag d_words, 0
+    ]
+    if [double and hot eq h_layer] [ if [enter hot_item gt 0] [ = 0 ] ]
+    if [hot eq h_point] [
+        # The panel shows the track point that was taken.
+        if [ways.is_track hot_item] [
+            if [not m.parts[m.props[hot_item].part].picked] [
+                if [not kit.shift] [ s.clear_rows [] ]
+                m.parts[m.props[hot_item].part].picked = true
+            ]
+        ]
+        snap.snap_start false
+        = start_drag d_point, hot_item
+    ]
+    if [hot eq h_way] [
+        if [ways.way_press []] [ = start_drag d_way, hot_item ]
+        = 0
+    ]
+    if [hot eq h_arrow] [ = start_drag d_arrow, hot_item ]
+    if [hot eq h_aim] [ = start_drag d_aim, hot_item ]
+    if [hot eq h_zone] [ = start_drag d_zone, hot_item ]
+    if [hot eq h_handle] [ = start_drag d_scale, hot_item ]
+    if [hot eq h_turn] [ = start_drag d_turn, hot_item ]
+    if [hot eq h_anchor] [ = start_drag d_anchor, 0 ]
+    if [hot eq h_soft] [
+        if [soft.soft_start hot_item, sx, sy] [ = start_drag d_soft, hot_item ]
+        = 0
+    ]
+    if [hot eq h_mask] [
+        s.clear_rows []
+        m.parts[hot_item].picked = true
+        = 0
+    ]
+    if [hot eq h_guide] [ = start_drag d_guide, hot_item ]
+    if [tool eq s.tool_rotate] [
+        if [hot eq h_layer] [
+            if [m.layers[hot_item].picked and not kit.shift] [ = start_drag d_turn, 0 ]
+            = press_layer hot_item, d_turn
+        ]
+        if [s.picked_count [] gt 0] [ = start_drag d_turn, 0 ]
+        = 0
+    ]
+    if [hot eq h_layer] [
+        if [tool eq s.tool_anchor] [ = press_layer hot_item, d_none ]
+        = press_layer hot_item, d_move
+    ]
+    # Inside the frame of what is selected, in a hole of it.
+    if [frame_shown [] and tool eq s.tool_select and move.frame_kind eq 1 and in_frame from_x, from_y and not kit.shift and not kit.ctrl] [
+        was_picked = true
+        = start_drag d_move, [0 sub 1]
+    ]
+    = start_drag d_box, 0
+]
+
+# A click starts a line of text, a drag a text that stays inside a box.
+fn new_words [] int [
+    int l = s.add_text ''
+    if [l lt 0] [ = 0 ]
+    float x = from_x
+    float y = from_y
+    float wide = eye.magnitude [[eye.comp_x kit.mx] sub from_x]
+    if [kit.moved and wide mul eye.eye_zoom gt 12.0] [
+        value.at [m.prop l, [0 sub 1], 'size'], 0.0
+        x = [from_x add eye.comp_x kit.mx] div 2.0
+        y = [eye.least from_y, [eye.comp_y kit.my]] add [value.r0 mul 0.9]
+        m.set [m.prop l, [0 sub 1], 'box'], 0.0, [eye.nearest_whole wide], 0.0, 0.0, 1.0
+        m.set [m.prop l, [0 sub 1], 'align'], 0.0, 0.0, 0.0, 0.0, 1.0
+    ]
+    geo.write_position l, [eye.nearest_whole x], [eye.nearest_whole y], 0.0
+    s.live []
+    = writer.text_start l, true
+]
+
+# A guide pulled out of a ruler.
+fn pull_guide [bool upright] int [
+    snap.guides_on = true
+    float at = eye.comp_y kit.my
+    if [upright] [ at = eye.comp_x kit.mx ]
+    start_drag d_guide, [snap.guide_add upright, [eye.nearest_whole at]]
+    begun = true
+    changed_it = true
+    = 0
+]
+
+fn begin_drag [] int [
+    begun = true
+    bool good = true
+    if [drag eq d_move] [ good = move.move_start [] ]
+    if [drag eq d_scale] [ good = move.scale_start drag_item ]
+    if [drag eq d_turn] [ good = move.turn_start from_x, from_y ]
+    if [drag eq d_anchor] [ good = move.anchor_start [] ]
+    if [drag eq d_arrow] [ good = move.axis_start drag_item ]
+    if [drag eq d_aim] [ good = bulbs.aim_start [] ]
+    if [drag eq d_shape] [ good = shape_begin [] ]
+    if [drag eq d_camera] [ good = ways.camera_start drag_item ]
+    if [not good] [ start_drag d_none, 0 ]
+    = 0
+]
+
+fn go_on [] int [
+    float x = eye.comp_x kit.mx
+    float y = eye.comp_y kit.my
+    float dx = x sub from_x
+    float dy = y sub from_y
+    if [drag eq d_text] [
+        if [kit.moved and writer.text_layer ge 0] [ writer.text_press x, y, true, false ]
+        = 0
+    ]
+    if [drag eq d_path] [
+        if [kit.moved] [
+            begun = true
+            draft.path_drag x, y
+        ]
+        = 0
+    ]
+    if [not begun] [
+        if [not kit.moved] [ = 0 ]
+        begin_drag []
+    ]
+    if [drag eq d_none or drag eq d_box or drag eq d_zoom or drag eq d_words] [ = 0 ]
+    changed_it = true
+    if [drag eq d_move] [ = move.move_to dx, dy, kit.shift ]
+    if [drag eq d_scale] [ = move.scale_to dx, dy, kit.shift, kit.alt ]
+    if [drag eq d_turn] [ = move.turn_to x, y, kit.shift ]
+    if [drag eq d_anchor] [ = move.anchor_to dx, dy ]
+    if [drag eq d_arrow] [ = move.axis_to dx, dy ]
+    if [drag eq d_aim] [ = bulbs.aim_drag dx, dy ]
+    if [drag eq d_shape] [ = shape_drag [] ]
+    if [drag eq d_point] [ = ways.point_drag drag_item, x, y ]
+    if [drag eq d_way] [ = ways.way_drag dx, dy ]
+    if [drag eq d_zone] [ = zones.box_drag x, y ]
+    if [drag eq d_soft] [ = soft.soft_drag kit.mx, kit.my ]
+    if [drag eq d_camera] [ = ways.camera_drag kit.move_x, kit.move_y ]
+    if [drag eq d_guide] [
+        float at = y
+        if [snap.guide_upright drag_item] [ at = x ]
+        snap.guide_put drag_item, [eye.nearest_whole at]
+    ]
+    = 0
+]
+
+fn pick_in_box [] int [
+    float x0 = eye.least from_x, [eye.comp_x kit.mx]
+    float x1 = eye.most from_x, [eye.comp_x kit.mx]
+    float y0 = eye.least from_y, [eye.comp_y kit.my]
+    float y1 = eye.most from_y, [eye.comp_y kit.my]
+    if [draft.path_now ge 0] [
+        = draft.path_box [eye.across x0], [eye.down_at y0], [eye.across x1], [eye.down_at y1], kit.shift
+    ]
+    if [not kit.shift] [ s.clear_selection [] ]
+    int i = 0
+    while [i lt m.comps[s.comp].count] [
+        int l = m.comps[s.comp].order[i]
+        i = i add 1
+        if [not geo.can_pick l or m.layers[l].picked] [ continue ]
+        if [not geo.around l] [ continue ]
+        if [space.left_edge gt x1 or space.right_edge lt x0 or space.top_edge gt y1 or space.bottom_edge lt y0] [ continue ]
+        # What fills the picture is only meant when the box holds all of it.
+        bool ground = space.left_edge le 0.0 and space.top_edge le 0.0 and space.right_edge ge m.comps[s.comp].w and space.bottom_edge ge m.comps[s.comp].h
+        if [ground] [ if [x0 gt 0.0 or y0 gt 0.0 or x1 lt m.comps[s.comp].w or y1 lt m.comps[s.comp].h] [ continue ] ]
+        s.pick_layer l, 1
+    ]
+    = 0
+]
+
+fn finish_drag [] int [
+    int kind = drag
+    bool real = begun and changed_it
+    int item = drag_item
+    start_drag d_none, 0
+    soft.soft_end []
+    if [kind eq d_path] [ = draft.path_release [] ]
+    if [kind eq d_zoom] [
+        if [not kit.moved] [
+            int way = 1
+            if [kit.alt] [ way = 0 sub 1 ]
+            = eye.eye_step way, kit.mx, kit.my
+        ]
+        float x = eye.comp_x kit.mx
+        float y = eye.comp_y kit.my
+        = eye.eye_show [eye.least from_x, x], [eye.least from_y, y], [eye.most from_x, x], [eye.most from_y, y]
+    ]
+    if [kind eq d_words] [ = new_words [] ]
+    if [kind eq d_box] [
+        if [kit.moved] [ = pick_in_box [] ]
+        if [draft.path_now ge 0] [
+            if [draft.marked_points [] gt 0] [ = draft.path_unmark [] ]
+            s.clear_rows []
+            = 0
+        ]
+        if [not kit.shift] [ s.clear_selection [] ]
+        = 0
+    ]
+    if [kind eq d_move and not real] [
+        # A plain click on one of several selects only that one.
+        if [item ge 0 and was_picked] [
+            if [kit.shift] [ = s.pick_layer item, 1 ]
+            = s.pick_layer item, 0
+        ]
+        if [item lt 0] [ s.clear_selection [] ]
+        = 0
+    ]
+    snap.snap_clear []
+    if [not real] [ = 0 ]
+    if [kind eq d_move] [ = s.done 'Move', 0 ]
+    if [kind eq d_scale] [ = s.done 'Scale', 0 ]
+    if [kind eq d_turn] [ = s.done 'Rotate', 0 ]
+    if [kind eq d_anchor] [ = s.done 'Move anchor point', 0 ]
+    if [kind eq d_arrow] [ = s.done 'Move', 0 ]
+    if [kind eq d_aim] [ = s.done 'Aim light', 0 ]
+    if [kind eq d_camera] [ = s.done 'Move camera', 0 ]
+    if [kind eq d_point] [ = s.done 'Move point', 0 ]
+    if [kind eq d_way] [ = s.done 'Change motion path', 0 ]
+    if [kind eq d_zone] [ = s.done [zones.box_step []], 0 ]
+    if [kind eq d_soft] [
+        if [item eq 1] [ = s.done 'Change mask expansion', 0 ]
+        = s.done 'Change mask feather', 0
+    ]
+    if [kind eq d_guide] [
+        # Out of the picture is away.
+        if [not in_eye []] [
+            m.free_guide item
+            = s.done 'Remove guide', 0
+        ]
+        = s.done 'Move guide', 0
+    ]
+    if [kind eq d_shape] [
+        s.tool = s.tool_select
+        if [shape_path ge 0] [ = s.done 'Add mask', 0 ]
+        s.same_step 83
+        = s.done 'Add shape', 83
+    ]
+    = 0
+]
+fn in_eye [] bool [
+    = kit.mx ge eye.eye_x and kit.my ge eye.eye_y and kit.mx lt eye.eye_x add eye.eye_w and kit.my lt eye.eye_y add eye.eye_h
+]
+
+fn cancel_drag [] int [
+    int kind = drag
+    bool real = begun and changed_it
+    start_drag d_none, 0
+    kit.drop_hold []
+    draft.path_cancel []
+    soft.soft_end []
+    snap.snap_clear []
+    if [kind eq d_shape and real and shape_layer ge 0] [
+        s.undo []
+        = 0
+    ]
+    if [real or kind eq d_path] [ s.revert [] ]
+    = 0
+]
+
+# --- Looking around
+
+fn look_around [bool panning] int [
+    float x = eye.eye_x
+    float y = eye.eye_y
+    float w = eye.eye_w
+    float h = eye.eye_h
+    int middle = kit.id panel_id, 2
+    if [kit.on x, y, w, h] [
+        if [kit.wheel_y ne 0.0] [
+            if [kit.shift] [ eye.eye_pan [kit.wheel_y mul 60.0], 0.0 ]
+            else [ eye.eye_wheel kit.wheel_y, kit.mx, kit.my ]
+            kit.wheel_y = 0.0
+            kit.again []
+        ]
+        if [kit.wheel_x ne 0.0] [
+            eye.eye_pan [0.0 sub [kit.wheel_x mul 60.0]], 0.0
+            kit.wheel_x = 0.0
+            kit.again []
+        ]
+    ]
+    if [kit.touch_with 2, middle, x, y, w, h] [ mine = true ]
+    if [kit.held middle] [
+        if [kit.dx ne 0.0 or kit.dy ne 0.0] [ eye.eye_pan kit.dx, kit.dy ]
+        kit.cursor rve.cursor_grab
+        = 1
+    ]
+    = 0
+]
+
+# --- Painting over the picture
+
+fn outline [int l, int color, float thick, int alpha] int [
+    if [not geo.box_of l] [ = 0 ]
+    float t = s.playhead
+    if [not space.quad l, t, geo.box_x0, geo.box_y0, geo.box_x1, geo.box_y1] [ = 0 ]
+    eye.line_start []
+    int i = 0
+    while [i lt 4] [
+        eye.line_to [eye.across space.qx[i]], [eye.down_at space.qy[i]]
+        i = i add 1
+    ]
+    eye.line_paint true, [thick add 1.6], 0, [alpha div 5]
+    = eye.line_paint true, thick, color, alpha
+]
+
+fn paint_frame [] int [
+    eye.line_start []
+    int i = 0
+    while [i lt 8] [
+        eye.line_to [eye.across move.frame_x[i]], [eye.down_at move.frame_y[i]]
+        i = i add 2
+    ]
+    eye.line_show true, 1.2, look.ac
+    if [move.frame_anchor] [ eye.anchor_mark [eye.across move.frame_ax], [eye.down_at move.frame_ay], [hot eq h_anchor or drag eq d_anchor] ]
+    if [s.tool ne s.tool_select] [ = 0 ]
+    if [[drag eq d_move and begun] or drag eq d_turn or drag eq d_arrow] [ = 0 ]
+    i = 0
+    while [i lt 8] [
+        if [handle_shown i] [
+            bool near = drag eq d_none and hot eq h_handle and hot_item eq i
+            if [drag eq d_scale and drag_item eq i] [ near = true ]
+            eye.grip [eye.across move.frame_x[i]], [eye.down_at move.frame_y[i]], near
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn two [float a, str between, float b, int places] str [ = kit.join3 [kit.number_text a, places], between, [kit.number_text b, places] ]
+
+fn paint_hint [] int [
+    if [drag eq d_soft or [drag eq d_none and hot eq h_soft]] [
+        int which = hot_item
+        if [drag eq d_soft] [ which = drag_item ]
+        = eye.tag [kit.mx add 16.0], [kit.my add 18.0], [soft.soft_words which], 0
+    ]
+    if [not begun or not changed_it] [ = 0 ]
+    float x = kit.mx add 16.0
+    float y = kit.my add 18.0
+    if [drag eq d_move] [ = eye.tag x, y, [two move.moved_x, ', ', move.moved_y, 1], 0 ]
+    if [drag eq d_scale] [ = eye.tag x, y, [kit.join [two [move.scaled_x mul 100.0], ' × ', [move.scaled_y mul 100.0], 1], ' %'], 0 ]
+    if [drag eq d_turn] [ = eye.tag x, y, [kit.join [kit.number_text move.turn_shown, 1], '°'], 0 ]
+    if [drag eq d_arrow] [ = eye.tag x, y, [kit.number_text move.axis_moved, 1], 0 ]
+    if [drag eq d_aim] [ = eye.tag x, y, [bulbs.aim_words []], 0 ]
+    if [drag eq d_shape] [ = eye.tag x, y, [two drawn_w, ' × ', drawn_h, 0], 0 ]
+    if [drag eq d_guide] [ = eye.tag x, y, [kit.number_text [snap.guide_at drag_item], 0], 0 ]
+    = 0
+]
+
+fn paint_box [] int [
+    if [drag ne d_box and drag ne d_zoom and drag ne d_words] [ = 0 ]
+    if [not kit.moved] [ = 0 ]
+    float x = eye.across from_x
+    float y = eye.down_at from_y
+    float x0 = eye.least x, kit.mx
+    float y0 = eye.least y, kit.my
+    float w = eye.magnitude [kit.mx sub x]
+    float h = eye.magnitude [kit.my sub y]
+    rve.paint_fill x0, y0, w, h, look.ac, 36
+    = rve.paint_ring x0, y0, w, h, 0.0, 1.0, look.ac, 255
+]
+
+fn paint_over [bool over] int [
+    bool quiet_now = s.playing
+    if [drag eq d_none and hot eq h_layer and over and not quiet_now and s.tool ne s.tool_text] [
+        if [not m.layers[hot_item].picked] [ outline hot_item, look.ac, 1.4, 255 ]
+    ]
+    if [not strip.shapes_on or quiet_now] [ = 0 ]
+    int i = 0
+    int count = s.picked_count []
+    while [i lt count and i lt 50] [
+        int l = s.picked_layer i
+        i = i add 1
+        if [l lt 0] [ continue ]
+        draft.masks_paint l
+        if [move.frame_kind eq 2 and geo.can_pick l] [ outline l, look.ac, 1.0, 200 ]
+    ]
+    ways.way_paint [over and drag eq d_none and hot eq h_way]
+    if [frame_shown []] [ paint_frame [] ]
+    if [s.tool eq s.tool_select or s.tool eq s.tool_pen] [ draft.path_paint kit.mx, kit.my, [over and drag eq d_none] ]
+    if [s.tool eq s.tool_select and soft.soft_part ge 0] [
+        int one = 0
+        if [drag eq d_soft] [ one = drag_item ]
+        if [drag eq d_none and hot eq h_soft] [ one = hot_item ]
+        soft.soft_paint one, [draft.mask_color soft.soft_part]
+    ]
+    int arrow = 0 sub 1
+    if [drag eq d_arrow] [ arrow = drag_item ]
+    if [drag eq d_none and hot eq h_arrow] [ arrow = hot_item ]
+    int lamp = 0 sub 1
+    if [drag eq d_none and hot eq h_layer] [ lamp = hot_item ]
+    bulbs.aim_find []
+    bulbs.lamps_paint lamp, [drag eq d_aim or [drag eq d_none and hot eq h_aim]]
+    if [arrows_shown [] and s.tool eq s.tool_select] [ ways.arrows_paint arrow ]
+    int zone = 0
+    if [drag eq d_zone] [ zone = drag_item ]
+    if [drag eq d_none and hot eq h_zone] [ zone = hot_item ]
+    zones.boxes_paint zones.box_part, zone
+    if [zone gt 0] [ eye.tag [kit.mx add 16.0], [kit.my add 18.0], [zones.box_words []], 0 ]
+    int point = 0 sub 1
+    if [drag eq d_point] [ point = drag_item ]
+    if [drag eq d_none and hot eq h_point] [ point = hot_item ]
+    ways.points_paint point
+    if [drag eq d_point and begun] [ if [ways.is_track drag_item] [
+        if [ways.point_show drag_item] [ strip.loupe [eye.comp_x geo.got_x], [eye.comp_y geo.got_y] ]
+    ] ]
+    = 0
+]
+
+# A line at the top of the picture that says what the tool does here.
+fn hint_words [] str [
+    if [is_shape_tool s.tool and draws_mask []] [ = 'Draws a mask on the selected layer' ]
+    if [s.tool eq s.tool_pen] [
+        if [draft.pen_open] [ = 'Click for corners, drag for curves. Enter finishes' ]
+        if [draft.path_now lt 0 and draft.mask_target [] ge 0] [ = 'Draws a mask on the selected layer' ]
+    ]
+    if [s.tool eq s.tool_camera and ways.camera_now [] ge 0] [ = 'Drag to orbit, Shift to pan, Ctrl to move closer' ]
+    = null
+]
+
+# --- From other panels and programs
+
+fn take_drops [] int [
+    int count = m.comps[s.comp].count
+    if [kit.dropped and in_eye [] and count gt seen_count and s.picked_count [] gt 0] [
+        # The file is in the composition already; it belongs under the mouse.
+        int l = s.first_picked []
+        geo.write_position l, [eye.nearest_whole [eye.comp_x kit.mx]], [eye.nearest_whole [eye.comp_y kit.my]], 0.0
+        s.same_step 84
+        s.done 'Add to composition', 84
+    ]
+    seen_count = count
+    if [s.drag_kind eq s.drag_none or not in_eye []] [ = 0 ]
+    float x = eye.comp_x kit.mx
+    float y = eye.comp_y kit.my
+    int l = 0 sub 1
+    if [s.drag_kind eq s.drag_effect or s.drag_kind eq s.drag_preset] [
+        l = geo.pick_at x, y, [0 sub 1]
+        if [l lt 0] [ = 0 ]
+        outline l, look.ac, 2.0, 255
+    ]
+    = s.drop_in_picture l, [eye.nearest_whole x], [eye.nearest_whole y]
+]
+
+fn sample_color [] int [
+    if [not in_eye []] [ = 0 ]
+    int color = strip.color_at kit.mx, kit.my
+    if [color lt 0] [ = 0 ]
+    if [kit.sample] [ = kit.sampled color ]
+    if [not kit.sampling] [ = 0 ]
+    float x = kit.mx add 14.0
+    float y = kit.my add 14.0
+    rve.paint_round [x sub 2.0], [y sub 2.0], 30.0, 30.0, 8.0, eye.grip_white, 255
+    = rve.paint_round x, y, 26.0, 26.0, 6.0, color, 255
+]
+
+# --- Keys
+
+fn tool_keys [] int [
+    if [kit.key eq 0 or kit.typing] [ = 0 ]
+    # A chord that is asked is used up.
+    if [drag ne d_none] [ if [kit.chord 'Escape'] [ = cancel_drag [] ] ]
+    shape_keys []
+    if [draft.pen_open] [
+        if [kit.chord 'Enter' or kit.chord 'Escape'] [ = draft.pen_finish [] ]
+    ]
+    if [not mine] [ = 0 ]
+    if [draft.marked_points [] gt 0] [
+        if [kit.chord 'Delete' or kit.chord 'Backspace'] [ if [not draft.path_delete []] [ s.delete [] ] ]
+        if [kit.chord 'Escape'] [ = draft.path_unmark [] ]
+    ]
+    if [kit.chord 'Escape'] [
+        if [s.tool ne s.tool_select] [
+            s.tool = s.tool_select
+            = 0
+        ]
+        if [draft.path_now ge 0] [ = s.clear_rows [] ]
+        = s.clear_selection []
+    ]
+    = 0
+]
+
+int placed_work = 0
+fn draw_picture [float x, float y, float w, float h] int [
+    float all_x = x
+    float all_y = y
+    float all_w = w
+    float all_h = h
+    bool rulers = strip.rulers_on and w gt 200.0 and h gt 120.0
+    if [rulers] [
+        x = x add strip.ruler_left
+        y = y add strip.ruler_top
+        w = w sub strip.ruler_left
+        h = h sub strip.ruler_top
+    ]
+    if [placed_work ne s.work] [
+        placed_work = s.work
+        eye.eye_forget []
+    ]
+    eye.eye_place x, y, w, h, s.comp
+    if [rulers] [
+        strip.rulers_paint all_x, all_y, all_w, all_h
+        if [kit.on all_x, all_y, all_w, all_h and not in_eye [] and drag eq d_none] [
+            if [kit.my lt y] [ kit.cursor rve.cursor_ns ]
+            else [ kit.cursor rve.cursor_ew ]
+        ]
+        if [kit.touch [kit.id panel_id, 8], x, all_y, w, strip.ruler_top] [ pull_guide false ]
+        if [kit.touch [kit.id panel_id, 9], all_x, y, strip.ruler_left, h] [ pull_guide true ]
+        if [drag eq d_guide and [kit.held [kit.id panel_id, 8] or kit.held [kit.id panel_id, 9]]] [ kit.hold [canvas []] ]
+    ]
+    kit.clip x, y, w, h
+    draft.path_find []
+    soft.soft_find []
+    if [s.tool ne s.tool_pen and draft.pen_open] [ draft.pen_finish [] ]
+    bool typing = writer.text_layer ge 0
+    bool panning = s.tool eq s.tool_hand
+    if [not typing and not kit.typing] [ panning = panning or kit.holding kit.key_space ]
+    look_around panning
+    tool_keys []
+
+    int id = canvas []
+    bool over = kit.over x, y, w, h
+    if [kit.pressed ne 0 and not kit.on x, y, w, h] [ mine = false ]
+    if [not kit.sampling] [
+        if [s.has_comp [] and not typing and not draft.pen_open and drag eq d_none] [
+            if [kit.right_click x, y, w, h] [
+                int under = geo.pick_at [eye.comp_x kit.mx], [eye.comp_y kit.my], [0 sub 1]
+                if [under ge 0] [ menus.layer_menu under ] else [ menus.empty_menu [] ]
+            ]
+        ]
+        bool double = kit.double_click x, y, w, h
+        if [kit.touch id, x, y, w, h] [
+            if [panning] [
+                mine = true
+                start_drag d_pan, 0
+            ] else [
+                move.find_frame []
+                ways.arrows_find []
+                ways.way_find []
+                bulbs.aim_find []
+                press double
+                draft.path_find []
+            ]
+        ]
+    ]
+    if [kit.held id] [
+        if [drag eq d_pan] [ if [kit.dx ne 0.0 or kit.dy ne 0.0] [ eye.eye_pan kit.dx, kit.dy ] ]
+        else [ if [drag ne d_none] [ go_on [] ] ]
+        if [kit.let_go id] [ finish_drag [] ]
+    ] else [
+        # Something took the mouse away in the middle of a drag.
+        if [drag ne d_none] [ finish_drag [] ]
+    ]
+    if [not s.has_comp []] [
+        kit.unclip []
+        = 0
+    ]
+
+    strip.picture_paint []
+    strip.guides_paint []
+    draft.path_find []
+    soft.soft_find []
+    move.find_frame []
+    ways.way_find []
+    ways.arrows_find []
+    bulbs.aim_find []
+    if [drag eq d_none] [
+        put_hot h_none, [0 sub 1]
+        if [over and not panning and not s.playing] [ find_hot [] ]
+    ]
+    paint_over over
+    writer.text_run []
+    snap.snap_paint []
+    paint_box []
+    paint_hint []
+    strip.late_paint []
+    if [m.comps[s.comp].count eq 0 and drag eq d_none] [
+        eye.tag [eye.across [m.comps[s.comp].w div 2.0]], [[eye.down_at [m.comps[s.comp].h div 2.0]] sub 11.0], 'Drop files here, or draw something', 1
+    ]
+    str hint = hint_words []
+    if [hint and [drag eq d_none or s.tool eq s.tool_pen]] [ eye.tag [x add [w div 2.0]], [y add 10.0], hint, 1 ]
+    take_drops []
+    sample_color []
+    if [over or drag ne d_none] [ show_cursor panning ]
+    kit.unclip []
+    if [s.tool eq s.tool_camera and ways.camera_now [] lt 0] [
+        float wide = 124.0
+        if [kit.button_with [kit.id panel_id, 3], [x add [[w sub wide] div 2.0]], [y add 10.0], wide, icons.camera, 'Add camera'] [ s.add_camera [] ]
+    ]
+    = 0
+]
+
+pub fn draw [float x, float y, float w, float h] int [
+    if [not started] [
+        started = true
+        writer.text_init [kit.id panel_id, 4]
+        draft.path_now = 0 sub 1
+    ]
+    kit.panel x, y, w, h
+    if [w lt 60.0 or h lt 80.0] [ = 0 ]
+    if [not s.has_comp []] [
+        start_drag d_none, 0
+        if [writer.text_layer ge 0] [ writer.text_stop [] ]
+        if [kit.empty_with [kit.id panel_id, 5], x, y, w, h, icons.comp, 'No composition open', 'Everything you make lives in a composition.', 'New composition'] [ s.wish = 1 ]
+        = 0
+    ]
+    float picture_h = h sub strip_h
+    # The ground is a little darker than the panels, so the picture stands out.
+    rve.paint_fill x, [y add 12.0], w, [picture_h sub 12.0], [kit.mix look.s1, look.bg, 0.7], 255
+    rve.paint_round x, y, w, 24.0, 12.0, [kit.mix look.s1, look.bg, 0.7], 255
+    draw_picture x, y, w, picture_h
+    if [s.has_comp []] [ strip.strip_paint panel_id, x, [y add picture_h], w, strip_h ]
+    = 0
+]
+
+fn middle_zoom [int way] int [
+    if [not s.has_comp []] [ = 0 ]
+    kit.again []
+    if [in_eye []] [ = eye.eye_step way, kit.mx, kit.my ]
+    = eye.eye_step way, [eye.eye_x add [eye.eye_w div 2.0]], [eye.eye_y add [eye.eye_h div 2.0]]
+]
+pub fn rulers [] int [
+    strip.rulers_on = not strip.rulers_on
+    = kit.again []
+]
+pub fn zoom_in [] int [ = middle_zoom 1 ]
+pub fn zoom_out [] int [ = middle_zoom [0 sub 1] ]
+pub fn zoom_full [] int [
+    if [not s.has_comp []] [ = 0 ]
+    kit.again []
+    = eye.eye_zoom_to 1.0, [eye.eye_x add [eye.eye_w div 2.0]], [eye.eye_y add [eye.eye_h div 2.0]]
+]
+pub fn zoom_fit [] int [
+    if [not s.has_comp []] [ = 0 ]
+    kit.again []
+    = eye.eye_fit []
+]
+
+# Moves what is selected, points of a path before layers, by pixels of the
+# composition. One step to undo for keys in a row.
+pub fn nudge [float dx, float dy] int [
+    if [not s.has_comp [] or drag ne d_none] [ = 0 ]
+    kit.again []
+    if [draft.path_now ge 0] [ if [draft.path_nudge dx, dy] [ = 1 ] ]
+    if [move.nudge_by dx, dy eq 0] [ = 0 ]
+    = s.done 'Move', 80
+]

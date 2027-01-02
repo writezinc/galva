@@ -1,0 +1,2927 @@
+# The project: compositions, layers, their parts and properties, keyframes,
+# paths and imported files. Nothing here draws or touches a window, so the
+# editor, the render workers and the command line all share it.
+#
+# Everything lives in growing arrays and is named by its slot. A slot stays the
+# same through undo, saving and loading, and in every worker process, so it is
+# safe to keep one. Never keep a pointer into these arrays across a call that
+# can add something. Strings stored in the model are owned by the model.
+use './catalog.zn' as cat
+use './fx_specs.zn' as fx
+link 'm'
+extern fn sqrt [float x] float
+extern fn exp [float x] float
+extern fn cos [float x] float
+extern fn atan2 [float y, float x] float
+extern fn floor [float x] float
+extern fn memcpy [ptr int to, ptr int from, long n] ptr int
+
+# Layer kinds.
+pub int l_solid = 1
+pub int l_shape = 2
+pub int l_text = 3
+pub int l_image = 4
+pub int l_video = 5
+pub int l_audio = 6
+pub int l_null = 7
+pub int l_adjust = 8
+pub int l_camera = 9
+pub int l_comp = 10
+pub int l_light = 11
+
+# Asset kinds.
+pub int a_image = 1
+pub int a_video = 2
+pub int a_audio = 3
+
+# Track mattes.
+pub int matte_none = 0
+pub int matte_alpha = 1
+pub int matte_alpha_inverted = 2
+pub int matte_luma = 3
+pub int matte_luma_inverted = 4
+
+# How a keyframe is entered and left. Bounce and spring only make sense for
+# leaving: they shape the whole way to the next keyframe.
+pub int k_linear = 0
+pub int k_bezier = 1
+pub int k_hold = 2
+pub int k_bounce = 3
+pub int k_spring = 4
+
+pub struct Path [
+    pub bool used
+    pub bool closed
+    pub int n
+    pub int room
+    # Six numbers a point: x, y, incoming handle x, y, outgoing handle x, y.
+    # Handles are relative to their point.
+    pub ptr float d
+]
+
+pub struct Key [
+    # Frames in the layer's own time.
+    pub float t
+    pub arr float 4 v
+    pub int in_kind
+    pub int out_kind
+    # Influence, 0 to 1 of the time to the neighbouring keyframe.
+    pub float in_ease
+    pub float out_ease
+    # Units a frame at this keyframe, used by bezier.
+    pub arr float 4 in_speed
+    pub arr float 4 out_speed
+    # Handles of the motion path, relative to the value.
+    pub arr float 3 tan_in
+    pub arr float 3 tan_out
+    pub str words
+    pub int path
+    # Selected in the timeline. Not saved.
+    pub bool picked
+]
+
+pub struct Prop [
+    pub bool used
+    pub int layer
+    pub int part
+    pub int param
+    pub arr float 4 v
+    pub str words
+    pub int path
+    pub int count
+    pub int room
+    pub ptr Key keys
+    pub str expr
+    pub bool expr_on
+    # Folded open or selected in the interface. Not saved.
+    pub bool picked
+]
+
+# A shape, mask, text animator or effect on a layer.
+pub struct Part [
+    pub bool used
+    pub int layer
+    pub int entry
+    pub bool on
+    pub str name
+    pub int count
+    pub ptr int props
+    pub bool open
+    pub bool picked
+]
+
+pub struct Layer [
+    pub bool used
+    pub int comp
+    pub int kind
+    pub str name
+    # Visible in [first, last), in frames of the composition.
+    pub int first
+    pub int last
+    # Where the layer's own frame 0 lies, and its speed in percent.
+    pub float start
+    pub float stretch
+    pub int parent
+    pub int matte
+    pub int matte_layer
+    pub int blend
+    pub int asset
+    pub int tint
+    pub bool visible
+    pub bool audible
+    pub bool solo
+    pub bool locked
+    pub bool shy
+    pub bool blur
+    pub bool three
+    pub bool fx
+    pub bool collapse
+    pub bool separate
+    pub bool remap
+    pub bool guide
+    pub int count
+    pub ptr int props
+    pub int parts
+    pub int part_room
+    pub ptr int part
+    pub bool open
+    pub bool picked
+    # What the timeline shows of an open layer: 0 for everything, else a sum of
+    # `rows_...` in session.zn. Not saved.
+    pub int shown
+]
+
+pub struct Comp [
+    pub bool used
+    pub str name
+    pub int w
+    pub int h
+    pub float fps
+    pub int frames
+    pub int background
+    pub int work_first
+    pub int work_last
+    # Motion blur: degrees of the shutter, its phase and samples a frame.
+    pub bool blur
+    pub float shutter
+    pub float phase
+    pub int samples
+    # Top layer first.
+    pub int count
+    pub int room
+    pub ptr int order
+]
+
+pub struct Asset [
+    pub bool used
+    pub int kind
+    pub str path
+    pub str name
+    pub int w
+    pub int h
+    pub float fps
+    pub int frames
+    pub bool sound
+    pub bool missing
+]
+
+# Guides over the picture: composition, 1 for upright, place. Not drawn.
+pub ptr float guide_list = null
+pub int guide_count = 0
+int guide_room = 0
+
+pub fn new_guide [int c, bool upright, float at_place] int [
+    if [guide_count eq guide_room] [
+        guide_room = guide_room mul 2 add 16
+        if [guide_list] [ guide_list = sys.realloc guide_list, [guide_room mul 3] ]
+        else [ guide_list = sys.alloc [guide_room mul 3] ]
+    ]
+    guide_list[guide_count mul 3] = c
+    guide_list[guide_count mul 3 add 1] = upright as int
+    guide_list[guide_count mul 3 add 2] = at_place
+    guide_count = guide_count add 1
+    = guide_count sub 1
+]
+pub fn free_guide [int i] int [
+    int k = i mul 3
+    guide_count = guide_count sub 1
+    while [k lt [guide_count mul 3]] [
+        guide_list[k] = guide_list[k add 3]
+        k = k add 1
+    ]
+    = 0
+]
+
+# Markers: places in the time of a composition or of a layer, with a few words.
+# The list is in the order of time, whoever they belong to.
+pub struct Marker [
+    # The composition, or -1 when it is a layer's.
+    pub int comp
+    pub int layer
+    # Frames, in the layer's own time when it has one, and how long it lasts.
+    pub float t
+    pub float long
+    pub int tint
+    pub str words
+    # Selected in the timeline. Not saved.
+    pub bool picked
+]
+pub ptr Marker markers = null
+pub int marker_count = 0
+int marker_room = 0
+
+# Give the composition or the layer, and -1 for the other. Returns its place.
+pub fn new_marker [int c, int l, float t, float long, int tint, str words] int [
+    if [marker_count eq marker_room] [
+        marker_room = marker_room mul 2 add 16
+        if [markers] [ markers = sys.realloc markers, marker_room ]
+        else [ markers = sys.alloc marker_room ]
+    ]
+    if [long lt 0.0] [ long = 0.0 ]
+    if [tint lt 0 or tint gt 11] [ tint = 0 ]
+    int i = marker_count
+    while [i gt 0] [
+        if [markers[i sub 1].t le t] [ break ]
+        markers[i] = markers[i sub 1]
+        i = i sub 1
+    ]
+    markers[i] = Marker [c, l, t, long, tint, [own words], false]
+    marker_count = marker_count add 1
+    = i
+]
+pub fn free_marker [int i] int [
+    sys.free markers[i].words
+    marker_count = marker_count sub 1
+    while [i lt marker_count] [
+        markers[i] = markers[i add 1]
+        i = i add 1
+    ]
+    = 0
+]
+# Is it the composition's (l is -1), or this layer's?
+pub fn marker_of [int i, int c, int l] bool [
+    if [l ge 0] [ = markers[i].layer eq l ]
+    = markers[i].layer lt 0 and markers[i].comp eq c
+]
+pub fn free_markers [int c, int l] int [
+    int i = marker_count sub 1
+    while [i ge 0] [
+        if [marker_of i, c, l] [ free_marker i ]
+        i = i sub 1
+    ]
+    = 0
+]
+# How many there are, and the one with this number, counted from 0, or -1.
+pub fn count_markers [int c, int l] int [
+    int n = 0
+    int i = 0
+    while [i lt marker_count] [
+        if [marker_of i, c, l] [ n = n add 1 ]
+        i = i add 1
+    ]
+    = n
+]
+pub fn nth_marker [int c, int l, int n] int [
+    int i = 0
+    while [i lt marker_count] [
+        if [marker_of i, c, l] [
+            if [n eq 0] [ = i ]
+            n = n sub 1
+        ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+# The next one after place i of the list, -1 when that was the last.
+pub fn next_marker [int i, int c, int l] int [
+    i = i add 1
+    while [i lt marker_count] [
+        if [marker_of i, c, l] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+# After times were changed: in order again.
+pub fn sort_markers [] int [
+    int i = 1
+    while [i lt marker_count] [
+        Marker one = markers[i]
+        int k = i
+        while [k gt 0] [
+            if [markers[k sub 1].t le one.t] [ break ]
+            markers[k] = markers[k sub 1]
+            k = k sub 1
+        ]
+        markers[k] = one
+        i = i add 1
+    ]
+    = 0
+]
+
+pub ptr Path paths = null
+pub int path_count = 0
+int path_room = 0
+pub ptr Prop props = null
+pub int prop_count = 0
+int prop_room = 0
+int prop_hint = 0
+pub ptr Part parts = null
+pub int part_count = 0
+int part_room = 0
+pub ptr Layer layers = null
+pub int layer_count = 0
+int layer_room = 0
+pub ptr Comp comps = null
+pub int comp_count = 0
+int comp_room = 0
+pub ptr Asset assets = null
+pub int asset_count = 0
+int asset_room = 0
+
+# The composition that is exported when none is named.
+pub int main_comp = 0
+# Grows with every change; see `touch`.
+pub int revision = 1
+
+# Results of `sample`: numbers, words and a path slot. The path is valid until
+# the next call.
+pub float r0 = 0.0
+pub float r1 = 0.0
+pub float r2 = 0.0
+pub float r3 = 0.0
+pub str r_words = ''
+pub int r_path = 0
+
+pub fn touch [] int [
+    revision = revision add 1
+    = revision
+]
+
+pub fn own [str s] str [
+    if [not s] [ = str.slice '', 0, 0 ]
+    = str.slice s, 0, [str.len s]
+]
+
+pub fn low [int a, int b] int [
+    if [a lt b] [ = a ]
+    = b
+]
+pub fn high [int a, int b] int [
+    if [a gt b] [ = a ]
+    = b
+]
+fn magnitude [float x] float [
+    if [x lt 0.0] [ = 0.0 sub x ]
+    = x
+]
+
+# Paths. Slot 0 holds the result of blending two paths.
+
+pub fn new_path [int points, bool closed] int [
+    int i = 1
+    while [i lt path_count] [
+        if [not paths[i].used] [ break ]
+        i = i add 1
+    ]
+    if [path_count eq 0] [ path_count = 1 ]
+    if [i ge path_room] [
+        int room = path_room mul 2 add 64
+        if [paths] [ paths = sys.realloc paths, room ]
+        else [ paths = sys.alloc room ]
+        int k = path_room
+        while [k lt room] [
+            paths[k] = Path [false, false, 0, 0, null]
+            k = k add 1
+        ]
+        path_room = room
+        paths[0].used = true
+    ]
+    if [i ge path_count] [ path_count = i add 1 ]
+    paths[i].used = true
+    paths[i].closed = closed
+    size_path i, points
+    = i
+]
+
+# Room for this many points. Their numbers are not cleared.
+pub fn size_path [int slot, int points] int [
+    if [points gt paths[slot].room] [
+        int room = points mul 2 add 4
+        if [paths[slot].d] [ paths[slot].d = sys.realloc paths[slot].d, [room mul 6] ]
+        else [ paths[slot].d = sys.alloc [room mul 6] ]
+        paths[slot].room = room
+    ]
+    paths[slot].n = points
+    = 0
+]
+
+pub fn set_point [int slot, int i, float x, float y, float ix, float iy, float ox, float oy] int [
+    int at = i mul 6
+    paths[slot].d[at] = x
+    paths[slot].d[at add 1] = y
+    paths[slot].d[at add 2] = ix
+    paths[slot].d[at add 3] = iy
+    paths[slot].d[at add 4] = ox
+    paths[slot].d[at add 5] = oy
+    = 0
+]
+
+pub fn insert_point [int slot, int i, float x, float y] int [
+    int n = paths[slot].n
+    size_path slot, [n add 1]
+    int k = n mul 6 add 5
+    while [k ge [i add 1] mul 6] [
+        paths[slot].d[k] = paths[slot].d[k sub 6]
+        k = k sub 1
+    ]
+    = set_point slot, i, x, y, 0.0, 0.0, 0.0, 0.0
+]
+
+pub fn remove_point [int slot, int i] int [
+    int k = i mul 6
+    int end = [paths[slot].n sub 1] mul 6
+    while [k lt end] [
+        paths[slot].d[k] = paths[slot].d[k add 6]
+        k = k add 1
+    ]
+    paths[slot].n = paths[slot].n sub 1
+    = 0
+]
+
+pub fn copy_path [int to, int from] int [
+    int n = paths[from].n
+    size_path to, n
+    paths[to].closed = paths[from].closed
+    int i = 0
+    while [i lt [n mul 6]] [
+        paths[to].d[i] = paths[from].d[i]
+        i = i add 1
+    ]
+    = to
+]
+
+pub fn free_path [int slot] int [
+    if [slot le 0] [ = 0 ]
+    if [paths[slot].d] [ sys.free paths[slot].d ]
+    paths[slot] = Path [false, false, 0, 0, null]
+    = 0
+]
+
+# Properties.
+
+fn prop_room_for [int slot] int [
+    if [slot ge prop_room] [
+        int room = high [prop_room mul 2 add 512], [slot add 1]
+        if [props] [ props = sys.realloc props, room ]
+        else [ props = sys.alloc room ]
+        prop_room = room
+    ]
+    while [prop_count le slot] [
+        props[prop_count].used = false
+        prop_count = prop_count add 1
+    ]
+    = 0
+]
+
+fn start_prop [int slot, int layer, int part, int param] int [
+    prop_room_for slot
+    props[slot].used = true
+    props[slot].layer = layer
+    props[slot].part = part
+    props[slot].param = param
+    props[slot].v[0] = cat.params[param].d0
+    props[slot].v[1] = cat.params[param].d1
+    props[slot].v[2] = cat.params[param].d2
+    props[slot].v[3] = cat.params[param].d3
+    props[slot].words = null
+    props[slot].path = 0
+    props[slot].count = 0
+    props[slot].room = 0
+    props[slot].keys = null
+    props[slot].expr = null
+    props[slot].expr_on = false
+    props[slot].picked = false
+    int kind = cat.params[param].kind
+    if [kind eq cat.t_text or kind eq cat.t_font] [ props[slot].words = own cat.params[param].words ]
+    if [kind eq cat.t_path] [ props[slot].path = new_path 0, true ]
+    = slot
+]
+
+fn new_prop [int layer, int part, int param] int [
+    int i = prop_hint
+    while [i lt prop_count] [
+        if [not props[i].used] [ break ]
+        i = i add 1
+    ]
+    prop_hint = i add 1
+    = start_prop i, layer, part, param
+]
+
+fn free_key [int p, int k] int [
+    if [props[p].keys[k].words] [ sys.free props[p].keys[k].words ]
+    if [props[p].keys[k].path gt 0] [ free_path props[p].keys[k].path ]
+    = 0
+]
+
+fn free_prop [int p] int [
+    if [p lt 0] [ = 0 ]
+    if [not props[p].used] [ = 0 ]
+    int i = 0
+    while [i lt props[p].count] [
+        free_key p, i
+        i = i add 1
+    ]
+    if [props[p].keys] [ sys.free props[p].keys ]
+    if [props[p].words] [ sys.free props[p].words ]
+    if [props[p].expr] [ sys.free props[p].expr ]
+    if [props[p].path gt 0] [ free_path props[p].path ]
+    props[p].used = false
+    if [p lt prop_hint] [ prop_hint = p ]
+    = 0
+]
+
+pub fn kind_of [int p] int [ = cat.params[props[p].param].kind ]
+pub fn dims_of [int p] int [ = cat.params[props[p].param].dims ]
+pub fn key_name [int p] str [ = cat.params[props[p].param].key ]
+pub fn label_of [int p] str [ = cat.params[props[p].param].label ]
+
+# Cameras and lights stand in the space of a composition and look at the other
+# layers. They have no picture, size or opacity of their own.
+pub fn looks_on [int kind] bool [ = kind eq l_camera or kind eq l_light ]
+
+# Can this kind of layer be lit and throw a shadow?
+fn shines [int kind] bool [
+    = kind eq l_solid or kind eq l_shape or kind eq l_text or kind eq l_image or kind eq l_video or kind eq l_comp
+]
+
+# Which catalogue entries a layer of this kind starts with, or -1.
+pub fn base_entry [int kind, int i] int [
+    if [kind eq l_audio] [
+        if [i eq 0] [ = cat.find_entry cat.in_layer, 'audio' ]
+        if [i eq 1] [ = cat.find_entry cat.in_layer, 'time' ]
+        = 0 sub 1
+    ]
+    if [i eq 0] [ = cat.find_entry cat.in_layer, 'transform' ]
+    if [kind eq l_solid and i eq 1] [ = cat.find_entry cat.in_layer, 'solid' ]
+    if [kind eq l_text and i eq 1] [ = cat.find_entry cat.in_layer, 'text' ]
+    if [kind eq l_camera and i eq 1] [ = cat.find_entry cat.in_layer, 'camera' ]
+    if [kind eq l_light and i eq 1] [ = cat.find_entry cat.in_layer, 'light' ]
+    if [i eq 3] [ if [shines kind] [ = cat.find_entry cat.in_layer, 'material' ] ]
+    if [kind eq l_video or kind eq l_comp] [
+        if [i eq 1] [ = cat.find_entry cat.in_layer, 'time' ]
+        if [i eq 2] [ = cat.find_entry cat.in_layer, 'audio' ]
+    ]
+    = 0 sub 1
+]
+
+fn base_params [int kind] int [
+    int n = 0
+    int i = 0
+    while [i lt 4] [
+        int e = base_entry kind, i
+        if [e ge 0] [ n = n add cat.entries[e].count ]
+        i = i add 1
+    ]
+    = n
+]
+
+# The place of a parameter among the layer's own properties, or -1.
+fn base_place [int kind, int param] int [
+    int at = 0
+    int i = 0
+    while [i lt 4] [
+        int e = base_entry kind, i
+        if [e ge 0] [
+            if [cat.params[param].entry eq e] [ = at add param sub cat.entries[e].first ]
+            at = at add cat.entries[e].count
+        ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn base_param [int kind, int place] int [
+    int i = 0
+    while [i lt 4] [
+        int e = base_entry kind, i
+        if [e ge 0] [
+            if [place lt cat.entries[e].count] [ = cat.entries[e].first add place ]
+            place = place sub cat.entries[e].count
+        ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn empty_list [int n] ptr int [
+    ptr int list = sys.alloc [n add 1]
+    int i = 0
+    while [i lt n] [
+        list[i] = 0 sub 1
+        i = i add 1
+    ]
+    = list
+]
+
+# A property by its key: of the layer itself with part -1, else of that part.
+# Returns -1 when there is none.
+pub fn prop [int layer, int part, str key] int [
+    if [part ge 0] [
+        int i = 0
+        while [i lt parts[part].count] [
+            int p = parts[part].props[i]
+            if [p ge 0] [ if [str.eq [key_name p], key] [ = p ] ]
+            i = i add 1
+        ]
+        = 0 sub 1
+    ]
+    int i = 0
+    while [i lt layers[layer].count] [
+        int p = layers[layer].props[i]
+        if [p ge 0] [ if [str.eq [key_name p], key] [ = p ] ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+# Assets and compositions.
+
+pub fn new_asset [int kind, str path, str name, int w, int h, float fps, int frames, bool sound] int [
+    int i = 0
+    while [i lt asset_count] [
+        if [not assets[i].used] [ break ]
+        i = i add 1
+    ]
+    = put_asset i, kind, path, name, w, h, fps, frames, sound
+]
+
+fn put_asset [int i, int kind, str path, str name, int w, int h, float fps, int frames, bool sound] int [
+    if [i ge asset_room] [
+        int room = high [asset_room mul 2 add 32], [i add 1]
+        if [assets] [ assets = sys.realloc assets, room ]
+        else [ assets = sys.alloc room ]
+        asset_room = room
+    ]
+    while [asset_count le i] [
+        assets[asset_count].used = false
+        asset_count = asset_count add 1
+    ]
+    assets[i] = Asset [true, kind, [own path], [own name], w, h, fps, frames, sound, false]
+    = i
+]
+
+pub fn free_asset [int i] int [
+    if [not assets[i].used] [ = 0 ]
+    sys.free assets[i].path
+    sys.free assets[i].name
+    assets[i].used = false
+    = 0
+]
+
+pub fn new_comp [str name, int w, int h, float fps, int frames] int [
+    int i = 0
+    while [i lt comp_count] [
+        if [not comps[i].used] [ break ]
+        i = i add 1
+    ]
+    = put_comp i, name, w, h, fps, frames
+]
+
+fn put_comp [int i, str name, int w, int h, float fps, int frames] int [
+    if [i ge comp_room] [
+        int room = high [comp_room mul 2 add 32], [i add 1]
+        if [comps] [ comps = sys.realloc comps, room ]
+        else [ comps = sys.alloc room ]
+        comp_room = room
+    ]
+    while [comp_count le i] [
+        comps[comp_count].used = false
+        comp_count = comp_count add 1
+    ]
+    comps[i] = Comp [true, [own name], w, h, fps, frames, 0, 0, frames, false, 180.0, [0.0 sub 90.0], 16, 0, 0, null]
+    = i
+]
+
+# Also removes the layers inside it. Layers that show it elsewhere stay, and
+# show nothing.
+pub fn free_comp [int c] int [
+    if [not comps[c].used] [ = 0 ]
+    int g = guide_count sub 1
+    while [g ge 0] [
+        if [guide_list[g mul 3] eq c] [ free_guide g ]
+        g = g sub 1
+    ]
+    free_markers c, [0 sub 1]
+    while [comps[c].count gt 0] [ free_layer comps[c].order[comps[c].count sub 1] ]
+    if [comps[c].order] [ sys.free comps[c].order ]
+    comps[c].order = null
+    comps[c].room = 0
+    sys.free comps[c].name
+    comps[c].used = false
+    if [main_comp eq c] [ main_comp = 0 ]
+    = 0
+]
+
+# Does this composition show the other one, directly or deeper down? Used to
+# refuse a composition inside itself.
+pub fn shows [int c, int other] bool [
+    if [c eq other] [ = true ]
+    int i = 0
+    while [i lt comps[c].count] [
+        int l = comps[c].order[i]
+        if [layers[l].kind eq l_comp and layers[l].asset ge 0] [
+            if [shows layers[l].asset, other] [ = true ]
+        ]
+        i = i add 1
+    ]
+    = false
+]
+
+# Layers.
+
+pub fn layer_index [int l] int [
+    int c = layers[l].comp
+    int i = 0
+    while [i lt comps[c].count] [
+        if [comps[c].order[i] eq l] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn into_order [int c, int l, int index] int [
+    int n = comps[c].count
+    if [n eq comps[c].room] [
+        int room = n mul 2 add 16
+        if [comps[c].order] [ comps[c].order = sys.realloc comps[c].order, room ]
+        else [ comps[c].order = sys.alloc room ]
+        comps[c].room = room
+    ]
+    if [index lt 0] [ index = 0 ]
+    if [index gt n] [ index = n ]
+    int i = n
+    while [i gt index] [
+        comps[c].order[i] = comps[c].order[i sub 1]
+        i = i sub 1
+    ]
+    comps[c].order[index] = l
+    comps[c].count = n add 1
+    = 0
+]
+
+fn out_of_order [int l] int [
+    int c = layers[l].comp
+    int i = layer_index l
+    if [i lt 0] [ = 0 ]
+    while [i lt [comps[c].count sub 1]] [
+        comps[c].order[i] = comps[c].order[i add 1]
+        i = i add 1
+    ]
+    comps[c].count = comps[c].count sub 1
+    = 0
+]
+
+pub fn move_layer [int l, int index] int [
+    out_of_order l
+    = into_order layers[l].comp, l, index
+]
+
+fn layer_slot [] int [
+    int i = 0
+    while [i lt layer_count] [
+        if [not layers[i].used] [ break ]
+        i = i add 1
+    ]
+    = i
+]
+
+# The label a new layer gets. What makes pictures has a colour, what only helps
+# is gray.
+fn kind_tint [int kind] int [
+    if [kind eq l_solid] [ = 1 ]
+    if [kind eq l_shape] [ = 3 ]
+    if [kind eq l_text] [ = 2 ]
+    if [kind eq l_image] [ = 4 ]
+    if [kind eq l_video] [ = 5 ]
+    if [kind eq l_audio] [ = 8 ]
+    if [kind eq l_comp] [ = 7 ]
+    if [kind eq l_light] [ = 6 ]
+    if [kind eq l_camera] [ = 10 ]
+    = 11
+]
+
+fn put_layer [int i, int c, int kind, str name, int index] int [
+    if [i ge layer_room] [
+        int room = high [layer_room mul 2 add 64], [i add 1]
+        if [layers] [ layers = sys.realloc layers, room ]
+        else [ layers = sys.alloc room ]
+        layer_room = room
+    ]
+    while [layer_count le i] [
+        layers[layer_count].used = false
+        layer_count = layer_count add 1
+    ]
+    int none = 0 sub 1
+    int n = base_params kind
+    layers[i] = Layer [true, c, kind, [own name], 0, comps[c].frames, 0.0, 100.0, none, 0, none, 0, none, [kind_tint kind], true, true, false, false, false, false, false, true, false, false, false, false, n, [empty_list n], 0, 0, null, false, false, 0]
+    into_order c, i, index
+    = i
+]
+
+# Gives a layer or part the properties it does not have yet.
+fn seal_layer [int l] int [
+    int i = 0
+    while [i lt layers[l].count] [
+        if [layers[l].props[i] lt 0] [
+            int p = new_prop l, [0 sub 1], [base_param layers[l].kind, i]
+            layers[l].props[i] = p
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn seal_part [int part] int [
+    int i = 0
+    int first = cat.entries[parts[part].entry].first
+    while [i lt parts[part].count] [
+        if [parts[part].props[i] lt 0] [
+            int p = new_prop parts[part].layer, part, [first add i]
+            parts[part].props[i] = p
+            default_point p
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# The size of a layer in its own pixels. Shapes, text and nulls have none of
+# their own and count as large as the composition.
+pub fn layer_w [int l] int [
+    int kind = layers[l].kind
+    if [kind eq l_solid] [ = props[prop l, [0 sub 1], 'width'].v[0] as int ]
+    if [kind eq l_image or kind eq l_video] [
+        if [layers[l].asset ge 0] [ = assets[layers[l].asset].w ]
+    ]
+    if [kind eq l_comp and layers[l].asset ge 0] [ = comps[layers[l].asset].w ]
+    = comps[layers[l].comp].w
+]
+pub fn layer_h [int l] int [
+    int kind = layers[l].kind
+    if [kind eq l_solid] [ = props[prop l, [0 sub 1], 'height'].v[0] as int ]
+    if [kind eq l_image or kind eq l_video] [
+        if [layers[l].asset ge 0] [ = assets[layers[l].asset].h ]
+    ]
+    if [kind eq l_comp and layers[l].asset ge 0] [ = comps[layers[l].asset].h ]
+    = comps[layers[l].comp].h
+]
+
+# Is the layer's own (0, 0) its middle instead of its top left corner?
+pub fn centered [int l] bool [
+    int kind = layers[l].kind
+    = kind eq l_shape or kind eq l_text or kind eq l_null or kind eq l_camera or kind eq l_light
+]
+
+fn default_point [int p] int [
+    int l = props[p].layer
+    int part = props[p].part
+    if [part lt 0] [ = 0 ]
+    if [cat.entries[parts[part].entry].space ne cat.in_effect] [ = 0 ]
+    if [kind_of p ne cat.t_point] [ = 0 ]
+    float x = props[p].v[0] div 100.0
+    float y = props[p].v[1] div 100.0
+    if [centered l] [
+        x = x sub 0.5
+        y = y sub 0.5
+    ]
+    props[p].v[0] = x mul layer_w l
+    props[p].v[1] = y mul layer_h l
+    = 0
+]
+
+# Does this setting of a light do anything as the light is now?
+fn chosen [int l, str key, int which] bool [
+    int p = prop l, [0 sub 1], key
+    if [props[p].count gt 0 or props[p].expr] [ = true ]
+    = props[p].v[0] as int eq which
+]
+pub fn light_uses [int l, str key] bool [
+    if [str.eq key, 'kind' or str.eq key, 'color' or str.eq key, 'intensity'] [ = true ]
+    if [str.eq key, 'cone' or str.eq key, 'feather'] [ = chosen l, 'kind', 1 ]
+    if [str.eq key, 'falloff' or str.eq key, 'radius' or str.eq key, 'distance'] [
+        if [not [chosen l, 'kind', 0] and not [chosen l, 'kind', 1]] [ = false ]
+        if [str.eq key, 'falloff'] [ = true ]
+        if [chosen l, 'falloff', 1] [ = true ]
+        = str.eq key, 'radius' and [chosen l, 'falloff', 2]
+    ]
+    if [not [chosen l, 'kind', 0] and not [chosen l, 'kind', 1] and not [chosen l, 'kind', 2]] [ = false ]
+    = str.eq key, 'shadows' or [chosen l, 'shadows', 1]
+]
+
+# Where a new light stands from the middle of its composition.
+pub fn light_start [int c] int [
+    from_x = 0.0 sub [[comps[c].w mul 0.2] as int]
+    from_y = 0.0 sub [[comps[c].h mul 0.3] as int]
+    from_z = 0.0 sub [[comps[c].w mul 0.3] as int]
+    = point_at [0.0 sub from_x], [0.0 sub from_y], [0.0 sub from_z]
+]
+pub float from_x = 0.0
+pub float from_y = 0.0
+pub float from_z = 0.0
+
+# The x and y rotation, in tenths of a degree, that make a camera or a light
+# look this way.
+pub float aim_x = 0.0
+pub float aim_y = 0.0
+pub fn point_at [float x, float y, float z] int [
+    float turn = 57.29577951308232
+    aim_x = [atan2 [0.0 sub y], z] mul turn
+    aim_y = [atan2 x, [sqrt [[y mul y] add [z mul z]]]] mul turn
+    aim_x = [floor [aim_x mul 10.0 add 0.5]] div 10.0
+    aim_y = [floor [aim_y mul 10.0 add 0.5]] div 10.0
+    = 0
+]
+
+# A new layer on top of the composition, with every property at its start.
+# `asset` is the imported file or the composition it shows, or -1.
+pub fn new_layer [int c, int kind, str name, int asset] int [
+    int l = put_layer [layer_slot []], c, kind, name, 0
+    layers[l].asset = asset
+    seal_layer l
+    int me = 0 sub 1
+    float cx = comps[c].w div 2.0
+    float cy = comps[c].h div 2.0
+    if [kind eq l_audio] [ = l ]
+    int p = prop l, me, 'position'
+    props[p].v[0] = cx
+    props[p].v[1] = cy
+    props[prop l, me, 'position_x'].v[0] = cx
+    props[prop l, me, 'position_y'].v[0] = cy
+    if [kind eq l_solid] [
+        props[prop l, me, 'width'].v[0] = comps[c].w
+        props[prop l, me, 'height'].v[0] = comps[c].h
+    ]
+    if [kind eq l_camera] [
+        float zoom = comps[c].w mul 1.0
+        props[p].v[2] = 0.0 sub zoom
+        props[prop l, me, 'zoom'].v[0] = zoom
+        props[prop l, me, 'focus'].v[0] = zoom
+        layers[l].three = true
+    ]
+    if [kind eq l_light] [
+        # Above on the left and in front, pointing at the middle.
+        light_start c
+        props[p].v[0] = cx add from_x
+        props[p].v[1] = cy add from_y
+        props[p].v[2] = from_z
+        props[prop l, me, 'position_x'].v[0] = cx add from_x
+        props[prop l, me, 'position_y'].v[0] = cy add from_y
+        props[prop l, me, 'position_z'].v[0] = from_z
+        props[prop l, me, 'rotation_x'].v[0] = aim_x
+        props[prop l, me, 'rotation_y'].v[0] = aim_y
+        layers[l].three = true
+    ]
+    if [not centered l] [
+        p = prop l, me, 'anchor'
+        props[p].v[0] = [layer_w l] div 2.0
+        props[p].v[1] = [layer_h l] div 2.0
+    ]
+    if [asset ge 0 and kind eq l_video] [
+        float long = assets[asset].frames mul comps[c].fps div assets[asset].fps
+        layers[l].last = low comps[c].frames, [long add 0.5] as int
+    ]
+    if [asset ge 0 and kind eq l_comp] [
+        float long = comps[asset].frames mul comps[c].fps div comps[asset].fps
+        layers[l].last = low comps[c].frames, [long add 0.5] as int
+    ]
+    = l
+]
+
+pub fn free_layer [int l] int [
+    if [not layers[l].used] [ = 0 ]
+    int c = layers[l].comp
+    free_markers 0, l
+    out_of_order l
+    while [layers[l].parts gt 0] [ free_part layers[l].part[layers[l].parts sub 1] ]
+    if [layers[l].part] [ sys.free layers[l].part ]
+    int i = 0
+    while [i lt layers[l].count] [
+        free_prop layers[l].props[i]
+        i = i add 1
+    ]
+    sys.free layers[l].props
+    sys.free layers[l].name
+    layers[l].used = false
+    i = 0
+    while [i lt comps[c].count] [
+        int other = comps[c].order[i]
+        if [layers[other].parent eq l] [ layers[other].parent = 0 sub 1 ]
+        if [layers[other].matte_layer eq l] [
+            layers[other].matte_layer = 0 sub 1
+            layers[other].matte = 0
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Would making `parent` the parent of `l` close a circle?
+pub fn parent_allowed [int l, int parent] bool [
+    int steps = 0
+    while [parent ge 0 and steps lt 1000] [
+        if [parent eq l] [ = false ]
+        parent = layers[parent].parent
+        steps = steps add 1
+    ]
+    = true
+]
+
+# Parts.
+
+fn part_slot [] int [
+    int i = 0
+    while [i lt part_count] [
+        if [not parts[i].used] [ break ]
+        i = i add 1
+    ]
+    = i
+]
+
+fn put_part [int i, int l, int entry, str name, int index] int [
+    if [i ge part_room] [
+        int room = high [part_room mul 2 add 64], [i add 1]
+        if [parts] [ parts = sys.realloc parts, room ]
+        else [ parts = sys.alloc room ]
+        part_room = room
+    ]
+    while [part_count le i] [
+        parts[part_count].used = false
+        part_count = part_count add 1
+    ]
+    int n = cat.entries[entry].count
+    parts[i] = Part [true, l, entry, true, [own name], n, [empty_list n], true, false]
+    = part_in i, l, index
+]
+fn part_in [int i, int l, int index] int [
+    int have = layers[l].parts
+    if [have eq layers[l].part_room] [
+        int room = have mul 2 add 8
+        if [layers[l].part] [ layers[l].part = sys.realloc layers[l].part, room ]
+        else [ layers[l].part = sys.alloc room ]
+        layers[l].part_room = room
+    ]
+    if [index lt 0 or index gt have] [ index = have ]
+    int k = have
+    while [k gt index] [
+        layers[l].part[k] = layers[l].part[k sub 1]
+        k = k sub 1
+    ]
+    layers[l].part[index] = i
+    layers[l].parts = have add 1
+    = i
+]
+
+# Adds an effect, mask, shape or animator by its catalogue entry, after the
+# parts that are already there. Effects run in this order.
+pub fn new_part [int l, int entry] int [
+    if [entry lt 0] [ = 0 sub 1 ]
+    int i = put_part [part_slot []], l, entry, cat.entries[entry].label, [0 sub 1]
+    seal_part i
+    = i
+]
+
+pub fn part_index [int part] int [
+    int l = parts[part].layer
+    int i = 0
+    while [i lt layers[l].parts] [
+        if [layers[l].part[i] eq part] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn out_of_parts [int part] int [
+    int l = parts[part].layer
+    int i = part_index part
+    if [i lt 0] [ = 0 ]
+    while [i lt [layers[l].parts sub 1]] [
+        layers[l].part[i] = layers[l].part[i add 1]
+        i = i add 1
+    ]
+    layers[l].parts = layers[l].parts sub 1
+    = 0
+]
+
+pub fn move_part [int part, int index] int [
+    int l = parts[part].layer
+    out_of_parts part
+    int k = layers[l].parts
+    if [index lt 0] [ index = 0 ]
+    if [index gt k] [ index = k ]
+    while [k gt index] [
+        layers[l].part[k] = layers[l].part[k sub 1]
+        k = k sub 1
+    ]
+    layers[l].part[index] = part
+    layers[l].parts = layers[l].parts add 1
+    = 0
+]
+
+# Gives a part to another layer of the same kind of time.
+pub fn give_part [int part, int l] int [
+    out_of_parts part
+    parts[part].layer = l
+    int i = 0
+    while [i lt parts[part].count] [
+        props[parts[part].props[i]].layer = l
+        i = i add 1
+    ]
+    = part_in part, l, layers[l].parts
+]
+pub fn free_part [int part] int [
+    if [not parts[part].used] [ = 0 ]
+    out_of_parts part
+    int i = 0
+    while [i lt parts[part].count] [
+        free_prop parts[part].props[i]
+        i = i add 1
+    ]
+    sys.free parts[part].props
+    sys.free parts[part].name
+    parts[part].used = false
+    = 0
+]
+
+pub fn part_space [int part] int [ = cat.entries[parts[part].entry].space ]
+pub fn part_key [int part] str [ = cat.entries[parts[part].entry].key ]
+
+# Time. The composition's frame and the layer's own frame.
+
+pub fn to_layer [int l, float t] float [ = [t sub layers[l].start] mul 100.0 div layers[l].stretch ]
+pub fn to_comp [int l, float t] float [ = t mul layers[l].stretch div 100.0 add layers[l].start ]
+
+# Keyframes.
+
+fn key_room [int p] int [
+    if [props[p].count lt props[p].room] [ = 0 ]
+    int room = props[p].room mul 2 add 4
+    if [props[p].keys] [ props[p].keys = sys.realloc props[p].keys, room ]
+    else [ props[p].keys = sys.alloc room ]
+    props[p].room = room
+    = 0
+]
+
+# The keyframe at this time, or -1.
+pub fn key_at [int p, float t] int [
+    int i = 0
+    while [i lt props[p].count] [
+        if [[magnitude [props[p].keys[i].t sub t]] lt 0.01] [ = i ]
+        i = i add 1
+    ]
+    = 0 sub 1
+]
+
+fn blank_key [int p, int i, float t] int [
+    props[p].keys[i].t = t
+    int d = 0
+    while [d lt 4] [
+        props[p].keys[i].v[d] = props[p].v[d]
+        props[p].keys[i].in_speed[d] = 0.0
+        props[p].keys[i].out_speed[d] = 0.0
+        if [d lt 3] [
+            props[p].keys[i].tan_in[d] = 0.0
+            props[p].keys[i].tan_out[d] = 0.0
+        ]
+        d = d add 1
+    ]
+    props[p].keys[i].in_kind = k_linear
+    props[p].keys[i].out_kind = k_linear
+    props[p].keys[i].in_ease = 1.0 div 3.0
+    props[p].keys[i].out_ease = 1.0 div 3.0
+    props[p].keys[i].words = null
+    props[p].keys[i].path = 0
+    props[p].keys[i].picked = false
+    = i
+]
+
+fn open_key [int p, float t] int [
+    key_room p
+    int i = props[p].count
+    while [i gt 0] [
+        if [props[p].keys[i sub 1].t le t] [ break ]
+        props[p].keys[i] = props[p].keys[i sub 1]
+        i = i sub 1
+    ]
+    props[p].count = props[p].count add 1
+    = blank_key p, i, t
+]
+
+# Adds a keyframe holding the value the property has at this time, or returns
+# the one that is there.
+pub fn add_key [int p, float t] int [
+    int i = key_at p, t
+    if [i ge 0] [ = i ]
+    sample p, t
+    float a = r0
+    float b = r1
+    float c = r2
+    float d = r3
+    str words = null
+    int path = 0
+    int kind = kind_of p
+    if [kind eq cat.t_text or kind eq cat.t_font] [ words = own r_words ]
+    if [kind eq cat.t_path] [
+        int from = r_path
+        path = new_path paths[from].n, paths[from].closed
+        copy_path path, from
+    ]
+    i = open_key p, t
+    props[p].keys[i].v[0] = a
+    props[p].keys[i].v[1] = b
+    props[p].keys[i].v[2] = c
+    props[p].keys[i].v[3] = d
+    props[p].keys[i].words = words
+    props[p].keys[i].path = path
+    if [not cat.blends kind] [
+        props[p].keys[i].in_kind = k_hold
+        props[p].keys[i].out_kind = k_hold
+    ]
+    = i
+]
+
+# The same keyframe when time runs the other way: t becomes sum - t.
+pub fn turned_key [Key k, float sum] Key [
+    Key r = k
+    r.t = sum sub k.t
+    r.in_kind = k.out_kind
+    if [r.in_kind gt k_hold] [ r.in_kind = k_linear ]
+    r.out_kind = k.in_kind
+    r.in_ease = k.out_ease
+    r.out_ease = k.in_ease
+    int d = 0
+    while [d lt 4] [
+        r.in_speed[d] = 0.0 sub k.out_speed[d]
+        r.out_speed[d] = 0.0 sub k.in_speed[d]
+        if [d lt 3] [
+            r.tan_in[d] = k.tan_out[d]
+            r.tan_out[d] = k.tan_in[d]
+        ]
+        d = d add 1
+    ]
+    = r
+]
+
+fn twin_key [Key k] Key [
+    Key r = k
+    if [k.words] [ r.words = own k.words ]
+    if [k.path gt 0] [
+        r.path = new_path paths[k.path].n, paths[k.path].closed
+        copy_path r.path, k.path
+    ]
+    = r
+]
+# Turns the animation of a property around. What holds until the next keyframe
+# then holds from it on, so there the change comes one `step` later.
+fn mirror_prop [int p, float sum, float step] int [
+    int n = props[p].count
+    if [n eq 0] [ = 0 ]
+    bool jumps = not cat.blends kind_of p
+    ptr Key made = sys.alloc [n mul 2]
+    int count = 0
+    int i = n sub 1
+    while [i ge 0] [
+        bool held_before = i lt n sub 1 and [jumps or props[p].keys[i].out_kind eq k_hold]
+        bool holds_on = false
+        if [i gt 0] [ holds_on = jumps or props[p].keys[i sub 1].out_kind eq k_hold ]
+        # Between two that hold, the one before has said this value already.
+        if [not held_before or [i gt 0 and not holds_on]] [
+            made[count] = turned_key [twin_key props[p].keys[i]], sum
+            if [held_before] [ made[count].in_kind = k_hold ]
+            if [holds_on] [ made[count].out_kind = k_hold ]
+            count = count add 1
+        ]
+        if [holds_on] [
+            float wait = props[p].keys[i].t sub props[p].keys[i sub 1].t
+            bool later = wait gt step add 0.01
+            if [later] [ wait = step ]
+            # When that is where the next one lies, and it stays: nothing.
+            bool stays = false
+            if [i gt 1] [ stays = not jumps and props[p].keys[i sub 2].out_kind ne k_hold ]
+            if [later or not stays] [
+                Key next = twin_key props[p].keys[i sub 1]
+                next.t = sum sub props[p].keys[i].t add wait
+                next.in_kind = k_hold
+                next.out_kind = k_hold
+                made[count] = next
+                count = count add 1
+            ]
+        ]
+        i = i sub 1
+    ]
+    i = 0
+    while [i lt n] [
+        free_key p, i
+        i = i add 1
+    ]
+    props[p].count = 0
+    while [props[p].count lt count] [
+        key_room p
+        props[p].keys[props[p].count] = made[props[p].count]
+        props[p].count = props[p].count add 1
+    ]
+    sys.free made
+    = count
+]
+# Everything that moves on a layer goes the other way: what was at t of its own
+# time is then at sum - t.
+pub fn mirror_layer [int l, float sum] int [
+    float step = magnitude [100.0 div layers[l].stretch]
+    int i = 0
+    while [i lt prop_count] [
+        if [props[i].used and props[i].layer eq l] [ mirror_prop i, sum, step ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt marker_count] [
+        if [markers[i].layer eq l] [ markers[i].t = sum sub markers[i].t sub markers[i].long ]
+        i = i add 1
+    ]
+    = sort_markers []
+]
+
+# The value of the last keyframe removed stays as the property's value.
+pub fn remove_key [int p, int i] int [
+    if [i lt 0 or i ge props[p].count] [ = 0 ]
+    if [props[p].count eq 1] [
+        int d = 0
+        while [d lt 4] [
+            props[p].v[d] = props[p].keys[0].v[d]
+            d = d add 1
+        ]
+        if [props[p].keys[0].words] [
+            sys.free props[p].words
+            props[p].words = own props[p].keys[0].words
+        ]
+        if [props[p].keys[0].path gt 0] [ copy_path props[p].path, props[p].keys[0].path ]
+    ]
+    free_key p, i
+    while [i lt [props[p].count sub 1]] [
+        props[p].keys[i] = props[p].keys[i add 1]
+        i = i add 1
+    ]
+    props[p].count = props[p].count sub 1
+    = 1
+]
+
+# Moves a keyframe and returns its new place. One that is already at that time
+# is replaced.
+pub fn move_key [int p, int i, float t] int [
+    int there = key_at p, t
+    if [there eq i] [
+        props[p].keys[i].t = t
+        = i
+    ]
+    if [there ge 0] [
+        Key gone = props[p].keys[there]
+        if [gone.words] [ sys.free gone.words ]
+        if [gone.path gt 0] [ free_path gone.path ]
+        int k = there
+        while [k lt [props[p].count sub 1]] [
+            props[p].keys[k] = props[p].keys[k add 1]
+            k = k add 1
+        ]
+        props[p].count = props[p].count sub 1
+        if [there lt i] [ i = i sub 1 ]
+    ]
+    Key moving = props[p].keys[i]
+    moving.t = t
+    while [i gt 0] [
+        if [props[p].keys[i sub 1].t le t] [ break ]
+        props[p].keys[i] = props[p].keys[i sub 1]
+        i = i sub 1
+    ]
+    while [i lt [props[p].count sub 1]] [
+        if [props[p].keys[i add 1].t ge t] [ break ]
+        props[p].keys[i] = props[p].keys[i add 1]
+        i = i add 1
+    ]
+    props[p].keys[i] = moving
+    = i
+]
+
+pub fn clear_keys [int p, float t] int [
+    if [props[p].count eq 0] [ = 0 ]
+    sample p, t
+    int d = 0
+    props[p].v[0] = r0
+    props[p].v[1] = r1
+    props[p].v[2] = r2
+    props[p].v[3] = r3
+    if [props[p].words] [
+        str words = own r_words
+        sys.free props[p].words
+        props[p].words = words
+    ]
+    if [props[p].path gt 0 and r_path ne props[p].path] [ copy_path props[p].path, r_path ]
+    while [d lt props[p].count] [
+        free_key p, d
+        d = d add 1
+    ]
+    props[p].count = 0
+    = 0
+]
+
+fn limit [int p, float x] float [
+    int param = props[p].param
+    if [x lt cat.params[param].lo] [ = cat.params[param].lo ]
+    if [x gt cat.params[param].hi] [ = cat.params[param].hi ]
+    = x
+]
+
+# Changes a property the way the editor does: an animated one gets a keyframe
+# at this time (layer time), any other simply has the new value.
+pub fn set [int p, float t, float a, float b, float c, float d] int [
+    a = limit p, a
+    if [dims_of p gt 1] [
+        b = limit p, b
+        c = limit p, c
+        d = limit p, d
+    ]
+    if [props[p].count eq 0] [
+        props[p].v[0] = a
+        props[p].v[1] = b
+        props[p].v[2] = c
+        props[p].v[3] = d
+        = 0 sub 1
+    ]
+    int i = add_key p, t
+    props[p].keys[i].v[0] = a
+    props[p].keys[i].v[1] = b
+    props[p].keys[i].v[2] = c
+    props[p].keys[i].v[3] = d
+    = i
+]
+
+pub fn set_one [int p, float t, float a] int [ = set p, t, a, 0.0, 0.0, 0.0 ]
+
+pub fn set_words [int p, float t, str words] int [
+    str mine = own words
+    if [props[p].count eq 0] [
+        if [props[p].words] [ sys.free props[p].words ]
+        props[p].words = mine
+        = 0 sub 1
+    ]
+    int i = add_key p, t
+    if [props[p].keys[i].words] [ sys.free props[p].keys[i].words ]
+    props[p].keys[i].words = mine
+    = i
+]
+
+# The path slot to edit at this time. An animated path gets a keyframe.
+pub fn edit_path [int p, float t] int [
+    if [props[p].count eq 0] [ = props[p].path ]
+    int i = add_key p, t
+    = props[p].keys[i].path
+]
+
+pub fn set_expr [int p, str words, bool on] int [
+    if [props[p].expr] [ sys.free props[p].expr ]
+    props[p].expr = null
+    if [words] [ if [[str.len words] gt 0] [ props[p].expr = own words ] ]
+    props[p].expr_on = on and props[p].expr
+    = 0
+]
+
+# Easy ease: arrive slowly, leave slowly or both.
+pub fn ease_key [int p, int i, bool arriving, bool leaving] int [
+    if [not cat.blends [kind_of p]] [ = 0 ]
+    int d = 0
+    while [d lt 4] [
+        if [arriving] [ props[p].keys[i].in_speed[d] = 0.0 ]
+        if [leaving] [ props[p].keys[i].out_speed[d] = 0.0 ]
+        d = d add 1
+    ]
+    if [arriving] [
+        props[p].keys[i].in_kind = k_bezier
+        props[p].keys[i].in_ease = 1.0 div 3.0
+    ]
+    if [leaving] [
+        props[p].keys[i].out_kind = k_bezier
+        props[p].keys[i].out_ease = 1.0 div 3.0
+    ]
+    = 1
+]
+
+# Evaluation without expressions; see value.zn for the whole story.
+
+fn bezier [float a, float b, float c, float d, float u] float [
+    float v = 1.0 sub u
+    = [a mul v mul v mul v] add [3.0 mul b mul v mul v mul u] add [3.0 mul c mul v mul u mul u] add [d mul u mul u mul u]
+]
+
+# Where on the curve (0, 0) (a, .) (1 - b, .) (1, 1) is the time x?
+pub fn curve_time [float x, float a, float b] float [
+    float c = 1.0 sub b
+    float lo = 0.0
+    float hi = 1.0
+    float u = x
+    int i = 0
+    while [i lt 24] [
+        float at = bezier 0.0, a, c, 1.0, u
+        float off = at sub x
+        if [[magnitude off] lt 0.0000001] [ = u ]
+        if [off gt 0.0] [ hi = u ] else [ lo = u ]
+        float v = 1.0 sub u
+        float slope = [3.0 mul v mul v mul a] add [6.0 mul v mul u mul [c sub a]] add [3.0 mul u mul u mul [1.0 sub c]]
+        float next = 0.5 mul [lo add hi]
+        if [slope gt 0.000001] [
+            float step = u sub [off div slope]
+            if [step gt lo and step lt hi] [ next = step ]
+        ]
+        u = next
+        i = i add 1
+    ]
+    = u
+]
+
+fn bounce [float x] float [
+    float n = 7.5625
+    if [x lt 0.363636] [ = n mul x mul x ]
+    if [x lt 0.727272] [
+        x = x sub 0.545454
+        = n mul x mul x add 0.75
+    ]
+    if [x lt 0.909090] [
+        x = x sub 0.818181
+        = n mul x mul x add 0.9375
+    ]
+    x = x sub 0.954545
+    = n mul x mul x add 0.984375
+]
+
+fn spring [float x] float [
+    if [x ge 1.0] [ = 1.0 ]
+    = 1.0 sub [[exp [0.0 sub [6.5 mul x]]] mul [cos [x mul 18.0]] mul [1.0 sub [x mul x mul x]]]
+]
+
+# One dimension between two keyframes, `u` on the time curve.
+fn between [float a, float b, float leave, float arrive, float before, float after, float long, int out_kind, int in_kind, float u] float [
+    float c1 = a add [leave mul before mul long]
+    float c2 = b sub [arrive mul after mul long]
+    if [out_kind ne k_bezier] [ c1 = a add [[b sub a] mul before] ]
+    if [in_kind ne k_bezier] [ c2 = b sub [[b sub a] mul after] ]
+    = bezier a, c1, c2, b, u
+]
+
+fn is_spatial [int p, int i] bool [
+    if [dims_of p lt 2 or kind_of p ne cat.t_point] [ = false ]
+    int d = 0
+    while [d lt [low 3, [dims_of p]]] [
+        if [props[p].keys[i].tan_out[d] ne 0.0 or props[p].keys[i add 1].tan_in[d] ne 0.0] [ = true ]
+        d = d add 1
+    ]
+    = false
+]
+
+pub arr float 3 on_path = [0.0, 0.0, 0.0]
+
+# The place on the motion path between keyframe i and the next, u from 0 to 1
+# along the curve. Fills on_path.
+pub fn motion_point [int p, int i, float u] int [
+    int d = 0
+    while [d lt 3] [
+        float a = props[p].keys[i].v[d]
+        float b = props[p].keys[i add 1].v[d]
+        on_path[d] = bezier a, [a add props[p].keys[i].tan_out[d]], [b add props[p].keys[i add 1].tan_in[d]], b, u
+        d = d add 1
+    ]
+    = 0
+]
+
+fn length3 [float x, float y, float z] float [ = sqrt [[x mul x] add [y mul y] add [z mul z]] ]
+
+ptr float far = null
+
+# Along a curved motion path the easing decides how far along the path it is,
+# not each axis by itself, so the speed stays even through a bend.
+fn sample_spatial [int p, int i, float x, float long, int out_kind, int in_kind, float before, float after] int [
+    if [not far] [ far = sys.alloc 65 ]
+    far[0] = 0.0
+    int steps = 64
+    int k = 1
+    motion_point p, i, 0.0
+    float px = on_path[0]
+    float py = on_path[1]
+    float pz = on_path[2]
+    float total = 0.0
+    while [k le steps] [
+        motion_point p, i, [k div 64.0]
+        total = total add length3 [on_path[0] sub px], [on_path[1] sub py], [on_path[2] sub pz]
+        far[k] = total
+        px = on_path[0]
+        py = on_path[1]
+        pz = on_path[2]
+        k = k add 1
+    ]
+    float leave = length3 props[p].keys[i].out_speed[0], props[p].keys[i].out_speed[1], props[p].keys[i].out_speed[2]
+    float arrive = length3 props[p].keys[i add 1].in_speed[0], props[p].keys[i add 1].in_speed[1], props[p].keys[i add 1].in_speed[2]
+    float want = 0.0
+    if [out_kind eq k_bounce] [ want = total mul bounce x ]
+    else [
+        if [out_kind eq k_spring] [ want = total mul spring x ]
+        else [
+            float u = curve_time x, before, after
+            want = between 0.0, total, leave, arrive, before, after, long, out_kind, in_kind, u
+        ]
+    ]
+    if [want lt 0.0] [ want = 0.0 ]
+    if [want gt total] [ want = total ]
+    k = 1
+    while [k lt steps and far[k] lt want] [ k = k add 1 ]
+    float span = far[k] sub far[k sub 1]
+    float part = 0.0
+    if [span gt 0.0] [ part = [want sub far[k sub 1]] div span ]
+    motion_point p, i, [[k sub 1 add part] div 64.0]
+    r0 = on_path[0]
+    r1 = on_path[1]
+    r2 = on_path[2]
+    = 0
+]
+
+# The path between two others. Different numbers of points can not be blended
+# point by point, so the nearer one is shown.
+fn blend_paths [int a, int b, float u] int [
+    if [paths[a].n ne paths[b].n] [
+        if [u lt 0.5] [ = a ]
+        = b
+    ]
+    int n = paths[a].n
+    size_path 0, n
+    paths[0].closed = paths[a].closed
+    int i = 0
+    while [i lt [n mul 6]] [
+        paths[0].d[i] = paths[a].d[i] add [[paths[b].d[i] sub paths[a].d[i]] mul u]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn take_key [int p, int i] int [
+    r0 = props[p].keys[i].v[0]
+    r1 = props[p].keys[i].v[1]
+    r2 = props[p].keys[i].v[2]
+    r3 = props[p].keys[i].v[3]
+    r_words = props[p].keys[i].words
+    r_path = props[p].keys[i].path
+    = 0
+]
+
+# The value at a time in the layer's own frames, without its expression.
+pub fn sample [int p, float t] int [
+    int n = props[p].count
+    if [n eq 0] [
+        r0 = props[p].v[0]
+        r1 = props[p].v[1]
+        r2 = props[p].v[2]
+        r3 = props[p].v[3]
+        r_words = props[p].words
+        r_path = props[p].path
+        = 0
+    ]
+    if [t le props[p].keys[0].t] [ = take_key p, 0 ]
+    if [t ge props[p].keys[n sub 1].t] [ = take_key p, [n sub 1] ]
+    int i = 0
+    int top = n sub 1
+    while [top sub i gt 1] [
+        int mid = [i add top] div 2
+        if [props[p].keys[mid].t le t] [ i = mid ] else [ top = mid ]
+    ]
+    int out_kind = props[p].keys[i].out_kind
+    int in_kind = props[p].keys[i add 1].in_kind
+    int kind = kind_of p
+    if [out_kind eq k_hold or not cat.blends kind or t eq props[p].keys[i].t] [ = take_key p, i ]
+    float long = props[p].keys[i add 1].t sub props[p].keys[i].t
+    float x = [t sub props[p].keys[i].t] div long
+    float before = 1.0 div 3.0
+    float after = before
+    if [out_kind eq k_bezier] [ before = props[p].keys[i].out_ease ]
+    if [in_kind eq k_bezier] [ after = props[p].keys[i add 1].in_ease ]
+    if [is_spatial p, i] [ = sample_spatial p, i, x, long, out_kind, in_kind, before, after ]
+    float u = x
+    float eased = 0.0
+    bool shaped = out_kind eq k_bounce or out_kind eq k_spring
+    if [out_kind eq k_bounce] [ eased = bounce x ]
+    if [out_kind eq k_spring] [ eased = spring x ]
+    if [not shaped and [out_kind eq k_bezier or in_kind eq k_bezier]] [ u = curve_time x, before, after ]
+    if [kind eq cat.t_path] [
+        if [not shaped] [
+            eased = between 0.0, 1.0, props[p].keys[i].out_speed[0], props[p].keys[i add 1].in_speed[0], before, after, long, out_kind, in_kind, u
+        ]
+        r_path = blend_paths props[p].keys[i].path, props[p].keys[i add 1].path, eased
+        = 0
+    ]
+    arr float 4 r = [0.0, 0.0, 0.0, 0.0]
+    int d = 0
+    int dims = dims_of p
+    while [d lt dims] [
+        float a = props[p].keys[i].v[d]
+        float b = props[p].keys[i add 1].v[d]
+        if [shaped] [ r[d] = a add [[b sub a] mul eased] ]
+        else [ r[d] = between a, b, props[p].keys[i].out_speed[d], props[p].keys[i add 1].in_speed[d], before, after, long, out_kind, in_kind, u ]
+        d = d add 1
+    ]
+    r0 = r[0]
+    r1 = r[1]
+    r2 = r[2]
+    r3 = r[3]
+    = 0
+]
+
+# The whole project.
+
+pub fn clear [] int [
+    int i = 0
+    while [i lt comp_count] [
+        free_comp i
+        i = i add 1
+    ]
+    i = 0
+    while [i lt asset_count] [
+        free_asset i
+        i = i add 1
+    ]
+    guide_count = 0
+    comp_count = 0
+    asset_count = 0
+    layer_count = 0
+    part_count = 0
+    prop_count = 0
+    prop_hint = 0
+    main_comp = 0
+    = touch []
+]
+
+pub fn init [] int [
+    cat.base []
+    fx.effects []
+    if [path_count eq 0] [ free_path [new_path 0, false] ]
+    = 0
+]
+
+# Text form. One line per thing, in order: assets, compositions, each followed
+# by its layers from the top, their properties and parts. Unknown lines and
+# properties are skipped, so older versions open newer files.
+
+bytes sheet = null
+int sheet_room = 0
+pub int written = 0
+
+fn put [int c] int [
+    if [written add 2 ge sheet_room] [
+        int room = sheet_room mul 2 add 65536
+        bytes bigger = bytes.alloc room
+        if [sheet] [
+            memcpy [[bytes.ptr bigger] as ptr int], [[bytes.ptr sheet] as ptr int], written
+            bytes.free sheet
+        ]
+        sheet = bigger
+        sheet_room = room
+    ]
+    bytes.set sheet, written, c
+    written = written add 1
+    = 0
+]
+fn puts [str s] int [
+    int n = str.len s
+    int i = 0
+    while [i lt n] [
+        put [str.at s, i]
+        i = i add 1
+    ]
+    = 0
+]
+fn put_int [int n] int [
+    put 32
+    if [n lt 0] [
+        put 45
+        n = 0 sub n
+    ]
+    int unit = 1
+    while [[n div unit] ge 10] [ unit = unit mul 10 ]
+    while [unit gt 0] [
+        put [48 add [[n div unit] mod 10]]
+        unit = unit div 10
+    ]
+    = 0
+]
+# Six decimals, without trailing zeros.
+fn put_num [float x] int [
+    put 32
+    if [x lt 0.0] [
+        x = 0.0 sub x
+        if [x ge 0.0000005] [ put 45 ]
+    ]
+    if [not [x lt 2000000000.0]] [ x = 2000000000.0 ]
+    int whole = x as int
+    int part = [[x sub whole] mul 1000000.0 add 0.5] as int
+    if [part ge 1000000] [
+        whole = whole add 1
+        part = 0
+    ]
+    int unit = 1
+    while [[whole div unit] ge 10] [ unit = unit mul 10 ]
+    while [unit gt 0] [
+        put [48 add [[whole div unit] mod 10]]
+        unit = unit div 10
+    ]
+    if [part gt 0] [
+        put 46
+        unit = 100000
+        while [part gt 0] [
+            put [48 add [part div unit]]
+            part = part mod unit
+            unit = unit div 10
+        ]
+    ]
+    = 0
+]
+fn put_words [str s] int [
+    put 32
+    put 39
+    if [s] [
+        int n = str.len s
+        int i = 0
+        while [i lt n] [
+            int c = str.at s, i
+            if [c eq 10] [ put 92 put 110 ]
+            else [
+                if [c eq 39 or c eq 92] [ put 92 ]
+                put c
+            ]
+            i = i add 1
+        ]
+    ]
+    put 39
+    = 0
+]
+fn put_path [str word, int slot] int [
+    puts word
+    put_int paths[slot].closed as int
+    put_int paths[slot].n
+    int i = 0
+    while [i lt [paths[slot].n mul 6]] [
+        put_num paths[slot].d[i]
+        i = i add 1
+    ]
+    = put 10
+]
+
+# Most keys end in many zeros. Numbers that are not there are read as zero, so
+# they are left out.
+fn write_key [int p, int i] int [
+    puts 'key'
+    put_num props[p].keys[i].t
+    int least = written
+    put_int props[p].keys[i].in_kind
+    put_int props[p].keys[i].out_kind
+    put_num props[p].keys[i].in_ease
+    put_num props[p].keys[i].out_ease
+    int d = 0
+    while [d lt 4] [ put_num props[p].keys[i].v[d] d = d add 1 ]
+    d = 0
+    while [d lt 4] [ put_num props[p].keys[i].in_speed[d] d = d add 1 ]
+    d = 0
+    while [d lt 4] [ put_num props[p].keys[i].out_speed[d] d = d add 1 ]
+    d = 0
+    while [d lt 3] [ put_num props[p].keys[i].tan_in[d] d = d add 1 ]
+    d = 0
+    while [d lt 3] [ put_num props[p].keys[i].tan_out[d] d = d add 1 ]
+    while [written sub least ge 2] [
+        if [[bytes.at sheet, [written sub 1]] ne 48 or [bytes.at sheet, [written sub 2]] ne 32] [ break ]
+        written = written sub 2
+    ]
+    put 10
+    if [props[p].keys[i].words] [
+        puts 'keywords'
+        put_words props[p].keys[i].words
+        put 10
+    ]
+    if [props[p].keys[i].path gt 0] [ put_path 'keypath', props[p].keys[i].path ]
+    = 0
+]
+
+fn write_prop [int p] int [
+    if [p lt 0] [ = 0 ]
+    int param = props[p].param
+    puts 'prop'
+    put_int p
+    put 32
+    puts cat.entries[cat.params[param].entry].key
+    put 46
+    puts cat.params[param].key
+    int d = 0
+    int dims = cat.params[param].dims
+    while [d lt dims] [ put_num props[p].v[d] d = d add 1 ]
+    put 10
+    if [props[p].words] [
+        puts 'words'
+        put_words props[p].words
+        put 10
+    ]
+    if [props[p].path gt 0] [ put_path 'path', props[p].path ]
+    if [props[p].expr] [
+        puts 'expr'
+        put_int props[p].expr_on as int
+        put_words props[p].expr
+        put 10
+    ]
+    int i = 0
+    while [i lt props[p].count] [
+        write_key p, i
+        i = i add 1
+    ]
+    = 0
+]
+
+fn flags_of [int l] int [
+    int f = 0
+    if [layers[l].visible] [ f = f add 1 ]
+    if [layers[l].audible] [ f = f add 2 ]
+    if [layers[l].solo] [ f = f add 4 ]
+    if [layers[l].locked] [ f = f add 8 ]
+    if [layers[l].shy] [ f = f add 16 ]
+    if [layers[l].blur] [ f = f add 32 ]
+    if [layers[l].three] [ f = f add 64 ]
+    if [layers[l].fx] [ f = f add 128 ]
+    if [layers[l].collapse] [ f = f add 256 ]
+    if [layers[l].separate] [ f = f add 512 ]
+    if [layers[l].remap] [ f = f add 1024 ]
+    if [layers[l].guide] [ f = f add 2048 ]
+    = f
+]
+
+fn set_flags [int l, int f] int [
+    layers[l].visible = [f band 1] ne 0
+    layers[l].audible = [f band 2] ne 0
+    layers[l].solo = [f band 4] ne 0
+    layers[l].locked = [f band 8] ne 0
+    layers[l].shy = [f band 16] ne 0
+    layers[l].blur = [f band 32] ne 0
+    layers[l].three = [f band 64] ne 0
+    layers[l].fx = [f band 128] ne 0
+    layers[l].collapse = [f band 256] ne 0
+    layers[l].separate = [f band 512] ne 0
+    layers[l].remap = [f band 1024] ne 0
+    layers[l].guide = [f band 2048] ne 0
+    = 0
+]
+
+fn write_part [int part] int [
+    puts 'part'
+    put_int part
+    put_int [cat.entries[parts[part].entry].space]
+    put_int parts[part].on as int
+    put_words cat.entries[parts[part].entry].key
+    put_words parts[part].name
+    put 10
+    int i = 0
+    while [i lt parts[part].count] [
+        write_prop parts[part].props[i]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn write_markers [int c, int l] int [
+    int i = 0
+    while [i lt marker_count] [
+        if [marker_of i, c, l] [
+            puts 'marker'
+            put_num markers[i].t
+            put_num markers[i].long
+            put_int markers[i].tint
+            put_words markers[i].words
+            put 10
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn write_layer [int l] int [
+    puts 'layer'
+    put_int l
+    put_int layers[l].kind
+    put_int layers[l].first
+    put_int layers[l].last
+    put_num layers[l].start
+    put_num layers[l].stretch
+    put_int [flags_of l]
+    put_int layers[l].parent
+    put_int layers[l].matte
+    put_int layers[l].matte_layer
+    put_int layers[l].blend
+    put_int layers[l].asset
+    put_int layers[l].tint
+    put_words layers[l].name
+    put 10
+    write_markers 0, l
+    int i = 0
+    while [i lt layers[l].count] [
+        write_prop layers[l].props[i]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt layers[l].parts] [
+        write_part layers[l].part[i]
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn write_start [] int [
+    written = 0
+    puts 'galva 1'
+    = put 10
+]
+
+pub fn write_text [] str [
+    put 0
+    written = written sub 1
+    bytes piece = bytes.slice sheet, 0, written
+    str text = bytes.to_str piece
+    bytes.free piece
+    = text
+]
+
+# Fills the sheet with the whole project. `written` is its length, and
+# `sheet_bytes` borrows it until the next write.
+pub fn write_project [] int [
+    write_start []
+    puts 'main'
+    put_int main_comp
+    put 10
+    int i = 0
+    while [i lt asset_count] [
+        if [assets[i].used] [
+            puts 'asset'
+            put_int i
+            put_int assets[i].kind
+            put_int assets[i].w
+            put_int assets[i].h
+            put_num assets[i].fps
+            put_int assets[i].frames
+            put_int assets[i].sound as int
+            put_words assets[i].path
+            put_words assets[i].name
+            put 10
+        ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt comp_count] [
+        if [comps[i].used] [
+            puts 'comp'
+            put_int i
+            put_int comps[i].w
+            put_int comps[i].h
+            put_num comps[i].fps
+            put_int comps[i].frames
+            put_int comps[i].background
+            put_int comps[i].work_first
+            put_int comps[i].work_last
+            put_int comps[i].blur as int
+            put_num comps[i].shutter
+            put_num comps[i].phase
+            put_int comps[i].samples
+            put_words comps[i].name
+            put 10
+            int k = 0
+            while [k lt guide_count] [
+                if [guide_list[k mul 3] eq i] [
+                    puts 'guide'
+                    put_int [guide_list[k mul 3 add 1] as int]
+                    put_num guide_list[k mul 3 add 2]
+                    put 10
+                ]
+                k = k add 1
+            ]
+            write_markers i, [0 sub 1]
+            k = 0
+            while [k lt comps[i].count] [
+                write_layer comps[i].order[k]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    = written
+]
+
+pub fn sheet_bytes [] bytes [ = sheet ]
+
+# The project as text. The caller frees it.
+pub fn save_text [] str [
+    write_project []
+    = write_text []
+]
+
+# Reading.
+
+bytes page = null
+int page_len = 0
+int at = 0
+int line = 0
+pub str problem = ''
+pub int problem_line = 0
+# Reading a copied layer gives everything new slots instead of the saved ones.
+bool fresh = false
+# One more than the layer that pasted parts go onto.
+int target_layer = 0
+ptr int renamed = null
+int renamed_room = 0
+
+fn look [] int [
+    if [at ge page_len] [ = 0 ]
+    = [bytes.at page, at] band 255
+]
+fn gap [] int [
+    while [look [] eq 32] [ at = at add 1 ]
+    = 0
+]
+fn next_line [] int [
+    while [at lt page_len and look [] ne 10] [ at = at add 1 ]
+    at = at add 1
+    line = line add 1
+    = 0
+]
+fn word [str w] bool [
+    int n = str.len w
+    if [at add n gt page_len] [ = false ]
+    int i = 0
+    while [i lt n] [
+        if [[[bytes.at page, [at add i]] band 255] ne [str.at w, i]] [ = false ]
+        i = i add 1
+    ]
+    if [at add n lt page_len] [
+        int c = [bytes.at page, [at add n]] band 255
+        if [c ne 32 and c ne 10] [ = false ]
+    ]
+    at = at add n
+    = true
+]
+fn get_num [] float [
+    gap []
+    float sign = 1.0
+    if [look [] eq 45] [
+        sign = 0.0 sub 1.0
+        at = at add 1
+    ]
+    float x = 0.0
+    while [look [] ge 48 and look [] le 57] [
+        x = x mul 10.0 add [look [] sub 48]
+        at = at add 1
+    ]
+    if [look [] eq 46] [
+        at = at add 1
+        float unit = 1.0
+        float part = 0.0
+        while [look [] ge 48 and look [] le 57] [
+            part = part mul 10.0 add [look [] sub 48]
+            unit = unit mul 10.0
+            at = at add 1
+        ]
+        x = x add [part div unit]
+    ]
+    = x mul sign
+]
+fn get_int [] int [
+    float x = get_num []
+    if [x lt 0.0] [ = [x sub 0.5] as int ]
+    = [x add 0.5] as int
+]
+# An owned string.
+fn get_words [] str [
+    gap []
+    if [look [] ne 39] [ = own '' ]
+    at = at add 1
+    bytes out = bytes.alloc [page_len sub at add 1]
+    int n = 0
+    while [at lt page_len] [
+        int c = look []
+        if [c eq 39 or c eq 10] [ break ]
+        if [c eq 92] [
+            at = at add 1
+            c = look []
+            if [c eq 110] [ c = 10 ]
+        ]
+        bytes.set out, n, c
+        n = n add 1
+        at = at add 1
+    ]
+    at = at add 1
+    bytes piece = bytes.slice out, 0, n
+    bytes.free out
+    str text = bytes.to_str piece
+    bytes.free piece
+    if [not text] [ = own '' ]
+    = text
+]
+fn get_path [int slot] int [
+    bool closed = [get_int []] ne 0
+    int n = get_int []
+    if [n lt 0 or n gt 100000] [ = 0 ]
+    size_path slot, n
+    paths[slot].closed = closed
+    int i = 0
+    while [i lt [n mul 6]] [
+        paths[slot].d[i] = get_num []
+        i = i add 1
+    ]
+    = 1
+]
+
+fn remember [int old, int new] int [
+    if [old lt 0 or old gt 1000000] [ = 0 ]
+    if [old ge renamed_room] [
+        int room = old mul 2 add 64
+        if [renamed] [ renamed = sys.realloc renamed, room ]
+        else [ renamed = sys.alloc room ]
+        while [renamed_room lt room] [
+            renamed[renamed_room] = 0 sub 1
+            renamed_room = renamed_room add 1
+        ]
+    ]
+    renamed[old] = new
+    = 0
+]
+
+# Where a copied layer's reference points now: to the copy that came along, or
+# to the original when it lies in the same composition.
+fn follow [int c, int old] int [
+    if [old lt 0] [ = 0 sub 1 ]
+    if [old lt renamed_room] [
+        if [renamed[old] ge 0] [ = renamed[old] ]
+    ]
+    if [old lt layer_count] [
+        if [layers[old].used] [
+            if [layers[old].comp eq c] [ = old ]
+        ]
+    ]
+    = 0 sub 1
+]
+
+# The property named by `entry.param` in the current line, or -1.
+fn get_param [int entry_wanted, int kind] int [
+    gap []
+    int start = at
+    int dot = 0 sub 1
+    while [look [] ne 32 and look [] ne 10 and at lt page_len] [
+        if [look [] eq 46] [ dot = at ]
+        at = at add 1
+    ]
+    if [dot lt 0] [ = 0 sub 1 ]
+    bytes a = bytes.slice page, start, dot
+    bytes b = bytes.slice page, [dot add 1], at
+    str entry = bytes.to_str a
+    str param = bytes.to_str b
+    bytes.free a
+    bytes.free b
+    int found = 0 sub 1
+    if [entry_wanted ge 0] [
+        if [str.eq entry, cat.entries[entry_wanted].key] [ found = cat.find_param entry_wanted, param ]
+    ] else [
+        int i = 0
+        while [i lt 4] [
+            int e = base_entry kind, i
+            if [e ge 0] [
+                if [str.eq cat.entries[e].key, entry] [ found = cat.find_param e, param ]
+            ]
+            i = i add 1
+        ]
+    ]
+    sys.free entry
+    sys.free param
+    = found
+]
+
+fn read_key [int p, int k] int [
+    props[p].keys[k].in_kind = get_int []
+    props[p].keys[k].out_kind = get_int []
+    props[p].keys[k].in_ease = get_num []
+    props[p].keys[k].out_ease = get_num []
+    int d = 0
+    while [d lt 4] [ props[p].keys[k].v[d] = get_num [] d = d add 1 ]
+    d = 0
+    while [d lt 4] [ props[p].keys[k].in_speed[d] = get_num [] d = d add 1 ]
+    d = 0
+    while [d lt 4] [ props[p].keys[k].out_speed[d] = get_num [] d = d add 1 ]
+    d = 0
+    while [d lt 3] [ props[p].keys[k].tan_in[d] = get_num [] d = d add 1 ]
+    d = 0
+    while [d lt 3] [ props[p].keys[k].tan_out[d] = get_num [] d = d add 1 ]
+    = 0
+]
+
+fn read_lines [int into, int index] int [
+    int comp = into
+    int l = target_layer sub 1
+    int part = 0 sub 1
+    int p = 0 sub 1
+    int k = 0 sub 1
+    int first_new = 0 sub 1
+    int none = 0 sub 1
+    int spot = index
+    int d = 0
+    while [at lt page_len] [
+        bool known = false
+        if [word 'key'] [
+            known = true
+            if [p ge 0] [
+                float t = get_num []
+                k = open_key p, t
+                read_key p, k
+                int kind = kind_of p
+                if [kind eq cat.t_text or kind eq cat.t_font] [ props[p].keys[k].words = own '' ]
+                if [kind eq cat.t_path] [
+                    int slot = new_path 0, true
+                    props[p].keys[k].path = slot
+                ]
+            ]
+        ]
+        if [not known and word 'prop'] [
+            known = true
+            int slot = get_int []
+            p = 0 sub 1
+            k = 0 sub 1
+            if [l ge 0] [
+                int param = none
+                int place = none
+                if [part ge 0] [
+                    param = get_param parts[part].entry, 0
+                    if [param ge 0] [ place = param sub cat.entries[parts[part].entry].first ]
+                ] else [
+                    param = get_param none, layers[l].kind
+                    if [param ge 0] [ place = base_place layers[l].kind, param ]
+                ]
+                if [place ge 0 and slot ge 0 and slot lt 10000000] [
+                    if [fresh] [ p = new_prop l, part, param ]
+                    else [ p = start_prop slot, l, part, param ]
+                    if [part ge 0] [ parts[part].props[place] = p ]
+                    else [ layers[l].props[place] = p ]
+                    d = 0
+                    while [d lt cat.params[param].dims] [ props[p].v[d] = get_num [] d = d add 1 ]
+                ]
+            ]
+        ]
+        if [not known and word 'words'] [
+            known = true
+            if [p ge 0] [
+                if [props[p].words] [
+                    sys.free props[p].words
+                    props[p].words = get_words []
+                ]
+            ]
+        ]
+        if [not known and word 'keywords'] [
+            known = true
+            if [p ge 0 and k ge 0] [
+                if [props[p].keys[k].words] [ sys.free props[p].keys[k].words ]
+                props[p].keys[k].words = get_words []
+            ]
+        ]
+        if [not known and word 'path'] [
+            known = true
+            if [p ge 0] [ if [props[p].path gt 0] [ get_path props[p].path ] ]
+        ]
+        if [not known and word 'keypath'] [
+            known = true
+            if [p ge 0 and k ge 0] [ if [props[p].keys[k].path gt 0] [ get_path props[p].keys[k].path ] ]
+        ]
+        if [not known and word 'expr'] [
+            known = true
+            if [p ge 0] [
+                bool on = [get_int []] ne 0
+                str words = get_words []
+                set_expr p, words, on
+                sys.free words
+            ]
+        ]
+        if [not known and word 'part'] [
+            known = true
+            p = 0 sub 1
+            int slot = get_int []
+            int space = get_int []
+            bool on = [get_int []] ne 0
+            str key = get_words []
+            str name = get_words []
+            int entry = cat.find_entry space, key
+            part = 0 sub 1
+            if [l ge 0 and entry ge 0 and slot ge 0 and slot lt 1000000] [
+                if [fresh] [ slot = part_slot [] ]
+                part = put_part slot, l, entry, name, none
+                parts[part].on = on
+            ]
+            sys.free key
+            sys.free name
+            if [part lt 0] [
+                # An effect this version does not have: skip its properties.
+                next_line []
+                while [at lt page_len] [
+                    int back = at
+                    bool stop = word 'part' or word 'layer' or word 'comp'
+                    at = back
+                    if [stop] [ break ]
+                    next_line []
+                ]
+                continue
+            ]
+        ]
+        if [not known and word 'marker'] [
+            known = true
+            float t = get_num []
+            float long = get_num []
+            int tint = get_int []
+            str words = get_words []
+            if [l ge 0 and part lt 0] [ new_marker none, l, t, long, tint, words ]
+            else [ if [comp ge 0 and l lt 0 and not fresh] [ new_marker comp, none, t, long, tint, words ] ]
+            sys.free words
+        ]
+        if [not known and word 'layer'] [
+            known = true
+            p = 0 sub 1
+            part = 0 sub 1
+            l = 0 sub 1
+            int slot = get_int []
+            if [comp ge 0 and slot ge 0 and slot lt 1000000] [
+                int kind = get_int []
+                int old = slot
+                if [fresh] [ slot = layer_slot [] ]
+                if [kind lt l_solid or kind gt l_light] [
+                    problem = 'A layer has an unknown kind.'
+                    problem_line = line
+                    = 0 sub 1
+                ]
+                int where = comps[comp].count
+                if [spot ge 0] [
+                    where = spot
+                    spot = spot add 1
+                ]
+                l = put_layer slot, comp, kind, '', where
+                if [first_new lt 0] [ first_new = l ]
+                if [fresh] [ remember old, l ]
+                layers[l].first = get_int []
+                layers[l].last = get_int []
+                layers[l].start = get_num []
+                layers[l].stretch = get_num []
+                if [layers[l].stretch eq 0.0] [ layers[l].stretch = 100.0 ]
+                set_flags l, [get_int []]
+                layers[l].parent = get_int []
+                layers[l].matte = get_int []
+                layers[l].matte_layer = get_int []
+                layers[l].blend = get_int []
+                layers[l].asset = get_int []
+                layers[l].tint = get_int []
+                sys.free layers[l].name
+                layers[l].name = get_words []
+                layers[l].picked = fresh
+            ]
+        ]
+        if [not known and not fresh] [
+            if [word 'comp'] [
+                known = true
+                int slot = get_int []
+                int w = get_int []
+                int h = get_int []
+                float fps = get_num []
+                int frames = get_int []
+                if [slot lt 0 or slot gt 100000 or w lt 1 or h lt 1 or w gt 16384 or h gt 16384 or fps lt 0.1 or frames lt 1] [
+                    problem = 'A composition has impossible settings.'
+                    problem_line = line
+                    = 0 sub 1
+                ]
+                comp = put_comp slot, '', w, h, fps, frames
+                l = 0 sub 1
+                p = 0 sub 1
+                comps[comp].background = get_int []
+                comps[comp].work_first = get_int []
+                comps[comp].work_last = get_int []
+                comps[comp].blur = [get_int []] ne 0
+                comps[comp].shutter = get_num []
+                comps[comp].phase = get_num []
+                comps[comp].samples = get_int []
+                sys.free comps[comp].name
+                comps[comp].name = get_words []
+            ]
+            if [not known and word 'guide'] [
+                known = true
+                bool upright = [get_int []] ne 0
+                float place = get_num []
+                if [comp ge 0] [ new_guide comp, upright, place ]
+            ]
+            if [not known and word 'asset'] [
+                int slot = get_int []
+                int kind = get_int []
+                int w = get_int []
+                int h = get_int []
+                float fps = get_num []
+                int frames = get_int []
+                bool sound = [get_int []] ne 0
+                str path = get_words []
+                str name = get_words []
+                if [slot ge 0 and slot lt 100000] [ put_asset slot, kind, path, name, w, h, fps, frames, sound ]
+                sys.free path
+                sys.free name
+            ]
+            if [not known and word 'main'] [ main_comp = get_int [] ]
+        ]
+        next_line []
+    ]
+    = first_new
+]
+
+# References to things that are not there would crash later.
+fn check_references [] int [
+    int i = 0
+    int none = 0 sub 1
+    while [i lt layer_count] [
+        if [layers[i].used] [
+            seal_layer i
+            int k = 0
+            while [k lt layers[i].parts] [
+                seal_part layers[i].part[k]
+                k = k add 1
+            ]
+            int c = layers[i].comp
+            layers[i].parent = same_comp c, layers[i].parent
+            layers[i].matte_layer = same_comp c, layers[i].matte_layer
+            if [layers[i].matte_layer lt 0] [ layers[i].matte = 0 ]
+            if [layers[i].matte lt 0 or layers[i].matte gt 4] [ layers[i].matte = 0 ]
+            int a = layers[i].asset
+            int kind = layers[i].kind
+            if [kind eq l_image or kind eq l_video or kind eq l_audio] [
+                if [a lt 0 or a ge asset_count] [ layers[i].asset = none ]
+                else [ if [not assets[a].used] [ layers[i].asset = none ] ]
+            ]
+            if [kind eq l_comp] [
+                if [a lt 0 or a ge comp_count] [ layers[i].asset = none ]
+                else [ if [not comps[a].used] [ layers[i].asset = none ] ]
+            ]
+        ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt layer_count] [
+        if [layers[i].used] [
+            if [not parent_allowed i, layers[i].parent] [ layers[i].parent = none ]
+            if [layers[i].kind eq l_comp and layers[i].asset ge 0] [
+                int inside = layers[i].asset
+                layers[i].asset = none
+                if [not shows inside, layers[i].comp] [ layers[i].asset = inside ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn same_comp [int c, int l] int [
+    if [l lt 0 or l ge layer_count] [ = 0 sub 1 ]
+    if [not layers[l].used] [ = 0 sub 1 ]
+    if [layers[l].comp ne c] [ = 0 sub 1 ]
+    = l
+]
+
+# Replaces the project with one from its text form. On failure the project is
+# empty, `problem` says why, and the caller restores what it had.
+pub fn load_bytes [bytes text, int length] bool [
+    clear []
+    page = text
+    page_len = length
+    at = 0
+    line = 1
+    problem = ''
+    fresh = false
+    if [not word 'galva'] [
+        problem = 'This is not a Galva project.'
+        problem_line = 1
+        = false
+    ]
+    if [get_int [] gt 1] [
+        problem = 'This project was made with a newer Galva.'
+        problem_line = 1
+        = false
+    ]
+    next_line []
+    read_lines [0 sub 1], [0 sub 1]
+    if [[str.len problem] gt 0] [
+        clear []
+        = false
+    ]
+    check_references []
+    if [main_comp lt 0 or main_comp ge comp_count] [ main_comp = 0 ]
+    = true
+]
+
+pub fn load_text [str text] bool [
+    bytes raw = bytes.from_str text
+    bool ok = load_bytes raw, [bytes.len raw]
+    bytes.free raw
+    = ok
+]
+
+# Adds layers from text made with `write_start` and `write_layer` to a
+# composition, from this place in its order. They come selected (`picked`).
+# Returns the first new layer or -1. The caller unselects others before.
+pub fn paste_text [str text, int comp, int index] int [
+    bytes raw = bytes.from_str text
+    page = raw
+    page_len = bytes.len raw
+    at = 0
+    line = 1
+    problem = ''
+    int i = 0
+    while [i lt renamed_room] [
+        renamed[i] = 0 sub 1
+        i = i add 1
+    ]
+    if [not word 'galva'] [
+        bytes.free raw
+        = 0 sub 1
+    ]
+    next_line []
+    fresh = true
+    int first = read_lines comp, index
+    fresh = false
+    bytes.free raw
+    # References were saved as they were in the original.
+    i = 0
+    while [i lt renamed_room] [
+        int l = renamed[i]
+        if [l ge 0] [
+            layers[l].parent = follow comp, layers[l].parent
+            layers[l].matte_layer = follow comp, layers[l].matte_layer
+            follow_props comp, layers[l].props, layers[l].count
+            int k = 0
+            while [k lt layers[l].parts] [
+                int part = layers[l].part[k]
+                follow_props comp, parts[part].props, parts[part].count
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    check_references []
+    = first
+]
+
+fn follow_props [int c, ptr int list, int n] int [
+    int i = 0
+    while [i lt n] [
+        int p = list[i]
+        if [p ge 0] [
+            if [kind_of p eq cat.t_layer] [
+                int old = props[p].v[0] as int
+                props[p].v[0] = follow c, old
+            ]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# A copy right above the original, selected. Returns it.
+pub fn duplicate_layer [int l] int [
+    write_start []
+    write_layer l
+    str text = write_text []
+    int copy = paste_text text, layers[l].comp, [layer_index l]
+    sys.free text
+    = copy
+]
+
+# Copies of effects, masks, shapes and animators.
+
+pub fn copy_parts [] str [
+    write_start []
+    int any = 0
+    int i = 0
+    while [i lt layer_count] [
+        if [layers[i].used] [
+            int k = 0
+            while [k lt layers[i].parts] [
+                int part = layers[i].part[k]
+                if [parts[part].picked] [
+                    write_part part
+                    any = 1
+                ]
+                k = k add 1
+            ]
+        ]
+        i = i add 1
+    ]
+    if [any eq 0] [ = null ]
+    = write_text []
+]
+
+# Adds copied parts to a layer, selected. Returns how many.
+pub fn paste_parts [str text, int l] int [
+    int before = layers[l].parts
+    bytes raw = bytes.from_str text
+    page = raw
+    page_len = bytes.len raw
+    at = 0
+    line = 1
+    problem = ''
+    if [word 'galva'] [
+        next_line []
+        fresh = true
+        target_layer = l add 1
+        read_lines layers[l].comp, 0
+        target_layer = 0
+        fresh = false
+    ]
+    bytes.free raw
+    int i = before
+    while [i lt layers[l].parts] [
+        int part = layers[l].part[i]
+        seal_part part
+        parts[part].picked = true
+        i = i add 1
+    ]
+    = layers[l].parts sub before
+]
+
+pub fn duplicate_part [int part] int [
+    int l = parts[part].layer
+    write_start []
+    write_part part
+    str text = write_text []
+    int n = paste_parts text, l
+    sys.free text
+    if [n eq 0] [ = 0 sub 1 ]
+    int copy = layers[l].part[layers[l].parts sub 1]
+    parts[part].picked = false
+    move_part copy, [part_index part add 1]
+    = copy
+]
+
+# The selected keyframes, with their times counted from the first one, in
+# frames of the composition. Null when none is selected.
+pub fn copy_keys [int comp] str [
+    float first = 0.0
+    bool any = false
+    int i = 0
+    while [i lt prop_count] [
+        if [props[i].used] [
+            if [layers[props[i].layer].comp eq comp] [
+                int k = 0
+                while [k lt props[i].count] [
+                    if [props[i].keys[k].picked] [
+                        float t = to_comp props[i].layer, props[i].keys[k].t
+                        if [not any or t lt first] [ first = t ]
+                        any = true
+                    ]
+                    k = k add 1
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    if [not any] [ = null ]
+    write_start []
+    puts 'keys'
+    put 10
+    i = 0
+    while [i lt prop_count] [
+        if [props[i].used] [
+            if [layers[props[i].layer].comp eq comp] [
+                bool named = false
+                int k = 0
+                while [k lt props[i].count] [
+                    if [props[i].keys[k].picked] [
+                        if [not named] [
+                            named = true
+                            int param = props[i].param
+                            puts 'to'
+                            put_int props[i].layer
+                            put_int props[i].part
+                            put_int cat.entries[cat.params[param].entry].space
+                            put 32
+                            puts cat.entries[cat.params[param].entry].key
+                            put 46
+                            puts cat.params[param].key
+                            put 10
+                        ]
+                        float t = props[i].keys[k].t
+                        props[i].keys[k].t = [to_comp props[i].layer, t] sub first
+                        write_key i, k
+                        props[i].keys[k].t = t
+                    ]
+                    k = k add 1
+                ]
+            ]
+        ]
+        i = i add 1
+    ]
+    = write_text []
+]
+
+# The property of this layer that copied keyframes belong to.
+fn key_target [int l, int part, int space, int param] int [
+    int i = 0
+    if [space eq cat.in_layer] [
+        while [i lt layers[l].count] [
+            if [props[layers[l].props[i]].param eq param] [ = layers[l].props[i] ]
+            i = i add 1
+        ]
+        = 0 sub 1
+    ]
+    int found = 0 sub 1
+    while [i lt layers[l].parts] [
+        int here = layers[l].part[i]
+        if [parts[here].entry eq cat.params[param].entry and [found lt 0 or here eq part]] [
+            found = parts[here].props[param sub cat.entries[parts[here].entry].first]
+        ]
+        i = i add 1
+    ]
+    = found
+]
+
+# Puts copied keyframes at a frame of the composition: onto the selected
+# layers, or where they came from when none is selected. They come selected.
+pub fn paste_keys [str text, int comp, float frame] int [
+    bytes raw = bytes.from_str text
+    int len = bytes.len raw
+    int done = 0
+    int turn = 0
+    int c = 0 sub 1
+    bool any = false
+    while [turn lt comps[comp].count] [
+        if [layers[comps[comp].order[turn]].picked] [ any = true ]
+        turn = turn add 1
+    ]
+    turn = 0
+    while [turn lt comps[comp].count] [
+        int l = comps[comp].order[turn]
+        turn = turn add 1
+        if [any and not layers[l].picked] [ continue ]
+        page = raw
+        page_len = len
+        at = 0
+        next_line []
+        if [not word 'keys'] [ break ]
+        next_line []
+        int p = 0 sub 1
+        int k = 0 sub 1
+        while [at lt page_len] [
+            if [word 'to'] [
+                int from = get_int []
+                int part = get_int []
+                int space = get_int []
+                gap []
+                int start = at
+                int param = 0 sub 1
+                int e = 0
+                while [e lt cat.entry_count and param lt 0] [
+                    if [cat.entries[e].space eq space] [
+                        at = start
+                        param = get_param e, 0
+                    ]
+                    e = e add 1
+                ]
+                p = 0 sub 1
+                if [param ge 0 and [any or from eq l]] [ p = key_target l, part, space, param ]
+            ] else [
+                if [word 'keywords'] [
+                    if [p ge 0 and k ge 0] [
+                        if [props[p].keys[k].words] [ sys.free props[p].keys[k].words ]
+                        props[p].keys[k].words = get_words []
+                    ]
+                ] else [
+                    if [word 'keypath'] [
+                        if [p ge 0 and k ge 0] [
+                            if [props[p].keys[k].path le 0] [
+                                int slot = new_path 0, true
+                                props[p].keys[k].path = slot
+                            ]
+                            get_path props[p].keys[k].path
+                        ]
+                    ] else [
+                        if [word 'key' and p ge 0] [
+                            float t = to_layer l, [frame add [get_num []]]
+                            k = key_at p, t
+                            if [k lt 0] [ k = add_key p, t ]
+                            read_key p, k
+                            props[p].keys[k].picked = true
+                            done = done add 1
+                        ]
+                    ]
+                ]
+            ]
+            next_line []
+        ]
+    ]
+    bytes.free raw
+    = done
+]

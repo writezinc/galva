@@ -1,0 +1,351 @@
+use '../src/type.zn' as type
+use '../src/model.zn' as m
+use '../src/catalog.zn' as cat
+use '../src/pix.zn' as pix
+int bad = 0
+int layer = 0
+int none = 0
+fn t_check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn t_near [float a, float b, float room] bool [
+    float d = a sub b
+    if [d lt 0.0] [ d = 0.0 sub d ]
+    = d le room
+]
+fn t_num [int part, str key, float v] int [ = m.set_one [m.prop layer, part, key], 0.0, v ]
+fn t_words [str words] int [ = m.set_words [m.prop layer, none, 'source'], 0.0, words ]
+fn t_cover [int unit, float from, float to, int kind, float smooth, float want, str what] int [
+    float c = type.coverage unit, from, to, kind, smooth, 0.0, 0.0
+    = t_check [t_near c, want, 0.0001], what
+]
+# Draws and tells whether there was anything: 0 nothing, 1 something.
+fn t_draw [float s] int [
+    int img = type.image layer, 0.0, s, [0 sub 1000], [0 sub 600], 1000, 600
+    if [img lt 0] [ = 0 ]
+    int any = 0
+    int i = 0
+    while [i lt pix.imgs[img].w mul pix.imgs[img].h mul 4] [
+        any = any bor pix.imgs[img].d[i]
+        i = i add 1
+    ]
+    pix.drop img
+    if [any eq 0] [ = 0 ]
+    = 1
+]
+# How much of a pixel at this place is covered.
+fn t_alpha [float x, float y] float [
+    int px = [[x add 5000.0] as int] sub 5000
+    int py = [[y add 5000.0] as int] sub 5000
+    int img = type.image layer, 0.0, 1.0, px, py, [px add 1], [py add 1]
+    if [img lt 0] [ = 0.0 ]
+    float a = pix.imgs[img].d[3] div 8192.0
+    pix.drop img
+    = a
+]
+# Along the path of a mask.
+fn t_box_is [float x0, float y0, float x1, float y1, float room, str what] int [
+    type.box layer, 0.0
+    bool ok = t_near type.bx0, x0, room and [t_near type.by0, y0, room] and [t_near type.bx1, x1, room] and [t_near type.by1, y1, room]
+    if [not ok] [ io.print '[what]' ]
+    = t_check ok, what
+]
+fn t_way [] int [
+    t_num none, 'stroke_on', 0.0
+    t_num none, 'size', 100.0
+    t_num none, 'align', 0.0
+    t_num none, 'circle', 300.0
+    t_words 'Round and round'
+    type.box layer, 0.0
+    float x0 = type.bx0
+    float y0 = type.by0
+    float x1 = type.bx1
+    float y1 = type.by1
+    t_num none, 'circle', 0.0
+    int mask = m.new_part layer, [cat.find_entry cat.in_mask, 'mask']
+    int path = m.props[m.prop layer, mask, 'path'].path
+    float k = 300.0 mul 0.5522847
+    m.size_path path, 4
+    m.paths[path].closed = true
+    m.set_point path, 0, 0.0, -300.0, [0.0 sub k], 0.0, k, 0.0
+    m.set_point path, 1, 300.0, 0.0, 0.0, [0.0 sub k], 0.0, k
+    m.set_point path, 2, 0.0, 300.0, k, 0.0, [0.0 sub k], 0.0
+    m.set_point path, 3, -300.0, 0.0, 0.0, k, 0.0, [0.0 sub k]
+    t_num none, 'along', 1.0
+    t_box_is x0, y0, x1, y1, 0.8, 'a round path is like a circle'
+    # Once around is where it was.
+    t_num none, 'along_start', 1884.9556
+    t_box_is x0, y0, x1, y1, 1.5, 'once around'
+    t_num none, 'along_start', 0.0
+    type.unbend layer, 0.0, 250.0, -280.0
+    float back_x = type.bent_x
+    float back_y = type.bent_y
+    type.bend back_x, back_y
+    t_check [t_near type.bent_x, 250.0, 0.6 and [t_near type.bent_y, -280.0, 0.6]], 'there and back along a path'
+    # A straight line down, and the same from its other end.
+    m.size_path path, 2
+    m.paths[path].closed = false
+    m.set_point path, 0, 50.0, 0.0, 0.0, 0.0, 0.0, 0.0
+    m.set_point path, 1, 50.0, 1000.0, 0.0, 0.0, 0.0, 0.0
+    t_words 'H'
+    type.box layer, 0.0
+    t_check [t_near type.bx0, 50.0, 0.2 and [t_near type.bx1, 122.7, 0.5] and [type.by0 gt 0.0] and [type.by1 lt 80.0]], 'down the line'
+    float long = type.by1 add type.by0
+    t_num none, 'along_back', 1.0
+    type.box layer, 0.0
+    t_check [t_near type.bx1, 50.0, 0.2 and [t_near [2000.0 sub type.by0 sub type.by1], long, 0.2]], 'from the other end'
+    t_num none, 'along_back', 0.0
+    t_num none, 'align', 1.0
+    type.box layer, 0.0
+    t_check [t_near [type.by0 add type.by1], 1000.0, 0.5], 'in the middle of it'
+    t_num none, 'align', 2.0
+    t_num none, 'along_end', 100.0
+    type.box layer, 0.0
+    t_check [type.by1 lt 900.0 and type.by1 gt 880.0], 'ends before the margin'
+    t_num none, 'along_turn', 0.0
+    type.box layer, 0.0
+    t_check [t_near [type.by1 sub type.by0], 72.7, 0.4], 'letters stay upright'
+    t_num none, 'along_turn', 1.0
+    t_num none, 'along_end', 0.0
+    t_num none, 'along_fit', 1.0
+    t_words 'HHHHH'
+    type.box layer, 0.0
+    t_check [type.by0 gt 20.0 and type.by0 lt 120.0 and type.by1 gt 880.0 and type.by1 lt 980.0], 'spread over all of it'
+    t_check [[t_draw 1.0] eq 1], 'draws on a path'
+    # A mask that is not there leaves the line straight.
+    t_num none, 'along', 5.0
+    type.box layer, 0.0
+    t_check [t_near type.by1, 0.0, 0.1], 'no such mask'
+    t_num none, 'along', 0.0
+    = 0
+]
+# Letters that look different.
+fn t_style [int from, int to] int [
+    int part = m.new_part layer, [cat.find_entry cat.in_style, 'style']
+    t_num part, 'from', [from mul 1.0]
+    t_num part, 'to', [to mul 1.0]
+    = part
+]
+fn t_styles [] int [
+    while [m.layers[layer].parts gt 0] [ m.free_part m.layers[layer].part[0] ]
+    t_words 'IIII'
+    t_num none, 'size', 100.0
+    t_num none, 'align', 0.0
+    t_num none, 'box', 0.0
+    t_num none, 'stroke_on', 0.0
+    t_num none, 'leading', 120.0
+    type.box layer, 0.0
+    float right = type.bx1
+    float high = 0.0 sub type.by0
+    # A style that changes nothing changes nothing.
+    int part = t_style 3, 4
+    t_box_is type.bx0, [0.0 sub high], right, type.by1, 0.01, 'a plain style'
+    # Twice as large: two letters more to the right, and as high again.
+    t_num part, 'size', 200.0
+    type.box layer, 0.0
+    t_check [t_near type.by0, [0.0 sub [high mul 2.0]], 0.5], 'twice as high'
+    t_check [type.bx1 gt right mul 1.4 and type.bx1 lt right mul 1.6], 'twice as wide'
+    # Raised by half the size of the text.
+    t_num part, 'shift', 50.0
+    type.box layer, 0.0
+    t_check [t_near type.by0, [0.0 sub [high mul 2.0] sub 50.0], 0.5], 'raised'
+    t_num part, 'shift', 0.0
+    # The caret stands between them, and a click finds the letter.
+    type.caret layer, 0.0, 2
+    float edge = type.caret_x
+    t_check [[type.hit layer, 0.0, [edge add 2.0], 0.0] eq 2 and [type.hit layer, 0.0, 10000.0, 0.0] eq 4], 'a click beside it'
+    # The largest letters of a line say how far it is from the one above.
+    t_words 'II\nII\nI'
+    type.box layer, 0.0
+    t_check [t_near type.by1, 360.0, 0.5], 'a high line'
+    type.caret layer, 0.0, 6
+    t_check [t_near [type.caret_y add type.caret_h], [360.0 add [type.caret_h sub [360.0 sub type.caret_y]]], 0.01 and type.caret_y gt 240.0], 'the line below it'
+    int k = 0
+    while [k lt 7] [
+        type.caret layer, 0.0, k
+        float y = type.caret_y add [type.caret_h div 2.0]
+        t_check [[type.hit layer, 0.0, type.caret_x, y] eq k], 'back to the same place'
+        k = k add 1
+    ]
+    # Colors, and no color.
+    t_words 'II'
+    t_num part, 'from', 2.0
+    t_num part, 'to', 2.0
+    t_num part, 'fill_on', 1.0
+    t_check [[t_draw 1.0] eq 1], 'the first is there'
+    t_num part, 'from', 1.0
+    t_check [[t_draw 1.0] eq 0], 'none is there'
+    t_num part, 'stroke_on', 2.0
+    t_check [[t_draw 1.0] eq 1], 'only their edge'
+    # Many, on top of each other and outside of the text.
+    k = 0
+    while [k lt 60] [
+        t_num [t_style [k mod 7 sub 1], [k mod 11]], 'size', [50.0 add k]
+        k = k add 1
+    ]
+    t_check [[t_draw 1.0] eq 1], 'many styles'
+    while [m.layers[layer].parts gt 0] [ m.free_part m.layers[layer].part[0] ]
+    t_check [[type.letters_before 'ab\ncd', 3] eq 2 and [type.letters_before '\nab', 1] eq 0 and [type.letters_before 'äb', 2] eq 1 and [type.letters_before 'ab', 9] eq 2], 'letters before a byte'
+    = 0
+]
+
+fn main [] int [
+    m.init []
+    type.init '../assets'
+    none = 0 sub 1
+    int c = m.new_comp 'Main', 1920, 1080, 30.0, 300
+    layer = m.new_layer c, m.l_text, 'Title', none
+    # The list is made when it is asked for the first time.
+    t_check [[str.len type.families []] gt 4], 'families as text'
+    t_check [type.family_count gt 0], 'families'
+    int i = 1
+    # A stem of known height: capitals of Inter are 0.727 em.
+    t_num none, 'size', 100.0
+    t_words 'H'
+    t_check [type.box layer, 0.0], 'box'
+    t_check [t_near type.by1, 0.0, 0.1], 'stands on the line'
+    t_check [t_near type.by0, [0.0 sub 72.7], 0.3], 'capital height'
+    t_check [t_near [type.bx0 add type.bx1], 0.0, 0.5], 'centred'
+    float wide = type.bx1 sub type.bx0
+    t_num none, 'size', 200.0
+    type.box layer, 0.0
+    t_check [t_near [type.bx1 sub type.bx0], [wide mul 2.0], 0.05], 'twice the size'
+    t_num none, 'stroke_on', 1.0
+    t_num none, 'stroke_width', 10.0
+    type.box layer, 0.0
+    t_check [t_near [type.bx1 sub type.bx0], [wide mul 2.0 add 10.0], 0.05], 'stroke counts'
+    t_check [[t_draw 1.0] eq 1], 'draws with a stroke'
+    # Only its outline: the middle of the stem is empty then, its edge is not.
+    float edge = type.bx0
+    t_check [[t_alpha [edge add 18.0], -70.0] gt 0.9], 'the stem is filled'
+    t_num none, 'fill_on', 0.0
+    t_check [[t_alpha [edge add 18.0], -70.0] lt 0.1 and [t_alpha [edge add 5.0], -70.0] gt 0.9], 'only the outline'
+    t_num none, 'fill_on', 1.0
+    t_num none, 'stroke_on', 0.0
+    t_num none, 'size', 100.0
+    t_num none, 'align', 0.0
+    t_words 'HH'
+    type.box layer, 0.0
+    float both = type.bx1
+    t_num none, 'tracking', 500.0
+    type.box layer, 0.0
+    t_check [t_near [type.bx1 sub both], 50.0, 0.2], 'tracking is half an em'
+    t_num none, 'tracking', 0.0
+    # Around a circle: outside at the top, at the right, and inside at the bottom.
+    t_num none, 'align', 1.0
+    t_words 'H'
+    t_num none, 'circle', 300.0
+    type.box layer, 0.0
+    t_check [t_near type.by0, [0.0 sub 372.7], 0.5 and [t_near type.by1, [0.0 sub 300.0], 1.5]], 'on top of the circle'
+    t_num none, 'around', 90.0
+    type.box layer, 0.0
+    t_check [t_near type.bx1, 372.7, 0.5 and [t_near [type.by0 add type.by1], 0.0, 0.5]], 'a quarter around'
+    type.unbend layer, 0.0, 310.0, 40.0
+    float back_x = type.bent_x
+    float back_y = type.bent_y
+    type.bend back_x, back_y
+    t_check [t_near type.bent_x, 310.0, 0.01 and [t_near type.bent_y, 40.0, 0.01]], 'there and back'
+    t_num none, 'around', 0.0
+    t_num none, 'circle', [0.0 sub 300.0]
+    type.box layer, 0.0
+    t_check [t_near type.by1, 300.0, 1.5 and [t_near type.by0, 227.3, 1.0]], 'inside at the bottom'
+    type.unbend layer, 0.0, 50.0, 250.0
+    back_x = type.bent_x
+    back_y = type.bent_y
+    t_check [back_x gt 0.0 and back_y lt 0.0], 'inside reads on to the right'
+    type.bend back_x, back_y
+    t_check [t_near type.bent_x, 50.0, 0.01 and [t_near type.bent_y, 250.0, 0.01]], 'there and back inside'
+    t_num none, 'circle', 0.0
+    t_num none, 'align', 0.0
+    # Editing.
+    t_words 'ab
+cd'
+    type.caret layer, 0.0, 0
+    t_check [t_near type.caret_x, 0.0, 0.01], 'caret at the start'
+    type.caret layer, 0.0, 4
+    t_check [type.caret_x gt 10.0], 'caret after c'
+    float x = type.caret_x
+    t_check [[type.hit layer, 0.0, [x add 1.0], 110.0] eq 4], 'hit after c'
+    t_check [[type.hit layer, 0.0, 999.0, 0.0] eq 2], 'hit past the end'
+    t_check [[type.hit layer, 0.0, [0.0 sub 9.0], 999.0] eq 3], 'hit below'
+    t_check [[type.span layer, 0.0, 1, 4] eq 2], 'selection over two lines'
+    t_check [t_near type.span_box[6], x, 0.01], 'selection ends at the caret'
+    # Ranges.
+    t_cover 0, 0.5, 4.0, 0, 1.0, 0.5, 'square half way'
+    t_cover 0, 0.5, 0.5, 0, 1.0, 0.0, 'empty range'
+    t_cover 1, 0.0, 4.0, 1, 1.0, 0.375, 'ramp up'
+    t_cover 9, 0.0, 4.0, 1, 1.0, 1.0, 'ramp up goes on'
+    t_cover 1, 0.0, 4.0, 2, 1.0, 0.625, 'ramp down'
+    t_cover 1, 0.0, 4.0, 3, 1.0, 0.75, 'triangle'
+    t_check [[type.coverage 0, 0.0, 4.0, 4, 1.0, 0.0, 0.0] gt 0.25], 'round is fuller'
+    t_check [[type.coverage 0, 0.0, 4.0, 5, 1.0, 0.0, 0.0] lt 0.25], 'smooth is thinner'
+    float eased = type.coverage 1, 0.0, 3.0, 1, 1.0, 1.0, 1.0
+    t_check [t_near eased, 0.5, 0.0001], 'ease keeps the middle'
+    # An animator on the first of two words.
+    t_words 'one two'
+    int part = m.new_part layer, [cat.find_entry cat.in_animator, 'animator']
+    t_num part, 'by', 1.0
+    t_num part, 'end', 50.0
+    float first = type.amount_at layer, part, 0.0, 0
+    float second = type.amount_at layer, part, 0.0, 1
+    t_check [t_near first, 1.0, 0.0001], 'first word'
+    t_check [t_near second, 0.0, 0.0001], 'second word'
+    t_num part, 'end', 100.0
+    type.box layer, 0.0
+    float top = type.by0
+    m.set [m.prop layer, part, 'position'], 0.0, 0.0, [0.0 sub 30.0], 0.0, 0.0
+    type.box layer, 0.0
+    t_check [t_near [top sub type.by0], 30.0, 0.001], 'moves letters'
+    t_num part, 'opacity', 0.0
+    t_check [[t_draw 1.0] eq 0], 'opacity 0 leaves nothing'
+    t_num part, 'opacity', 50.0
+    t_num part, 'blur', 12.0
+    t_num part, 'random', 1.0
+    t_num part, 'tracking', 300.0
+    t_num none, 'stroke_on', 1.0
+    t_check [[t_draw 0.5] eq 1], 'half resolution'
+    t_num part, 'wiggles', 3.0
+    m.set [m.prop layer, part, 'scale'], 0.0, 0.0, [0.0 sub 50.0], 0.0, 0.0
+    t_draw 0.5
+    # Odd text.
+    t_words ''
+    t_check [[t_draw 1.0] eq 0], 'nothing to draw'
+    t_check [not type.box layer, 0.0], 'no box'
+    type.caret layer, 0.0, 5
+    t_check [[type.hit layer, 0.0, 5.0, 5.0] eq 0], 'hit nothing'
+    t_words '   
+ 
+'
+    t_draw 1.0
+    type.span layer, 0.0, 0, 5
+    t_words 'مرحبا fi 😀 日本'
+    t_draw 1.0
+    t_num part, 'by', 0.0
+    t_draw 1.0
+    m.parts[part].on = false
+    t_check [[t_draw 1.0] eq 1], 'other scripts'
+    str long = str.slice 'abcde fgh ', 0, 10
+    i = 0
+    while [i lt 10] [
+        str twice = str.concat long, long
+        sys.free long
+        long = twice
+        i = i add 1
+    ]
+    t_words long
+    t_num none, 'box', 1500.0
+    t_num none, 'size', 20.0
+    t_check [[t_draw 1.0] eq 1], 'ten thousand letters'
+    t_num none, 'box', 0.0
+    t_draw 1.0
+    t_num none, 'size', 4000.0
+    t_draw 4.0
+    t_way []
+    t_styles []
+    if [bad eq 0] [ io.print 'type ok' ]
+    = bad
+]

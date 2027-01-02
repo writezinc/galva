@@ -1,0 +1,451 @@
+use '../src/model.zn' as m
+use '../src/catalog.zn' as cat
+use '../src/value.zn' as value
+int bad = 0
+int none = 0
+int px = 0
+int rot = 0
+int src = 0
+int c = 0
+int box = 0
+int title = 0
+extern fn clock [] long
+
+fn check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn near [float a, float b] bool [
+    float d = a sub b
+    = d lt 0.0005 and d gt [0.0 sub 0.0005]
+]
+# The rotation of the box from an expression at a time in frames.
+fn is [str text, float frame, float wanted] int [
+    m.set_expr rot, text, true
+    value.at rot, frame
+    float got = value.r0
+    str err = value.error_of rot
+    if [not near got, wanted or [str.len err] gt 0] [
+        io.print 'FAIL [text] at [frame]: [got] not [wanted] [err]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn two [str text, float frame, float x, float y] int [
+    m.set_expr px, text, true
+    value.at px, frame
+    float a = value.r0
+    float b = value.r1
+    str err = value.error_of px
+    if [not near a, x or not near b, y or [str.len err] gt 0] [
+        io.print 'FAIL [text] at [frame]: [a] [b] not [x] [y] [err]'
+        bad = bad add 1
+    ]
+    m.set_expr px, '', false
+    = 0
+]
+fn says [str text, float frame, str wanted] int [
+    m.set_expr src, text, true
+    value.at src, frame
+    str got = value.words
+    str err = value.error_of src
+    if [not str.eq got, wanted or [str.len err] gt 0] [
+        io.print 'FAIL [text]: [got] not [wanted] [err]'
+        bad = bad add 1
+    ]
+    = 0
+]
+# The message of a mistake; the keyframed value stays.
+fn mistake [str text, str wanted] int [
+    m.set_expr rot, text, true
+    value.at rot, 0.0
+    float got = value.r0
+    str err = value.error_of rot
+    if [not str.eq err, wanted or not near got, 0.0] [
+        io.print 'FAIL [text]: "[err]" not "[wanted]" [got]'
+        bad = bad add 1
+    ]
+    str other = value.check rot, text
+    if [not str.eq other, wanted] [
+        io.print 'FAIL check [text]: "[other]"'
+        bad = bad add 1
+    ]
+    = 0
+]
+
+fn language [] int [
+    is '1 + 2 * 3', 0.0, 7.0
+    is '-2 ** 2 + 10 % 4', 0.0, [0.0 sub 2.0]
+    is 'time * 90', 15.0, 45.0
+    is 'var a = 2; a *= 5
+a++
+a', 0.0, 11.0
+    is 'if (time > 1) { 10 } else if (time == 1) 20; else { 30 }', 30.0, 20.0
+    is 's = 0; for (let i = 1; i <= 10; i++) { if (i == 3) continue; if (i > 5) break; s += i } s', 0.0, 12.0
+    is 'let n = 5, f = 1; while (n > 1) { f *= n--; } f', 0.0, 120.0
+    is 'function fact(n) { if (n < 2) return 1; return n * fact(n - 1) } fact(6)', 0.0, 720.0
+    is 'let a = []; for (let i = 0; i < 6; i++) a.push(i * i); a[5] + a.length', 0.0, 31.0
+    is 'let v = [1, 2]; v[1] = 9; v[0] += 4; v[0] + v[1]', 0.0, 14.0
+    is 'true && 3 || 4', 0.0, 3.0
+    is 'null ?? 6', 0.0, 6.0
+    is '1 < 2 ? 5 : 6 // yes', 0.0, 5.0
+    is 'try { nothingHere } catch (e) { 8 }', 0.0, 8.0
+    is '"5" * 2 + (7 & 3) + (1 << 3)', 0.0, 21.0
+    is 'x = [3, 4]
+[x[0], 1][0] + length(x)', 0.0, 8.0
+    is 'Math.round(2.5) + Math.max(1, 7, 3) + Math.floor(-1.5)', 0.0, 8.0
+    is 'Math.sin(Math.PI / 6) + Math.atan2(1, 1) / Math.PI', 0.0, 0.75
+    is 'dot([1, 2, 3], [4, 5, 6]) + cross([1, 0, 0], [0, 1, 0])[2]', 0.0, 33.0
+    is 'normalize([3, 4])[1]', 0.0, 0.8
+    is 'clamp(12, 0, 10) + clamp([5, 50], 0, 9)[1]', 0.0, 19.0
+    is 'linear(time, 0, 2, 100, 200)', 30.0, 150.0
+    is 'ease(.25, 0, 1)', 0.0, 0.15625
+    is 'easeIn(.5, 0, 1) * 1000 + easeOut(.5, 0, 1)', 0.0, 375.625
+    is 'linear(5, 1, 3)', 0.0, 3.0
+    is 'radiansToDegrees(degreesToRadians(33))', 0.0, 33.0
+    is 'lookAt([0, 0, 0], [1, 0, 1])[1]', 0.0, 45.0
+    is 'posterizeTime(2); time', 29.0, 0.5
+    is 'rgbToHsl([1, 0, 0, 1])[1] + hslToRgb([0.5, 1, 0.5, 1])[2] + hexToRgb("#ff0000")[0]', 0.0, 3.0
+    = 0
+]
+
+fn layers [] int [
+    is 'thisComp.width + thisComp.numLayers + index', 0.0, 1925.0
+    is 'thisComp.layer("Title").index + thisComp.layer(2).index', 0.0, 3.0
+    is 'thisComp.layer("Title").transform.position[1]', 0.0, 540.0
+    is 'thisComp.layer("Title").opacity - 50', 0.0, 50.0
+    is 'effect("Slider control")("Slider") * 2', 0.0, 24.0
+    is 'effect(1)(1) + effect("Slider control").slider', 0.0, 24.0
+    is 'thisComp.duration + inPoint + outPoint + startTime', 0.0, 20.0
+    is 'hasParent ? 1 : 0', 0.0, 0.0
+    is 'toComp([0, 0])[0] + fromComp([970, 550])[1]', 0.0, 970.0
+    two 'thisComp.layer("Title").position + [10, 20]', 0.0, 970.0, 560.0
+    two 'value * 0.5', 0.0, 480.0, 270.0
+    two 'let [a, b] = value; [b, a]', 0.0, 540.0, 960.0
+    says 'text.sourceText.toUpperCase() + `-${1 + 1}`', 0.0, 'GRÜN-2'
+    says 'value.substr(0, 3)', 0.0, 'grü'
+    says '(1.005).toFixed(2) + " " + 0.1 + " " + [1, 2]', 0.0, '1.01 0.1 1,2'
+    says '"a,b,c".split(",").reverse().join("-") + "7".padStart(3, "0")', 0.0, 'c-b-a007'
+    says 'timeToTimecode(61.5)', 0.0, '00:01:01:15'
+    says '["one", "two"][Math.floor(time)]', 30.0, 'two'
+    m.set_expr src, '', false
+    = 0
+]
+
+# Keyframes at 0 and 1 seconds from 0 to 90, straight.
+# What exports to Lottie make out of an expression, and what it needs.
+fn exported [] int [
+    is 'var $bm_rt;
+$bm_rt = sum(1, mul(2, 3));', 0.0, 7.0
+    is 'var $bm_rt;
+var n = 0;
+$bm_rt = n = 4;
+if (n == 4) {
+  n = 9;
+}', 0.0, 4.0
+    is 'var $bm_rt;
+$bm_rt = $bm_neg(div($bm_sub(9, 3), 2)) + $bm_mod(7, 4);', 0.0, 0.0
+    is 'function outer(a) { function twice(b) { var a = 2; return a * b; } var c = twice(a); return c + a; } outer(5)', 0.0, 15.0
+    is 'function f() { made = 3; made += 1; return made; } f() + made', 0.0, 8.0
+    is 'var n = 2; var r = 0; switch (n) { case 1: r = 10; break; case 2: r = 20; case 3: r += 1; break; default: r = 5; } r', 0.0, 21.0
+    is 'var r = 0; switch (7) { case 1: r = 10; break; default: r = 5; case 9: r += 2; } r', 0.0, 7.0
+    is 'function g(n) { switch (n) { case 1: return 4; default: return 6; } } g(1) * 10 + g(3)', 0.0, 46.0
+    is 'var r = 0; for (var i = 0; i < 4; i++) { switch (i) { case 1: continue; case 2: break; default: r += 10; } r += 1; } r', 0.0, 23.0
+    is 'var r = 1; switch (3) { case 1: r = 2; } r', 0.0, 1.0
+    is 'thisLayer(4)(1)(1)', 0.0, 12.0
+    two 'var $bm_rt;
+$bm_rt = sum([10, 20], 5);', 0.0, 15.0, 20.0
+    two 'add([10, 20], [1, 2])', 0.0, 11.0, 22.0
+    m.set_expr rot, '', false
+    m.add_key rot, 0.0
+    m.set_one rot, 30.0, 90.0
+    is 'key(2)[0] - key(1)[0]', 0.0, 90.0
+    is 'var dim = 1; try { key(1)[1].length; dim = 2; } catch (e) { } dim', 0.0, 1.0
+    m.clear_keys rot, 0.0
+    m.set_one rot, 0.0, 0.0
+    = 0
+]
+fn markers [] int [
+    m.new_marker c, none, 30.0, 15.0, 0, 'Beat'
+    m.new_marker c, none, 90.0, 0.0, 0, 'Drop'
+    m.layers[box].start = 10.0
+    m.new_marker none, box, 20.0, 0.0, 0, 'Lands'
+    is 'thisComp.marker.numKeys', 0.0, 2.0
+    is 'thisComp.marker.key(2).time', 0.0, 3.0
+    is 'thisComp.marker.key("Beat").time', 0.0, 1.0
+    is 'thisComp.marker.key(1).duration', 0.0, 0.5
+    is 'thisComp.marker.nearestKey(time).index', 45.0, 1.0
+    is 'thisComp.marker.nearestKey(time).index', 75.0, 2.0
+    says 'thisComp.marker.key(2).comment', 0.0, 'Drop'
+    is 'marker.numKeys', 0.0, 1.0
+    # The time of the composition: the layer begins at 10.
+    is 'time - thisLayer.marker.key(1).time', 50.0, 1.0
+    is 'var n = 0; if (thisComp.marker.numKeys > 0) { n = thisComp.marker.nearestKey(time).index; if (thisComp.marker.key(n).time > time) n--; } n', 70.0, 1.0
+    mistake 'thisComp.marker.key("No").time', 'Line 1: there is no marker that says "No".'
+    mistake 'thisComp.marker.key(3).time', 'Line 1: there is no marker number 3.'
+    m.layers[box].start = 0.0
+    m.free_markers c, none
+    m.free_markers 0, box
+    = 0
+]
+fn keys [] int [
+    m.set_expr rot, '', false
+    m.add_key rot, 0.0
+    m.set_one rot, 30.0, 90.0
+    is 'value', 15.0, 45.0
+    is 'valueAtTime(time - 0.5)', 30.0, 45.0
+    is 'velocity', 15.0, 90.0
+    is 'velocityAtTime(2)', 15.0, 0.0
+    is 'numKeys + key(2).value + key(2).time', 0.0, 93.0
+    is 'nearestKey(0.7).index', 0.0, 2.0
+    is 'loopOut()', 45.0, 45.0
+    is 'loopOut("cycle")', 72.0, 36.0
+    is 'loopOut("pingpong")', 36.0, 72.0
+    is 'loopOut("pingpong")', 72.0, 36.0
+    is 'loopOut("offset")', 75.0, 225.0
+    is 'loopOut("continue")', 60.0, 180.0
+    is 'loopIn("cycle")', [0.0 sub 6.0], 72.0
+    is 'loopIn("pingpong")', [0.0 sub 6.0], 18.0
+    is 'loopIn("offset")', [0.0 sub 6.0], [0.0 sub 18.0]
+    is 'loopIn("continue")', [0.0 sub 30.0], [0.0 sub 90.0]
+    is 'loopOutDuration("cycle", 0.5)', 36.0, 63.0
+    # sin(2 pi 2 0.125) = 1, exp(-4 * 0.125) = 0.6065307, 90 a second
+    is 'bounce(0.1, 2, 4)', 33.75, [90.0 add 5.458776]
+    m.ease_key rot, 0, true, true
+    m.ease_key rot, 1, true, true
+    is 'value', 7.5, 14.0625
+    is 'loopOut("continue")', 60.0, 90.0
+    is 'velocity', 15.0, 135.0
+    # Later start and half the speed: layer frame 30 is composition frame 90.
+    m.layers[box].start = 30.0
+    m.layers[box].stretch = 200.0
+    is 'time', 30.0, 3.0
+    is 'key(2).time', 0.0, 3.0
+    is 'valueAtTime(2)', 0.0, 45.0
+    m.layers[box].start = 0.0
+    m.layers[box].stretch = 100.0
+    m.set_expr rot, '', false
+    m.remove_key rot, 1
+    m.remove_key rot, 0
+    m.set_one rot, 0.0, 0.0
+    = 0
+]
+
+fn chance [] int [
+    m.set_expr px, 'wiggle(2, 30)', true
+    float widest = 0.0
+    float jump = 0.0
+    float last = 0.0
+    bool twins = true
+    int i = 0
+    while [i lt 3000] [
+        value.at px, [i mul 0.1]
+        float x = value.r0 sub 960.0
+        float y = value.r1 sub 540.0
+        if [not near x, y] [ twins = false ]
+        if [i gt 0 and x sub last gt jump] [ jump = x sub last ]
+        if [x gt widest] [ widest = x ]
+        last = x
+        i = i add 1
+    ]
+    check [widest gt 20.0 and widest le 30.0], 'wiggle keeps to its size'
+    check [jump lt 2.0], 'wiggle is smooth'
+    check [not twins], 'each number wiggles on its own'
+    value.at px, 77.0
+    last = value.r0
+    value.at px, 10.0
+    value.at px, 77.0
+    check [last eq value.r0], 'wiggle can be repeated'
+    m.set_expr px, '', false
+    m.set_expr rot, 'random(10, 20)', true
+    value.at rot, 5.0
+    last = value.r0
+    check [last ge 10.0 and last le 20.0], 'random range'
+    value.at rot, 6.0
+    check [last ne value.r0], 'random changes'
+    m.set_expr rot, 'seedRandom(3, true); random(10, 20)', true
+    value.at rot, 5.0
+    last = value.r0
+    value.at rot, 6.0
+    check [last eq value.r0], 'random stays'
+    = 0
+]
+
+fn mistakes [] int [
+    mistake '1
+thisComp.layer("Bax").rotation', 'Line 2: there is no layer called "Bax".'
+    mistake 'wigle(2, 3)', 'Line 1: there is nothing called "wigle". Did you mean "wiggle"?'
+    mistake 'wiggle(2)', 'Line 1: some values are missing. Write it like wiggle(2, 30).'
+    mistake '[1, 2]', 'Line 1: "Rotation" needs one number, not a list.'
+    mistake '1 / 0', 'Line 1: the result is not a number that can be used. Is something divided by zero?'
+    mistake 'while (true) { }', 'Line 1: this takes too long. Is there a loop that never ends?'
+    mistake 'function f(x) { return f(x) } f(1)', 'Line 1: functions call each other too deeply.'
+    mistake '[1, 2][5]', 'Line 1: [5] is not there: this has 2 values, counted from 0.'
+    mistake 'effect("Glow")(1)', 'Line 1: there is no effect called "Glow" on "Box".'
+    mistake 'key(1)', 'Line 1: "Rotation" has no keyframes.'
+    mistake 'var a = 1', 'Line 1: this gives no value. The last line has to be the value.'
+    mistake '(1 + 2', 'Line 1: a ) is missing.'
+    mistake 'parent.rotation', 'Line 1: "Box" has no parent.'
+    # Two properties that need each other.
+    int size = m.prop box, none, 'opacity'
+    m.set_expr size, 'rotation', true
+    m.set_expr rot, 'opacity', true
+    value.at rot, 0.0
+    check [near value.r0, 0.0 and [str.len [value.error_of rot]] gt 0], 'circle from one side'
+    value.at size, 0.0
+    check [near value.r0, 100.0 and [str.len [value.error_of size]] gt 0], 'circle from the other'
+    m.set_expr rot, '4', true
+    value.at size, 0.0
+    check [near value.r0, 4.0 and [str.len [value.error_of size]] eq 0], 'circle is open again'
+    m.set_expr size, '', false
+    m.set_expr rot, '', false
+    # Anything may be typed.
+    arr noise = ['', '}', '{', '((((', '[', 'a.b.c', '1..2', '`${', '"', '/*', 'for(;;)', 'x=', '=>', 'if', 'else', '.', '[][0]', '"a".b', 'thisComp()', 'thisLayer("x")', 'effect("Slider control")(99)', 'Math.nope', 'key', 'wiggle', 'value[9]', 'thisComp.layer()', '-', 'let', 'new Date()', 'ü', '1e999', 'toComp(1)', 'thisLayer', 'a[0]=1', '"x".repeat(1e9).repeat(1e9)', 'let a=[1]; a[0]=a; String(a)', 'valueAtTime()', 'random("a")', 'loopOut("x")', 'smooth(1, 1e9)', 'for(let i=0;i<9;i++){let i=0}']
+    int i = 0
+    while [i lt 41] [
+        value.check rot, noise[i]
+        value.check src, noise[i]
+        value.check px, noise[i]
+        i = i add 1
+    ]
+    = 0
+]
+
+int s0 = 0
+int s1 = 0
+fn sign [float t] int [
+    value.signature c, t
+    s0 = value.sig0
+    s1 = value.sig1
+    = 0
+]
+fn changed [float t] bool [
+    value.signature c, t
+    = s0 ne value.sig0 and s1 ne value.sig1
+]
+fn stays [float t] bool [
+    value.signature c, t
+    = s0 eq value.sig0 and s1 eq value.sig1
+]
+
+fn signatures [] int [
+    sign 5.0
+    check [stays 6.0], 'a still frame keeps its signature'
+    m.set_one rot, 0.0, 10.0
+    check [changed 5.0], 'a change shows'
+    m.set_one rot, 0.0, 0.0
+    check [stays 5.0], 'undo gives the old one back'
+    m.move_layer title, 1
+    check [changed 5.0], 'order counts'
+    m.move_layer title, 0
+    m.layers[title].visible = false
+    check [changed 5.0], 'hiding counts'
+    sign 5.0
+    m.set_words src, 0.0, 'hidden'
+    check [stays 5.0], 'hidden layers do not count'
+    m.set_words src, 0.0, 'grün'
+    m.layers[title].visible = true
+    int opacity = m.prop box, none, 'opacity'
+    m.add_key opacity, 0.0
+    m.set_one opacity, 10.0, 70.0
+    m.set_one opacity, 20.0, 70.0
+    sign 12.0
+    check [stays 17.0], 'a held value is still'
+    m.ease_key opacity, 1, true, true
+    m.ease_key opacity, 2, true, true
+    check [stays 13.0], 'also between eased keyframes'
+    check [changed 5.0], 'an animated one is not'
+    int inner = m.new_comp 'Inner', 100, 100, 60.0, 600
+    int dot = m.new_layer inner, m.l_solid, 'Dot', none
+    int spin = m.prop dot, none, 'rotation'
+    m.add_key spin, 100.0
+    m.set_one spin, 120.0, 90.0
+    int shown = m.new_layer c, m.l_comp, 'Inner', inner
+    sign 40.0
+    check [stays 45.0], 'a composition inside is still'
+    check [changed 55.0], 'until its own frame 100'
+    m.free_layer shown
+    int wave = m.new_part box, [cat.find_entry cat.in_effect, 'wave_warp']
+    sign 40.0
+    check [changed 41.0], 'some effects move by themselves'
+    m.layers[box].fx = false
+    sign 40.0
+    check [stays 41.0], 'not when effects are off'
+    m.layers[box].fx = true
+    m.free_part wave
+    m.comps[c].blur = true
+    m.layers[box].blur = true
+    m.add_key spin, 0.0
+    int turn = m.prop box, none, 'rotation'
+    m.add_key turn, 30.0
+    m.set_one turn, 31.0, 50.0
+    sign 29.0
+    check [changed 30.0], 'the shutter sees what comes'
+    = 0
+]
+
+fn speed [] int [
+    int many = m.new_comp 'Many', 1920, 1080, 30.0, 300
+    int i = 0
+    while [i lt 20] [
+        int l = m.new_layer many, m.l_solid, 'S', none
+        int p = m.prop l, none, 'position'
+        m.add_key p, 0.0
+        m.set p, 200.0, [i mul 10.0], 50.0, 0.0, 0.0
+        m.ease_key p, 0, true, true
+        i = i add 1
+    ]
+    int start = clock []
+    i = 0
+    while [i lt 300] [
+        value.signature many, i
+        i = i add 1
+    ]
+    int took = [clock [] sub start] div 100
+    float ms = took div 10.0
+    int wiggler = m.prop m.comps[many].order[0], none, 'position'
+    m.set_expr wiggler, 'wiggle(2, 30) + [Math.sin(time) * 10, 0]', true
+    start = clock []
+    i = 0
+    while [i lt 10000] [
+        value.at wiggler, i
+        i = i add 1
+    ]
+    float each = [clock [] sub start] div 10000.0
+    io.print '300 signatures of 20 layers: [ms] ms, one expression: [each] us'
+    check [ms lt 60.0], 'signatures are fast'
+    = 0
+]
+
+fn main [] int [
+    m.init []
+    none = 0 sub 1
+    c = m.new_comp 'Main', 1920, 1080, 30.0, 300
+    int extra = m.new_layer c, m.l_null, 'Null', none
+    box = m.new_layer c, m.l_shape, 'Box', none
+    title = m.new_layer c, m.l_text, 'Title', none
+    rot = m.prop box, none, 'rotation'
+    px = m.prop box, none, 'position'
+    src = m.prop title, none, 'source'
+    m.set_words src, 0.0, 'grün'
+    int slider = m.new_part box, [cat.find_entry cat.in_effect, 'slider']
+    m.set_one [m.prop box, slider, 'slider'], 0.0, 12.0
+    language []
+    layers []
+    markers []
+    exported []
+    keys []
+    chance []
+    mistakes []
+    signatures []
+    m.layers[box].separate = true
+    m.set_one [m.prop box, none, 'position_y'], 0.0, 33.0
+    value.at px, 0.0
+    check [near value.r1, 33.0], 'separate position'
+    speed []
+    if [bad eq 0] [ io.print 'value ok' ]
+    = bad
+]

@@ -1,0 +1,1032 @@
+# Laying one picture on another, for every blend mode, and turning the result
+# into colours for the screen.
+#
+# Colours are premultiplied. With backdrop b, source s and their alphas, every
+# mode B gives  s*as*(1-ab) + b*ab*(1-as) + as*ab*B(b, s),  and most of them can
+# be worked out without dividing by alpha first.
+use './pix.zn' as pix
+link 'm'
+extern fn sqrt [float x] float
+extern fn exp [float x] float
+
+int m_normal = 0
+int m_dissolve = 1
+int m_dancing_dissolve = 2
+int m_darken = 3
+int m_multiply = 4
+int m_color_burn = 5
+int m_linear_burn = 6
+int m_darker_color = 7
+int m_plus = 8
+int m_lighten = 9
+int m_screen = 10
+int m_color_dodge = 11
+int m_linear_dodge = 12
+int m_lighter_color = 13
+int m_overlay = 14
+int m_soft_light = 15
+int m_hard_light = 16
+int m_linear_light = 17
+int m_vivid_light = 18
+int m_pin_light = 19
+int m_hard_mix = 20
+int m_difference = 21
+int m_exclusion = 22
+int m_subtract = 23
+int m_divide = 24
+int m_hue = 25
+int m_saturation = 26
+int m_color = 27
+int m_luminosity = 28
+int m_stencil_alpha = 29
+int m_stencil_luma = 30
+int m_silhouette_alpha = 31
+int m_silhouette_luma = 32
+int m_alpha_add = 33
+
+pub struct Px [
+    pub int r
+    pub int g
+    pub int b
+    pub int a
+]
+
+# Colours up to four times white are kept, so that products of two values still
+# fit in an int.
+
+pub fn least [int a, int b] int [
+    if [a lt b] [ = a ]
+    = b
+]
+pub fn most [int a, int b] int [
+    if [a gt b] [ = a ]
+    = b
+]
+
+fn normal_row [ptr Px s, int si, ptr Px d, int di, int n] int [
+    int i = 0
+    while [i lt n] [
+        int q = 8192 sub s[si add i].a
+        int r = s[si add i].r add [[d[di add i].r mul q add 4096] shr 13]
+        int g = s[si add i].g add [[d[di add i].g mul q add 4096] shr 13]
+        int b = s[si add i].b add [[d[di add i].b mul q add 4096] shr 13]
+        int a = s[si add i].a add [[d[di add i].a mul q add 4096] shr 13]
+        d[di add i].r = least r, 32767
+        d[di add i].g = least g, 32767
+        d[di add i].b = least b, 32767
+        d[di add i].a = least a, 8192
+        i = i add 1
+    ]
+    = 0
+]
+
+fn faded_row [ptr Px s, int si, ptr Px d, int di, int n, int k] int [
+    int i = 0
+    while [i lt n] [
+        int q = 8192 sub [[s[si add i].a mul k add 4096] shr 13]
+        int r = [s[si add i].r mul k add [d[di add i].r mul q] add 4096] shr 13
+        int g = [s[si add i].g mul k add [d[di add i].g mul q] add 4096] shr 13
+        int b = [s[si add i].b mul k add [d[di add i].b mul q] add 4096] shr 13
+        int a = [s[si add i].a mul k add [d[di add i].a mul q] add 4096] shr 13
+        d[di add i].r = least r, 32767
+        d[di add i].g = least g, 32767
+        d[di add i].b = least b, 32767
+        d[di add i].a = least a, 8192
+        i = i add 1
+    ]
+    = 0
+]
+
+# One channel of the modes that need no division, times 8192. The colours are
+# premultiplied, so `s mul da` is as*ab*s and `d mul sa` is as*ab*b.
+fn outside [int s, int d, int sa, int da] int [ = s mul [8192 sub da] add [d mul [8192 sub sa]] ]
+fn round [int x] int [ = least 32767, [[x add 4096] shr 13] ]
+fn either [bool first, int a, int b] int [
+    if [first] [ = a ]
+    = b
+]
+fn apart [int a, int b] int [
+    if [a gt b] [ = a sub b ]
+    = b sub a
+]
+fn pinned [int back, int twice, int full] int [
+    = either [twice le full], [least back, twice], [most back, [twice sub full]]
+]
+fn contrast [bool dark, int s, int d, int sa, int da] int [
+    = either dark, [2 mul s mul d], [sa mul da sub [2 mul [da sub d] mul [sa sub s]]]
+]
+
+# Rows of the source, made fainter, and of both alphas, once for every channel.
+# With them a mode is one loop over plain numbers.
+ptr int faint = null
+ptr int alphas = null
+ptr int under = null
+int row_room = 0
+
+fn rows [int n] int [
+    if [n le row_room] [ = 0 ]
+    if [faint] [
+        sys.free faint
+        sys.free alphas
+        sys.free under
+    ]
+    row_room = n add 64
+    faint = sys.alloc [row_room mul 4]
+    alphas = sys.alloc [row_room mul 4]
+    under = sys.alloc [row_room mul 4]
+    = 0
+]
+
+fn spread_row [ptr Px s, int si, ptr Px d, int di, int n, int k, ptr Px to, ptr Px sa, ptr Px da] int [
+    int i = 0
+    while [i lt n] [
+        int a = [s[si add i].a mul k add 4096] shr 13
+        int b = d[di add i].a
+        to[i].r = [s[si add i].r mul k add 4096] shr 13
+        to[i].g = [s[si add i].g mul k add 4096] shr 13
+        to[i].b = [s[si add i].b mul k add 4096] shr 13
+        to[i].a = a
+        sa[i].r = a
+        sa[i].g = a
+        sa[i].b = a
+        sa[i].a = a
+        da[i].r = b
+        da[i].g = b
+        da[i].b = b
+        da[i].a = b
+        i = i add 1
+    ]
+    = 0
+]
+
+fn plus_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int s = f[i]
+        int d = p[at add i]
+        p[at add i] = round [[s add d] shl 13]
+        i = i add 1
+    ]
+    = 0
+]
+fn multiply_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = f[i]
+        int d = p[at add i]
+        p[at add i] = round [outside s, d, sa, da add [s mul d]]
+        i = i add 1
+    ]
+    = 0
+]
+fn screen_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int s = f[i]
+        int d = p[at add i]
+        p[at add i] = round [[[s add d] shl 13] sub [[least s, 8192] mul [least d, 8192]]]
+        i = i add 1
+    ]
+    = 0
+]
+fn darken_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = least f[i], sa
+        int d = least p[at add i], da
+        p[at add i] = round [outside s, d, sa, da add least [s mul da], [d mul sa]]
+        i = i add 1
+    ]
+    = 0
+]
+fn lighten_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = least f[i], sa
+        int d = least p[at add i], da
+        p[at add i] = round [outside s, d, sa, da add most [s mul da], [d mul sa]]
+        i = i add 1
+    ]
+    = 0
+]
+fn difference_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = least f[i], sa
+        int d = least p[at add i], da
+        p[at add i] = round [outside s, d, sa, da add apart [s mul da], [d mul sa]]
+        i = i add 1
+    ]
+    = 0
+]
+fn exclusion_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = least f[i], sa
+        int d = least p[at add i], da
+        p[at add i] = round [outside s, d, sa, da add [s mul da] add [d mul sa] sub [2 mul s mul d]]
+        i = i add 1
+    ]
+    = 0
+]
+fn subtract_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = least f[i], sa
+        int d = least p[at add i], da
+        p[at add i] = round [outside s, d, sa, da add most 0, [d mul sa sub [s mul da]]]
+        i = i add 1
+    ]
+    = 0
+]
+fn linear_burn_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = least f[i], sa
+        int d = least p[at add i], da
+        p[at add i] = round [outside s, d, sa, da add most 0, [s mul da add [d mul sa] sub [sa mul da]]]
+        i = i add 1
+    ]
+    = 0
+]
+fn linear_dodge_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = least f[i], sa
+        int d = least p[at add i], da
+        p[at add i] = round [outside s, d, sa, da add least [sa mul da], [s mul da add [d mul sa]]]
+        i = i add 1
+    ]
+    = 0
+]
+fn linear_light_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = least f[i], sa
+        int d = least p[at add i], da
+        p[at add i] = round [outside s, d, sa, da add least [sa mul da], [most 0, [d mul sa add [2 mul s mul da] sub [sa mul da]]]]
+        i = i add 1
+    ]
+    = 0
+]
+fn pin_light_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = least f[i], sa
+        int d = least p[at add i], da
+        p[at add i] = round [outside s, d, sa, da add pinned [d mul sa], [2 mul s mul da], [sa mul da]]
+        i = i add 1
+    ]
+    = 0
+]
+fn hard_mix_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = least f[i], sa
+        int d = least p[at add i], da
+        # A little slack, or rounding decides about exact halves.
+        p[at add i] = round [outside s, d, sa, da add either [[s mul da add [d mul sa] add 8192] ge [sa mul da]], [sa mul da], 0]
+        i = i add 1
+    ]
+    = 0
+]
+fn overlay_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = least f[i], sa
+        int d = least p[at add i], da
+        p[at add i] = round [outside s, d, sa, da add contrast [2 mul d le da], s, d, sa, da]
+        i = i add 1
+    ]
+    = 0
+]
+fn hard_light_row [ptr int f, ptr int p, int at, ptr int fa, ptr int pa, int n] int [
+    int i = 0
+    while [i lt n] [
+        int sa = fa[i]
+        int da = pa[i]
+        int s = least f[i], sa
+        int d = least p[at add i], da
+        p[at add i] = round [outside s, d, sa, da add contrast [2 mul s le sa], s, d, sa, da]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn alpha_row [ptr Px d, int di, ptr Px sa, ptr Px da, int n] int [
+    int i = 0
+    while [i lt n] [
+        d[di add i].a = sa[i].a add [[da[i].a mul [8192 sub sa[i].a] add 4096] shr 13]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn quick_row [int mode, ptr Px s, int si, ptr Px px, int pi, int n, int k] int [
+    rows n
+    ptr int f = faint
+    ptr int sa = alphas
+    ptr int da = under
+    ptr int p = px as ptr int
+    int at = pi mul 4
+    spread_row s, si, px, pi, n, k, [f as ptr Px], [sa as ptr Px], [da as ptr Px]
+    int m = n mul 4
+    if [mode eq m_plus] [ plus_row f, p, at, sa, da, m ]
+    if [mode eq m_multiply] [ multiply_row f, p, at, sa, da, m ]
+    if [mode eq m_screen] [ screen_row f, p, at, sa, da, m ]
+    if [mode eq m_darken] [ darken_row f, p, at, sa, da, m ]
+    if [mode eq m_lighten] [ lighten_row f, p, at, sa, da, m ]
+    if [mode eq m_difference] [ difference_row f, p, at, sa, da, m ]
+    if [mode eq m_exclusion] [ exclusion_row f, p, at, sa, da, m ]
+    if [mode eq m_subtract] [ subtract_row f, p, at, sa, da, m ]
+    if [mode eq m_linear_burn] [ linear_burn_row f, p, at, sa, da, m ]
+    if [mode eq m_linear_dodge] [ linear_dodge_row f, p, at, sa, da, m ]
+    if [mode eq m_linear_light] [ linear_light_row f, p, at, sa, da, m ]
+    if [mode eq m_pin_light] [ pin_light_row f, p, at, sa, da, m ]
+    if [mode eq m_hard_mix] [ hard_mix_row f, p, at, sa, da, m ]
+    if [mode eq m_overlay] [ overlay_row f, p, at, sa, da, m ]
+    if [mode eq m_hard_light] [ hard_light_row f, p, at, sa, da, m ]
+    = alpha_row px, pi, [sa as ptr Px], [da as ptr Px], n
+]
+
+fn low [float a, float b] float [
+    if [a lt b] [ = a ]
+    = b
+]
+fn high [float a, float b] float [
+    if [a gt b] [ = a ]
+    = b
+]
+
+fn burn [float b, float s] float [
+    if [b ge 1.0] [ = 1.0 ]
+    if [s le 0.0] [ = 0.0 ]
+    = 1.0 sub low 1.0, [[1.0 sub b] div s]
+]
+fn dodge [float b, float s] float [
+    if [b le 0.0] [ = 0.0 ]
+    if [s ge 1.0] [ = 1.0 ]
+    = low 1.0, [b div [1.0 sub s]]
+]
+
+# One channel, not premultiplied, 0 to 1.
+fn pure [int mode, float b, float s] float [
+    if [mode eq m_color_burn] [ = burn b, s ]
+    if [mode eq m_color_dodge] [ = dodge b, s ]
+    if [mode eq m_divide] [
+        if [s le 0.0] [ = 1.0 ]
+        = low 1.0, [b div s]
+    ]
+    if [mode eq m_vivid_light] [
+        if [s le 0.5] [ = burn b, [2.0 mul s] ]
+        = dodge b, [2.0 mul s sub 1.0]
+    ]
+    # Soft light.
+    if [s le 0.5] [ = b sub [[1.0 sub [2.0 mul s]] mul b mul [1.0 sub b]] ]
+    float deep = [[16.0 mul b sub 12.0] mul b add 4.0] mul b
+    if [b gt 0.25] [ deep = sqrt b ]
+    = b add [[2.0 mul s sub 1.0] mul [deep sub b]]
+]
+
+float out_r = 0.0
+float out_g = 0.0
+float out_b = 0.0
+
+fn light [float r, float g, float b] float [ = 0.3 mul r add [0.59 mul g] add [0.11 mul b] ]
+
+fn spread [float r, float g, float b] float [ = [high r, [high g, b]] sub [low r, [low g, b]] ]
+
+# This colour with another lightness, pulled in when it leaves the range.
+fn set_light [float r, float g, float b, float l] int [
+    float by = l sub light r, g, b
+    r = r add by
+    g = g add by
+    b = b add by
+    float lowest = low r, [low g, b]
+    float highest = high r, [high g, b]
+    if [lowest lt 0.0] [
+        float k = l div [l sub lowest]
+        r = l add [[r sub l] mul k]
+        g = l add [[g sub l] mul k]
+        b = l add [[b sub l] mul k]
+    ]
+    if [highest gt 1.0] [
+        float k = [1.0 sub l] div [highest sub l]
+        r = l add [[r sub l] mul k]
+        g = l add [[g sub l] mul k]
+        b = l add [[b sub l] mul k]
+    ]
+    out_r = high 0.0, r
+    out_g = high 0.0, g
+    out_b = high 0.0, b
+    = 0
+]
+
+fn whole [int mode, float br, float bg, float bb, float sr, float sg, float sb] int [
+    float bl = light br, bg, bb
+    float sl = light sr, sg, sb
+    if [mode eq m_darker_color or mode eq m_lighter_color] [
+        bool take = sl lt bl
+        if [mode eq m_lighter_color] [ take = sl gt bl ]
+        out_r = br
+        out_g = bg
+        out_b = bb
+        if [take] [
+            out_r = sr
+            out_g = sg
+            out_b = sb
+        ]
+        = 0
+    ]
+    if [mode eq m_color] [ = set_light sr, sg, sb, bl ]
+    if [mode eq m_luminosity] [ = set_light br, bg, bb, sl ]
+    # Hue and saturation: the colour of one with the range of the other.
+    float want = spread br, bg, bb
+    if [mode eq m_saturation] [
+        want = spread sr, sg, sb
+        sr = br
+        sg = bg
+        sb = bb
+    ]
+    float have = spread sr, sg, sb
+    float lowest = low sr, [low sg, sb]
+    if [have le 0.0] [ = set_light 0.0, 0.0, 0.0, bl ]
+    float k = want div have
+    = set_light [[sr sub lowest] mul k], [[sg sub lowest] mul k], [[sb sub lowest] mul k], bl
+]
+
+fn full_row [int mode, ptr Px s, int si, ptr Px d, int di, int n, int k] int [
+    bool single = mode eq m_color_burn or mode eq m_color_dodge or mode eq m_divide or mode eq m_vivid_light or mode eq m_soft_light
+    int i = 0
+    while [i lt n] [
+        int sa = [s[si add i].a mul k add 4096] shr 13
+        if [sa gt 0] [
+            int sr = [s[si add i].r mul k add 4096] shr 13
+            int sg = [s[si add i].g mul k add 4096] shr 13
+            int sb = [s[si add i].b mul k add 4096] shr 13
+            int da = d[di add i].a
+            int dr = d[di add i].r
+            int dg = d[di add i].g
+            int db = d[di add i].b
+            float r = 0.0
+            float g = 0.0
+            float b = 0.0
+            if [da gt 0] [
+                float us = 1.0 div sa
+                float ud = 1.0 div da
+                float fr = low 1.0, [sr mul us]
+                float fg = low 1.0, [sg mul us]
+                float fb = low 1.0, [sb mul us]
+                float br = low 1.0, [dr mul ud]
+                float bg = low 1.0, [dg mul ud]
+                float bb = low 1.0, [db mul ud]
+                if [single] [
+                    out_r = pure mode, br, fr
+                    out_g = pure mode, bg, fg
+                    out_b = pure mode, bb, fb
+                ] else [ whole mode, br, bg, bb, fr, fg, fb ]
+                float both = [sa mul da] div 8192.0
+                r = out_r mul both
+                g = out_g mul both
+                b = out_b mul both
+            ]
+            int p = 8192 sub da
+            int q = 8192 sub sa
+            r = r add [[sr mul p add [dr mul q]] div 8192.0] add 0.5
+            g = g add [[sg mul p add [dg mul q]] div 8192.0] add 0.5
+            b = b add [[sb mul p add [db mul q]] div 8192.0] add 0.5
+            d[di add i].r = least [r as int], 32767
+            d[di add i].g = least [g as int], 32767
+            d[di add i].b = least [b as int], 32767
+            d[di add i].a = sa add [[da mul q add 4096] shr 13]
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# An even number from 0 to 8191 for a pixel, the same every time.
+fn chance [int x, int y, int seed] int [
+    int h = x mul 374761393 add [y mul 668265263] add [seed mul 69069]
+    h = [h bxor [[h shr 13] band 524287]] mul 1274126177
+    h = [h bxor [[h shr 15] band 131071]] mul 1911520717
+    = [h shr 12] band 8191
+]
+
+fn dissolve_row [ptr Px s, int si, ptr Px d, int di, int n, int k, int x, int y, int seed] int [
+    int i = 0
+    while [i lt n] [
+        int sa = s[si add i].a
+        if [[sa mul k shr 13] gt [chance [x add i], y, seed]] [
+            d[di add i].r = least 32767, [[s[si add i].r mul 8192] div sa]
+            d[di add i].g = least 32767, [[s[si add i].g mul 8192] div sa]
+            d[di add i].b = least 32767, [[s[si add i].b mul 8192] div sa]
+            d[di add i].a = 8192
+        ]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn alpha_add_row [ptr Px s, int si, ptr Px d, int di, int n, int k] int [
+    int i = 0
+    while [i lt n] [
+        d[di add i].r = least [d[di add i].r add [[s[si add i].r mul k add 4096] shr 13]], 32767
+        d[di add i].g = least [d[di add i].g add [[s[si add i].g mul k add 4096] shr 13]], 32767
+        d[di add i].b = least [d[di add i].b add [[s[si add i].b mul k add 4096] shr 13]], 32767
+        d[di add i].a = least [d[di add i].a add [[s[si add i].a mul k add 4096] shr 13]], 8192
+        i = i add 1
+    ]
+    = 0
+]
+
+fn one_row [int mode, ptr Px s, int si, ptr Px d, int di, int n, int k] int [
+    if [mode eq m_normal] [
+        if [k ge 8192] [ = normal_row s, si, d, di, n ]
+        = faded_row s, si, d, di, n, k
+    ]
+    if [mode eq m_alpha_add] [ = alpha_add_row s, si, d, di, n, k ]
+    bool hard = mode ge m_hue or mode eq m_color_burn or mode eq m_color_dodge or mode eq m_darker_color or mode eq m_lighter_color
+    if [hard or mode eq m_soft_light or mode eq m_vivid_light or mode eq m_divide] [ = full_row mode, s, si, d, di, n, k ]
+    = quick_row mode, s, si, d, di, n, k
+]
+
+# How bright a premultiplied pixel is, 0 to 8192.
+fn luma_of [int r, int g, int b] int [
+    = [[least r, 8192] mul 2458 add [[least g, 8192] mul 4833] add [[least b, 8192] mul 901] add 4096] shr 13
+]
+
+fn scale_row [ptr Px d, int di, int n, int k] int [
+    int i = 0
+    while [i lt n] [
+        d[di add i].r = [d[di add i].r mul k add 4096] shr 13
+        d[di add i].g = [d[di add i].g mul k add 4096] shr 13
+        d[di add i].b = [d[di add i].b mul k add 4096] shr 13
+        d[di add i].a = [d[di add i].a mul k add 4096] shr 13
+        i = i add 1
+    ]
+    = 0
+]
+
+# Multiplies a row by the alpha or luma of another. `flip` keeps what the other
+# one does not cover.
+fn cut_row [ptr Px s, int si, ptr Px d, int di, int n, int k, bool luma, bool flip] int [
+    int i = 0
+    while [i lt n] [
+        int m = s[si add i].a
+        if [luma] [ m = luma_of s[si add i].r, s[si add i].g, s[si add i].b ]
+        m = [m mul k add 4096] shr 13
+        if [flip] [ m = 8192 sub m ]
+        d[di add i].r = [d[di add i].r mul m add 4096] shr 13
+        d[di add i].g = [d[di add i].g mul m add 4096] shr 13
+        d[di add i].b = [d[di add i].b mul m add 4096] shr 13
+        d[di add i].a = [d[di add i].a mul m add 4096] shr 13
+        i = i add 1
+    ]
+    = 0
+]
+
+# Multiplies a picture by the alpha or luma of another one, which counts as
+# empty outside its rectangle and may be -1. `top` is moved by (dx, dy).
+pub fn cut [int base, int top, int dx, int dy, int k, bool luma, bool flip] int [
+    int w = pix.imgs[base].w
+    int h = pix.imgs[base].h
+    ptr Px d = pix.imgs[base].d as ptr Px
+    int x0 = 0
+    int x1 = 0
+    int y0 = 0
+    int y1 = 0
+    int tw = 0
+    ptr Px s = null
+    if [top ge 0] [
+        x0 = pix.imgs[top].x add dx sub pix.imgs[base].x
+        y0 = pix.imgs[top].y add dy sub pix.imgs[base].y
+        x1 = x0 add pix.imgs[top].w
+        y1 = y0 add pix.imgs[top].h
+        tw = pix.imgs[top].w
+        s = pix.imgs[top].d as ptr Px
+    ]
+    int left = least w, [most 0, x0]
+    int right = most left, [least w, x1]
+    int y = 0
+    while [y lt h] [
+        int di = y mul w
+        if [y ge y0 and y lt y1 and right gt left] [
+            if [not flip] [
+                scale_row d, di, left, 0
+                scale_row d, [di add right], [w sub right], 0
+            ]
+            cut_row s, [[y sub y0] mul tw add left sub x0], d, [di add left], [right sub left], k, luma, flip
+        ] else [ if [not flip] [ scale_row d, di, w, 0 ] ]
+        y = y add 1
+    ]
+    = base
+]
+
+# Makes a whole picture fainter.
+pub fn fade [int img, int k] int [
+    if [k ge 8192] [ = img ]
+    scale_row [pix.imgs[img].d as ptr Px], 0, [pix.imgs[img].w mul pix.imgs[img].h], [most 0, k]
+    = img
+]
+
+# Lays `top`, moved by (dx, dy) and made fainter by k (8192 is all of it), on
+# `base`. Nothing outside `base` is drawn. `seed` changes the dancing dissolve.
+pub fn onto [int base, int top, int dx, int dy, int k, int mode, int seed] int [
+    if [mode ge m_stencil_alpha and mode le m_silhouette_luma] [
+        = cut base, top, dx, dy, k, [mode eq m_stencil_luma or mode eq m_silhouette_luma], [mode ge m_silhouette_alpha]
+    ]
+    if [top lt 0 or k le 0] [ = base ]
+    int w = pix.imgs[base].w
+    int tw = pix.imgs[top].w
+    int ox = pix.imgs[top].x add dx
+    int oy = pix.imgs[top].y add dy
+    int x0 = most pix.imgs[base].x, ox
+    int y0 = most pix.imgs[base].y, oy
+    int x1 = least [pix.imgs[base].x add w], [ox add tw]
+    int y1 = least [pix.imgs[base].y add pix.imgs[base].h], [oy add pix.imgs[top].h]
+    int n = x1 sub x0
+    if [n le 0] [ = base ]
+    ptr Px s = pix.imgs[top].d as ptr Px
+    ptr Px d = pix.imgs[base].d as ptr Px
+    if [mode ne m_dancing_dissolve] [ seed = 0 ]
+    int y = y0
+    while [y lt y1] [
+        int si = [y sub oy] mul tw add x0 sub ox
+        int di = [y sub pix.imgs[base].y] mul w add x0 sub pix.imgs[base].x
+        if [mode eq m_dissolve or mode eq m_dancing_dissolve] [ dissolve_row s, si, d, di, n, k, x0, y, seed ]
+        else [ one_row mode, s, si, d, di, n, k ]
+        y = y add 1
+    ]
+    = base
+]
+
+fn plain_row [ptr Px d, int di, int n, int r, int g, int b, int a] int [
+    int q = 8192 sub a
+    int i = 0
+    while [i lt n] [
+        d[di add i].r = least 32767, [r add [[d[di add i].r mul q add 4096] shr 13]]
+        d[di add i].g = least 32767, [g add [[d[di add i].g mul q add 4096] shr 13]]
+        d[di add i].b = least 32767, [b add [[d[di add i].b mul q add 4096] shr 13]]
+        d[di add i].a = a add [[d[di add i].a mul q add 4096] shr 13]
+        i = i add 1
+    ]
+    = 0
+]
+fn cover_row [ptr Px d, int di, int n, int r, int g, int b, int a] int [
+    int i = 0
+    while [i lt n] [
+        d[di add i].r = r
+        d[di add i].g = g
+        d[di add i].b = b
+        d[di add i].a = a
+        i = i add 1
+    ]
+    = 0
+]
+
+# One premultiplied colour over a rectangle, blended normally.
+pub fn plain [int base, int x0, int y0, int x1, int y1, int r, int g, int b, int a] int [
+    int w = pix.imgs[base].w
+    x0 = most x0, pix.imgs[base].x
+    y0 = most y0, pix.imgs[base].y
+    x1 = least x1, [pix.imgs[base].x add w]
+    y1 = least y1, [pix.imgs[base].y add pix.imgs[base].h]
+    if [x1 le x0] [ = base ]
+    ptr Px d = pix.imgs[base].d as ptr Px
+    int y = y0
+    while [y lt y1] [
+        int di = [y sub pix.imgs[base].y] mul w add x0 sub pix.imgs[base].x
+        if [a ge 8192] [ cover_row d, di, [x1 sub x0], r, g, b, a ]
+        else [ plain_row d, di, [x1 sub x0], r, g, b, a ]
+        y = y add 1
+    ]
+    = base
+]
+
+# Fills a whole picture.
+pub fn plain_over [int img, int r, int g, int b, int a] int [
+    cover_row [pix.imgs[img].d as ptr Px], 0, [pix.imgs[img].w mul pix.imgs[img].h], r, g, b, a
+    = img
+]
+
+# Effects may give more light than the sums here have room for.
+pub fn limit [int img] int [
+    ptr int d = pix.imgs[img].d
+    int n = pix.imgs[img].w mul pix.imgs[img].h mul 4
+    int i = 0
+    while [i lt n] [
+        int v = d[i]
+        if [v lt 0] [ v = 0 ]
+        if [v gt 32767] [ v = 32767 ]
+        d[i] = v
+        i = i add 1
+    ]
+    = img
+]
+
+# Multiplies n pixels by a coverage, 0 to 8192 for each.
+pub fn cover [ptr Px d, ptr int k, int n] int [
+    int i = 0
+    while [i lt n] [
+        d[i].r = [d[i].r mul k[i] add 4096] shr 13
+        d[i].g = [d[i].g mul k[i] add 4096] shr 13
+        d[i].b = [d[i].b mul k[i] add 4096] shr 13
+        d[i].a = [d[i].a mul k[i] add 4096] shr 13
+        i = i add 1
+    ]
+    = 0
+]
+
+fn mix_row [ptr Px s, int si, ptr Px d, int di, int n, int p] int [
+    int q = 8192 sub p
+    int i = 0
+    while [i lt n] [
+        d[di add i].r = [s[si add i].r mul p add [d[di add i].r mul q] add 4096] shr 13
+        d[di add i].g = [s[si add i].g mul p add [d[di add i].g mul q] add 4096] shr 13
+        d[di add i].b = [s[si add i].b mul p add [d[di add i].b mul q] add 4096] shr 13
+        d[di add i].a = [s[si add i].a mul p add [d[di add i].a mul q] add 4096] shr 13
+        i = i add 1
+    ]
+    = 0
+]
+
+fn swap_row [ptr Px s, int si, ptr Px m, int mi, ptr Px d, int di, int n, int k] int [
+    int i = 0
+    while [i lt n] [
+        int p = [m[mi add i].a mul k add 4096] shr 13
+        int q = 8192 sub p
+        d[di add i].r = [s[si add i].r mul p add [d[di add i].r mul q] add 4096] shr 13
+        d[di add i].g = [s[si add i].g mul p add [d[di add i].g mul q] add 4096] shr 13
+        d[di add i].b = [s[si add i].b mul p add [d[di add i].b mul q] add 4096] shr 13
+        d[di add i].a = [s[si add i].a mul p add [d[di add i].a mul q] add 4096] shr 13
+        i = i add 1
+    ]
+    = 0
+]
+
+# Does this picture have a pixel for all of the rectangle?
+pub fn holds [int img, int x0, int y0, int x1, int y1] bool [
+    if [pix.imgs[img].x gt x0 or pix.imgs[img].y gt y0] [ = false ]
+    = [pix.imgs[img].x add pix.imgs[img].w] ge x1 and [pix.imgs[img].y add pix.imgs[img].h] ge y1
+]
+
+# Replaces `base` by `other` where `mask` is opaque, as adjustment layers do.
+# What is outside `other` counts as empty. A mask of -1 is opaque everywhere.
+pub fn swap [int base, int other, int mask, int k] int [
+    int x0 = pix.imgs[base].x
+    int y0 = pix.imgs[base].y
+    int x1 = x0 add pix.imgs[base].w
+    int y1 = y0 add pix.imgs[base].h
+    int same = other
+    if [not [holds other, x0, y0, x1, y1]] [ same = pix.fit other, x0, y0, pix.imgs[base].w, pix.imgs[base].h ]
+    if [same lt 0] [ = base ]
+    ptr Px s = pix.imgs[same].d as ptr Px
+    ptr Px d = pix.imgs[base].d as ptr Px
+    ptr Px m = null
+    if [mask ge 0] [
+        x0 = most x0, pix.imgs[mask].x
+        y0 = most y0, pix.imgs[mask].y
+        x1 = least x1, [pix.imgs[mask].x add pix.imgs[mask].w]
+        y1 = least y1, [pix.imgs[mask].y add pix.imgs[mask].h]
+        m = pix.imgs[mask].d as ptr Px
+    ]
+    int y = y0
+    while [y lt y1 and x1 gt x0] [
+        int si = [y sub pix.imgs[same].y] mul pix.imgs[same].w add x0 sub pix.imgs[same].x
+        int di = [y sub pix.imgs[base].y] mul pix.imgs[base].w add x0 sub pix.imgs[base].x
+        if [mask ge 0] [
+            int mi = [y sub pix.imgs[mask].y] mul pix.imgs[mask].w add x0 sub pix.imgs[mask].x
+            swap_row s, si, m, mi, d, di, [x1 sub x0], k
+        ] else [ mix_row s, si, d, di, [x1 sub x0], k ]
+        y = y add 1
+    ]
+    if [same ne other] [ pix.drop same ]
+    = base
+]
+
+# Going from 13 bits to 8 leaves steps in soft gradients, so every pixel is
+# rounded at a slightly different height. The heights come from a blue noise
+# pattern: no clumps, no visible texture.
+ptr int heights = null
+ptr int line = null
+int line_room = 0
+
+# The emptiest or the most crowded place of the pattern so far.
+fn extreme [ptr float crowd, ptr int on, int want, float sign] int [
+    int best = 0
+    float value = 0.0 sub 1000000.0
+    int i = 0
+    while [i lt 4096] [
+        if [on[i] eq want and [crowd[i] mul sign] gt value] [
+            best = i
+            value = crowd[i] mul sign
+        ]
+        i = i add 1
+    ]
+    = best
+]
+
+fn crowd_by [ptr float crowd, ptr float bell, int at, float sign] int [
+    int i = 0
+    while [i lt 4096] [
+        int x = [i sub at] band 63
+        int y = [[i shr 6] sub [at shr 6]] band 63
+        crowd[i] = crowd[i] add [sign mul bell[y mul 64 add x]]
+        i = i add 1
+    ]
+    = 0
+]
+
+# The void and cluster method: spread points evenly, then remember in which
+# order they fill the emptiest places.
+pub fn init [] int [
+    if [heights] [ = 0 ]
+    float less = 0.0 sub 1.0
+    ptr float crowd = sys.alloc 4096
+    ptr float bell = sys.alloc 4096
+    ptr int on = sys.alloc 4096
+    ptr int first = sys.alloc 4096
+    ptr float kept = sys.alloc 4096
+    ptr int table = sys.alloc 4096
+    int i = 0
+    while [i lt 4096] [
+        int x = i band 63
+        int y = i shr 6
+        if [x gt 32] [ x = 64 sub x ]
+        if [y gt 32] [ y = 64 sub y ]
+        bell[i] = exp [0.0 sub [[x mul x add [y mul y]] div 4.5]]
+        crowd[i] = 0.0
+        on[i] = 0
+        i = i add 1
+    ]
+    int count = 0
+    int k = 0
+    while [k lt 410] [
+        int at = [chance k, 7, 3] shr 1
+        if [on[at] eq 0] [
+            on[at] = 1
+            count = count add 1
+            crowd_by crowd, bell, at, 1.0
+        ]
+        k = k add 1
+    ]
+    k = 0
+    while [k lt 1000] [
+        int from = extreme crowd, on, 1, 1.0
+        on[from] = 0
+        crowd_by crowd, bell, from, less
+        int to = extreme crowd, on, 0, less
+        on[to] = 1
+        crowd_by crowd, bell, to, 1.0
+        if [from eq to] [ break ]
+        k = k add 1
+    ]
+    i = 0
+    while [i lt 4096] [
+        first[i] = on[i]
+        kept[i] = crowd[i]
+        i = i add 1
+    ]
+    # Kept away from both ends, so a colour that fits in 8 bits stays that
+    # colour everywhere.
+    int n = count sub 1
+    while [n ge 0] [
+        int at = extreme crowd, on, 1, 1.0
+        on[at] = 0
+        crowd_by crowd, bell, at, less
+        table[at] = 500 add [n mul 7192 shr 12]
+        n = n sub 1
+    ]
+    n = count
+    while [n lt 4096] [
+        int at = extreme kept, first, 0, less
+        first[at] = 1
+        crowd_by kept, bell, at, 1.0
+        table[at] = 500 add [n mul 7192 shr 12]
+        n = n add 1
+    ]
+    heights = table
+    sys.free crowd
+    sys.free bell
+    sys.free on
+    sys.free first
+    sys.free kept
+    = 0
+]
+
+fn heights_for [int y, int x0, int n] int [
+    if [n gt line_room] [
+        if [line] [ sys.free line ]
+        line = sys.alloc [n add 64]
+        line_room = n
+    ]
+    ptr int to = line
+    ptr int from = heights
+    int row = [y band 63] mul 64
+    int i = 0
+    while [i lt n] [
+        to[i] = from[row add [[x0 add i] band 63]]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn within [int x] int [
+    if [x lt 0] [ = 0 ]
+    if [x gt 8192] [ = 8192 ]
+    = x
+]
+
+fn show_row [ptr Px s, int si, ptr int out, int di, ptr int th, int n, int r, int g, int b] int [
+    int i = 0
+    int full = 255 shl 24
+    while [i lt n] [
+        int q = 8192 sub s[si add i].a
+        int x = within [s[si add i].r add [[r mul q add 4096] shr 13]]
+        int y = within [s[si add i].g add [[g mul q add 4096] shr 13]]
+        int z = within [s[si add i].b add [[b mul q add 4096] shr 13]]
+        x = [x mul 255 add th[i]] shr 13
+        y = [y mul 255 add th[i]] shr 13
+        z = [z mul 255 add th[i]] shr 13
+        out[di add i] = full bor [x shl 16] bor [y shl 8] bor z
+        i = i add 1
+    ]
+    = 0
+]
+
+fn clear_row [ptr Px s, int si, ptr int out, int di, ptr int th, int n] int [
+    int i = 0
+    while [i lt n] [
+        int a = within s[si add i].a
+        float k = 8192.0 div [most a, 1]
+        int x = within [[s[si add i].r mul k add 0.5] as int]
+        int y = within [[s[si add i].g mul k add 0.5] as int]
+        int z = within [[s[si add i].b mul k add 0.5] as int]
+        x = [x mul 255 add th[i]] shr 13
+        y = [y mul 255 add th[i]] shr 13
+        z = [z mul 255 add th[i]] shr 13
+        a = [a mul 255 add th[i]] shr 13
+        int all = [a shl 24] bor [x shl 16] bor [y shl 8] bor z
+        if [a eq 0] [ all = 0 ]
+        out[di add i] = all
+        i = i add 1
+    ]
+    = 0
+]
+
+# A channel of 8 bits as 0 to 8192.
+pub fn in_full [int value] int [ = [[value band 255] mul 8192 add 127] div 255 ]
+
+# Writes a rectangle as 0xAARRGGBB into rows of `stride` that start at (0, 0).
+# It lies on the background, 0xRRGGBB, or with `keep_alpha` stays transparent
+# with colours that are not premultiplied. Where the picture has nothing it
+# counts as empty.
+pub fn show [int img, ptr int out, int stride, int x0, int y0, int x1, int y1, int background, bool keep_alpha] int [
+    init []
+    int n = x1 sub x0
+    if [n le 0 or y1 le y0] [ = 0 ]
+    int from = img
+    if [not [holds img, x0, y0, x1, y1]] [
+        from = pix.fit img, x0, y0, n, [y1 sub y0]
+        if [from lt 0] [ = 0 ]
+    ]
+    int r = in_full [background shr 16]
+    int g = in_full [background shr 8]
+    int b = in_full background
+    ptr Px s = pix.imgs[from].d as ptr Px
+    int y = y0
+    while [y lt y1] [
+        heights_for y, x0, n
+        int si = [y sub pix.imgs[from].y] mul pix.imgs[from].w add x0 sub pix.imgs[from].x
+        if [keep_alpha] [ clear_row s, si, out, [y mul stride add x0], line, n ]
+        else [ show_row s, si, out, [y mul stride add x0], line, n, r, g, b ]
+        y = y add 1
+    ]
+    if [from ne img] [ pix.drop from ]
+    = 1
+]

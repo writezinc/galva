@@ -1,0 +1,1161 @@
+# Glows, shadows, outlines and light.
+use './pix.zn' as pix
+use './model.zn' as m
+use './fx_base.zn' as b
+use './fx_blur.zn' as blur
+use './fx_make.zn' as make
+
+fn capped [float v] int [
+    if [v gt b.cap] [ = b.cap ]
+    if [v lt 0.0] [ = 0 ]
+    = [v add 0.5] as int
+]
+
+# Adds light: `glow` is a picture of the same size. Where there was nothing
+# the light brings as much alpha as it is bright.
+fn shine [int img, int glow, float amount, bool screen, bool alone] int [
+    ptr int d = pix.imgs[img].d
+    ptr int e = pix.imgs[glow].d
+    int n = pix.imgs[img].w mul pix.imgs[img].h mul 4
+    int i = 0
+    while [i lt n] [
+        float r = e[i] mul amount
+        float g = e[i add 1] mul amount
+        float u = e[i add 2] mul amount
+        float most = r
+        if [g gt most] [ most = g ]
+        if [u gt most] [ most = u ]
+        if [most gt 8192.0] [ most = 8192.0 ]
+        if [alone] [
+            d[i] = 0
+            d[i add 1] = 0
+            d[i add 2] = 0
+            d[i add 3] = 0
+        ]
+        if [screen] [
+            r = r mul b.high [1.0 sub [d[i] div 8192.0]], 0.0
+            g = g mul b.high [1.0 sub [d[i add 1] div 8192.0]], 0.0
+            u = u mul b.high [1.0 sub [d[i add 2] div 8192.0]], 0.0
+        ]
+        d[i] = capped [d[i] add r]
+        d[i add 1] = capped [d[i add 1] add g]
+        d[i add 2] = capped [d[i add 2] add u]
+        d[i add 3] = [d[i add 3] add [[8192.0 sub d[i add 3]] mul most div 8192.0] add 0.5] as int
+        i = i add 4
+    ]
+    = 0
+]
+
+# Leaves what is brighter than the threshold.
+fn bright [int img, float threshold] int [
+    ptr int d = pix.imgs[img].d
+    int n = pix.imgs[img].w mul pix.imgs[img].h mul 4
+    float from = threshold mul 0.8
+    float to = threshold mul 1.15 add 0.02
+    int i = 0
+    while [i lt n] [
+        float most = b.high d[i], [b.high d[i add 1], d[i add 2]]
+        float k = b.step from, to, [most div b.high d[i add 3], 1.0]
+        d[i] = [d[i] mul k] as int
+        d[i add 1] = [d[i add 1] mul k] as int
+        d[i add 2] = [d[i add 2] mul k] as int
+        d[i add 3] = [d[i add 3] mul k] as int
+        i = i add 4
+    ]
+    = 0
+]
+
+fn recolor [ptr int d, int n, float r, float g, float u] int [
+    int i = 0
+    while [i lt n] [
+        float l = b.high [b.luma d[i], d[i add 1], d[i add 2]], [b.high d[i], [b.high d[i add 1], d[i add 2]]] mul 0.7
+        d[i] = [l mul r mul 1.3] as int
+        d[i add 1] = [l mul g mul 1.3] as int
+        d[i add 2] = [l mul u mul 1.3] as int
+        i = i add 4
+    ]
+    = 0
+]
+
+# Six blurs, each twice as wide as the one before and a little weaker, make
+# a tight core and a wide haze. The wide ones are worked out on small copies.
+pub fn glow [int img] int [
+    float threshold = b.part_of 'threshold'
+    float radius = b.long 'radius'
+    float amount = b.part_of 'intensity'
+    bool screen = b.pick 'blend' eq 1
+    bool tinted = b.on 'tint_on'
+    b.color 'inner'
+    float ir = b.cr
+    float ig = b.cg
+    float iu = b.cb
+    b.color 'outer'
+    float or_ = b.cr
+    float og = b.cg
+    float ou = b.cb
+    bool alone = b.on 'only'
+    if [amount le 0.0] [
+        if [alone] [ pix.wipe img ]
+        = img
+    ]
+    float far = b.reach_of [radius mul 0.8]
+    img = b.spread img, far, far, far, far
+    int x = pix.imgs[img].x
+    int y = pix.imgs[img].y
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int from = pix.copy img
+    bright from, threshold
+    # haze needs no fine detail: half the size is a quarter of the work
+    int f = 1
+    if [radius gt 24.0] [ f = 2 ]
+    int small = b.shrink pix.imgs[from].d, x, y, w, h, 4, f, f, false
+    int sx = b.small_x
+    int sy = b.small_y
+    int sw = b.small_w
+    int sh = b.small_h
+    int glow = pix.take sx, sy, sw, sh
+    int n = sw mul sh mul 4
+    int one = pix.take_raw sx, sy, sw, sh
+    int i = 0
+    float sigma = radius mul 0.8 div f
+    float part = 0.15
+    while [i lt 6] [
+        ptr int a = pix.imgs[one].d
+        ptr int s = pix.imgs[glow].d
+        ptr int d = pix.imgs[small].d
+        int k = 0
+        while [k lt n] [
+            a[k] = d[k]
+            k = k add 1
+        ]
+        b.smooth a, sx, sy, sw, sh, 4, sigma, sigma, false
+        if [tinted] [
+            float u = i div 5.0
+            recolor a, n, [b.mix or_, ir, u], [b.mix og, ig, u], [b.mix ou, iu, u]
+        ]
+        float gain = part mul amount
+        k = 0
+        while [k lt n] [
+            float v = s[k] add [a[k] mul gain]
+            if [v gt 1048576.0] [ v = 1048576.0 ]
+            s[k] = [v add 0.5] as int
+            k = k add 1
+        ]
+        sigma = sigma mul 0.5
+        i = i add 1
+        if [sigma lt 0.4] [ break ]
+    ]
+    pix.drop one
+    pix.drop small
+    b.small_x = sx
+    b.small_y = sy
+    b.small_w = sw
+    b.small_h = sh
+    int sum = from
+    b.enlarge pix.imgs[sum].d, x, y, w, h, 4, glow, f, f
+    pix.drop glow
+    shine img, sum, 1.0, screen, alone
+    pix.drop sum
+    = img
+]
+
+# Moves numbers by a part of a pixel or many; outside is `edge`.
+fn moved [int from, int w, int h, float dx, float dy, int edge] int [
+    int to = b.plane w, h
+    ptr int d = pix.imgs[from].d
+    ptr int o = pix.imgs[to].d
+    int ix = b.round_down dx
+    int iy = b.round_down dy
+    float fx = dx sub ix
+    float fy = dy sub iy
+    float k00 = [1.0 sub fx] mul [1.0 sub fy]
+    float k10 = fx mul [1.0 sub fy]
+    float k01 = [1.0 sub fx] mul fy
+    float k11 = fx mul fy
+    int y = 0
+    while [y lt h] [
+        int sy = y sub iy
+        int x = 0
+        while [x lt w] [
+            int sx = x sub ix
+            float v = 0.0
+            if [sx ge 1 and sy ge 1 and sx lt w and sy lt h] [
+                int p = sy mul w add sx
+                v = d[p] mul k00 add [d[p sub 1] mul k10] add [d[p sub w] mul k01] add [d[p sub w sub 1] mul k11]
+            ] else [
+                int c = 0
+                while [c lt 4] [
+                    int qx = sx sub [c band 1]
+                    int qy = sy sub [c shr 1]
+                    int e = edge
+                    if [qx ge 0 and qy ge 0 and qx lt w and qy lt h] [ e = d[qy mul w add qx] ]
+                    float k = k00
+                    if [c eq 1] [ k = k10 ]
+                    if [c eq 2] [ k = k01 ]
+                    if [c eq 3] [ k = k11 ]
+                    v = v add [e mul k]
+                    c = c add 1
+                ]
+            ]
+            o[y mul w add x] = [v add 0.5] as int
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    pix.drop from
+    = to
+]
+
+# Puts a coloured shape behind the picture, or in its place.
+fn behind [int img, ptr int k, float part, bool alone] int [
+    ptr int d = pix.imgs[img].d
+    int n = pix.imgs[img].w mul pix.imgs[img].h
+    float r = b.cr
+    float g = b.cg
+    float u = b.cb
+    float unit = 1.0 div 8192.0
+    int i = 0
+    while [i lt n] [
+        int p = i mul 4
+        if [alone] [
+            d[p] = 0
+            d[p add 1] = 0
+            d[p add 2] = 0
+            d[p add 3] = 0
+        ]
+        float a = k[i] mul part mul [1.0 sub [d[p add 3] mul unit]]
+        d[p] = [d[p] add [a mul r] add 0.5] as int
+        d[p add 1] = [d[p add 1] add [a mul g] add 0.5] as int
+        d[p add 2] = [d[p add 2] add [a mul u] add 0.5] as int
+        d[p add 3] = [d[p add 3] add a add 0.5] as int
+        i = i add 1
+    ]
+    = 0
+]
+
+pub fn drop_shadow [int img] int [
+    b.color 'color'
+    float part = b.part_of 'opacity'
+    float angle = b.turn 'angle'
+    float far = b.long 'distance'
+    float soft = b.long 'softness' mul 0.4
+    bool alone = b.on 'only'
+    float dx = b.sin angle mul far
+    float dy = 0.0 sub [b.cos angle mul far]
+    float room = b.reach_of soft add 1.0
+    img = b.spread img, [room sub dx], [room sub dy], [room add dx], [room add dy]
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int k = moved [b.channel img, 3], w, h, dx, dy, 0
+    b.smooth pix.imgs[k].d, pix.imgs[img].x, pix.imgs[img].y, w, h, 1, soft, soft, false
+    behind img, pix.imgs[k].d, part, alone
+    pix.drop k
+    = img
+]
+
+pub fn inner_shadow [int img] int [
+    b.color 'color'
+    float part = b.part_of 'opacity'
+    float angle = b.turn 'angle'
+    float far = b.long 'distance'
+    float soft = b.long 'softness' mul 0.4
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int k = b.channel img, 3
+    ptr int c = pix.imgs[k].d
+    int i = 0
+    while [i lt w mul h] [
+        c[i] = 8192 sub c[i]
+        i = i add 1
+    ]
+    # room around, so that the edge of the picture throws a shadow too
+    int room = b.round_up [b.reach_of soft add far add 1.0]
+    int bw = w add [room mul 2]
+    int bh = h add [room mul 2]
+    int big = b.plane bw, bh
+    ptr int e = pix.imgs[big].d
+    int y = 0
+    while [y lt bh] [
+        int x = 0
+        while [x lt bw] [
+            int v = 8192
+            int sx = x sub room
+            int sy = y sub room
+            if [sx ge 0 and sy ge 0 and sx lt w and sy lt h] [ v = c[sy mul w add sx] ]
+            e[y mul bw add x] = v
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    big = moved big, bw, bh, [b.sin angle mul far], [0.0 sub [b.cos angle mul far]], 8192
+    e = pix.imgs[big].d
+    b.smooth e, [pix.imgs[img].x sub room], [pix.imgs[img].y sub room], bw, bh, 1, soft, soft, true
+    b.rows w
+    make.plain w
+    y = 0
+    while [y lt h] [
+        int x = 0
+        while [x lt w] [
+            b.k[x] = e[[y add room] mul bw add x add room] mul part div 8192.0
+            x = x add 1
+        ]
+        make.paint img, y, 0, false
+        y = y add 1
+    ]
+    pix.drop big
+    pix.drop k
+    = img
+]
+
+# How much of the picture is there, with room around it, as a single plane.
+int wide_w = 0
+fn roomy [int img, int room, bool turned] int [
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    ptr int d = pix.imgs[img].d
+    wide_w = w add [room mul 2]
+    int big = b.plane wide_w, [h add [room mul 2]]
+    ptr int e = pix.imgs[big].d
+    int at = 0
+    int y = 0
+    while [y lt h add [room mul 2]] [
+        int sy = y sub room
+        int x = 0
+        while [x lt wide_w] [
+            int sx = x sub room
+            int v = 0
+            if [sx ge 0 and sy ge 0 and sx lt w and sy lt h] [ v = d[[sy mul w add sx] mul 4 add 3] ]
+            if [turned] [ v = 8192 sub v ]
+            e[at] = v
+            at = at add 1
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    = big
+]
+
+pub fn inner_glow [int img] int [
+    float part = b.part_of 'opacity'
+    float size = b.long 'size'
+    float hard = b.part_of 'spread'
+    bool center = b.pick 'from' eq 1
+    int mode = b.pick 'blend'
+    float grown = size mul hard
+    float soft = size mul [1.0 sub hard] mul 0.45
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int room = b.round_up [b.reach_of soft add grown add 1.0]
+    int big = roomy img, room, true
+    ptr int e = pix.imgs[big].d
+    int bw = wide_w
+    int bh = h add [room mul 2]
+    if [grown gt 0.3] [
+        ptr float far = b.distances e, bw, bh, [grown add 2.0], false
+        int i = 0
+        while [i lt bw mul bh] [
+            int v = [b.clamp [grown add 0.5 sub far[i]], 0.0, 1.0 mul 8192.0] as int
+            if [v gt e[i]] [ e[i] = v ]
+            i = i add 1
+        ]
+    ]
+    b.smooth e, [pix.imgs[img].x sub room], [pix.imgs[img].y sub room], bw, bh, 1, soft, soft, true
+    b.color 'color'
+    b.rows w
+    make.plain w
+    int y = 0
+    while [y lt h] [
+        int x = 0
+        while [x lt w] [
+            # Dense at the edge, thinner further in.
+            float v = 1.0 sub [e[[y add room] mul bw add x add room] div 8192.0]
+            v = 1.0 sub [v mul v]
+            if [center] [ v = 1.0 sub v ]
+            b.k[x] = v mul part
+            x = x add 1
+        ]
+        make.paint img, y, mode, false
+        y = y add 1
+    ]
+    pix.drop big
+    = img
+]
+
+# Two soft copies of the shape, moved apart: where only one of them is.
+pub fn satin [int img] int [
+    float part = b.part_of 'opacity'
+    float angle = b.turn 'angle'
+    float far = b.long 'distance'
+    float soft = b.long 'softness' mul 0.4
+    bool turned = b.on 'inverted'
+    int mode = b.pick 'blend'
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int room = b.round_up [b.reach_of soft add far add 1.0]
+    int one = roomy img, room, false
+    int bw = wide_w
+    int bh = h add [room mul 2]
+    b.smooth pix.imgs[one].d, [pix.imgs[img].x sub room], [pix.imgs[img].y sub room], bw, bh, 1, soft, soft, true
+    ptr int e = pix.imgs[one].d
+    float dx = b.sin angle mul far
+    float dy = 0.0 sub [b.cos angle mul far]
+    int two = b.plane bw, bh
+    ptr int f = pix.imgs[two].d
+    int i = 0
+    while [i lt bw mul bh] [
+        f[i] = e[i]
+        i = i add 1
+    ]
+    one = moved one, bw, bh, dx, dy, 0
+    two = moved two, bw, bh, [0.0 sub dx], [0.0 sub dy], 0
+    e = pix.imgs[one].d
+    f = pix.imgs[two].d
+    b.color 'color'
+    b.rows w
+    make.plain w
+    int y = 0
+    while [y lt h] [
+        int x = 0
+        while [x lt w] [
+            int at = [y add room] mul bw add x add room
+            float v = b.fabs [[e[at] sub f[at]] div 8192.0]
+            if [turned] [ v = 1.0 sub v ]
+            b.k[x] = v mul part
+            x = x add 1
+        ]
+        make.paint img, y, mode, false
+        y = y add 1
+    ]
+    pix.drop one
+    pix.drop two
+    = img
+]
+
+# The part of a picture that shows something.
+int seen_x0 = 0
+int seen_y0 = 0
+int seen_x1 = 0
+int seen_y1 = 0
+fn look_for [int img] bool [
+    ptr int d = pix.imgs[img].d
+    int w = pix.imgs[img].w
+    seen_x0 = w
+    seen_y0 = pix.imgs[img].h
+    seen_x1 = 0
+    seen_y1 = 0
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        int row = y mul w mul 4 add 3
+        int from = 0
+        while [from lt w] [
+            if [d[row add [from mul 4]] gt 80] [ break ]
+            from = from add 1
+        ]
+        if [from lt w] [
+            int to = w
+            while [d[row add [to mul 4] sub 4] le 80] [ to = to sub 1 ]
+            if [from lt seen_x0] [ seen_x0 = from ]
+            if [to gt seen_x1] [ seen_x1 = to ]
+            if [y lt seen_y0] [ seen_y0 = y ]
+            seen_y1 = y add 1
+        ]
+        y = y add 1
+    ]
+    = seen_x1 gt seen_x0
+]
+
+# Colors with their places, 0 to 1 and in order: place, red, green, blue, alpha.
+arr float 25 ramp = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+int ramp_count = 0
+fn add_color [str key, float at] int [
+    int i = ramp_count
+    while [i gt 0] [
+        if [ramp[i mul 5 sub 5] le at] [ break ]
+        int k = 0
+        while [k lt 5] [
+            ramp[i mul 5 add k] = ramp[i mul 5 sub 5 add k]
+            k = k add 1
+        ]
+        i = i sub 1
+    ]
+    b.color key
+    ramp[i mul 5] = at
+    ramp[i mul 5 add 1] = b.cr
+    ramp[i mul 5 add 2] = b.cg
+    ramp[i mul 5 add 3] = b.cb
+    ramp[i mul 5 add 4] = b.ca
+    ramp_count = ramp_count add 1
+    = i
+]
+
+# A gradient over what the layer shows, as wide as that is.
+pub fn gradient_overlay [int img] int [
+    int kind = b.pick 'kind'
+    float angle = b.turn 'angle'
+    float scale = b.high [b.part_of 'scale'], 0.001
+    float shift_x = b.part_of 'shift_x'
+    float shift_y = b.part_of 'shift_y'
+    bool back = b.on 'reverse'
+    ramp_count = 0
+    add_color 'start_color', 0.0
+    add_color 'end_color', 1.0
+    int middles = b.pick 'middles'
+    if [middles gt 0] [ add_color 'color_1', [b.part_of 'color_1_at'] ]
+    if [middles gt 1] [ add_color 'color_2', [b.part_of 'color_2_at'] ]
+    if [middles gt 2] [ add_color 'color_3', [b.part_of 'color_3_at'] ]
+    float part = b.part_of 'opacity'
+    int mode = b.pick 'blend'
+    if [not look_for img] [ = img ]
+    float wide = seen_x1 sub seen_x0
+    float high = seen_y1 sub seen_y0
+    float cx = seen_x0 add [wide mul [0.5 add shift_x]]
+    float cy = seen_y0 add [high mul [0.5 add shift_y]]
+    float dx = b.sin angle
+    float dy = 0.0 sub b.cos angle
+    # Across the whole of it in this direction.
+    float long = b.high [[b.fabs dx mul wide] add [b.fabs dy mul high] mul scale], 0.001
+    if [kind eq 1 or kind eq 4] [ long = long mul 0.5 ]
+    float unit = 1.0 div long
+    if [kind eq 3] [ unit = unit mul 2.0 ]
+    int last = ramp_count mul 5 sub 5
+    int w = pix.imgs[img].w
+    b.rows w
+    int y = seen_y0
+    while [y lt seen_y1] [
+        float qy = y add 0.5 sub cy
+        int x = 0
+        while [x lt w] [
+            float qx = x add 0.5 sub cx
+            float along = [qx mul dx add [qy mul dy]] mul unit
+            float f = along
+            if [kind eq 0] [ f = f add 0.5 ]
+            else [
+                if [kind eq 1] [ f = b.sqrt [qx mul qx add [qy mul qy]] mul unit ]
+                if [kind eq 2] [
+                    f = [b.atan2 [qx mul dy sub [qy mul dx]], [qx mul dx add [qy mul dy]]] div 6.283185307
+                    if [f lt 0.0] [ f = f add 1.0 ]
+                ]
+                if [kind eq 3] [ f = b.fabs f ]
+                if [kind eq 4] [ f = b.fabs f add b.fabs [[qx mul dy sub [qy mul dx]] mul unit] ]
+            ]
+            if [f lt 0.0] [ f = 0.0 ]
+            if [f gt 1.0] [ f = 1.0 ]
+            if [back] [ f = 1.0 sub f ]
+            int i = 5
+            while [i lt last] [
+                if [f lt ramp[i]] [ break ]
+                i = i add 5
+            ]
+            float from = ramp[i sub 5]
+            float u = ramp[i] sub from
+            if [u gt 0.000001] [ u = b.clamp [[f sub from] div u], 0.0, 1.0 ]
+            else [ u = 1.0 ]
+            float v = 1.0 sub u
+            b.r[x] = ramp[i sub 4] mul v add [ramp[i add 1] mul u]
+            b.g[x] = ramp[i sub 3] mul v add [ramp[i add 2] mul u]
+            b.b[x] = ramp[i sub 2] mul v add [ramp[i add 3] mul u]
+            b.k[x] = [ramp[i sub 1] mul v add [ramp[i add 4] mul u]] mul part
+            x = x add 1
+        ]
+        make.paint img, y, mode, false
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn outer_glow [int img] int [
+    b.color 'color'
+    float part = b.part_of 'opacity'
+    float size = b.long 'size'
+    float hard = b.part_of 'spread'
+    bool alone = b.on 'only'
+    float cr = b.cr
+    float cg = b.cg
+    float cu = b.cb
+    float grown = size mul hard
+    float soft = size mul [1.0 sub hard] mul 0.45
+    float room = b.reach_of soft add grown add 1.0
+    img = b.spread img, room, room, room, room
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int k = b.channel img, 3
+    ptr int c = pix.imgs[k].d
+    int n = w mul h
+    if [grown gt 0.3] [
+        ptr float d = b.distances c, w, h, [grown add 2.0], false
+        int i = 0
+        while [i lt n] [
+            int v = [b.clamp [grown add 0.5 sub d[i]], 0.0, 1.0 mul 8192.0] as int
+            if [v gt c[i]] [ c[i] = v ]
+            i = i add 1
+        ]
+    ]
+    b.smooth c, pix.imgs[img].x, pix.imgs[img].y, w, h, 1, soft, soft, false
+    int i = 0
+    while [i lt n] [
+        # thinner far out, dense close by
+        float v = 1.0 sub [c[i] div 8192.0]
+        c[i] = [[1.0 sub [v mul v]] mul 8192.0] as int
+        i = i add 1
+    ]
+    b.cr = cr
+    b.cg = cg
+    b.cb = cu
+    behind img, c, part, alone
+    pix.drop k
+    = img
+]
+
+pub fn outline [int img] int [
+    b.color 'color'
+    float width = b.long 'width'
+    int place = b.pick 'position'
+    float part = b.part_of 'opacity'
+    float soft = b.part_of 'softness'
+    bool alone = b.on 'only'
+    float cr = b.cr
+    float cg = b.cg
+    float cu = b.cb
+    if [width lt 0.01] [
+        if [alone] [ pix.wipe img ]
+        = img
+    ]
+    float out = width
+    if [place eq 1] [ out = width mul 0.5 ]
+    float in = out
+    if [place eq 0] [ in = 0.0 ]
+    if [place eq 2] [ out = 0.0 ]
+    if [out gt 0.0] [ img = b.spread img, [out add 2.0], [out add 2.0], [out add 2.0], [out add 2.0] ]
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int k = b.channel img, 3
+    int cover = b.plane w, h
+    ptr int al = pix.imgs[k].d
+    ptr int c = pix.imgs[cover].d
+    int n = w mul h
+    float edge = 1.0 add [soft mul width]
+    int i = 0
+    while [i lt n] [
+        c[i] = 0
+        i = i add 1
+    ]
+    if [out gt 0.0] [
+        ptr float d = b.distances al, w, h, [out add 2.0], false
+        i = 0
+        while [i lt n] [
+            float v = b.clamp [[out add 0.5 sub d[i]] div edge], 0.0, 1.0
+            c[i] = [v mul 8192.0] as int
+            i = i add 1
+        ]
+    ]
+    if [in gt 0.0] [
+        ptr float d = b.distances al, w, h, [in add 2.0], true
+        i = 0
+        while [i lt n] [
+            float v = b.clamp [[in add 0.5 sub d[i]] div edge], 0.0, 1.0 mul 8192.0
+            if [out gt 0.0] [ v = b.low v, c[i] ]
+            c[i] = v as int
+            i = i add 1
+        ]
+    ]
+    ptr int d = pix.imgs[img].d
+    float unit = 1.0 div 8192.0
+    i = 0
+    while [i lt n] [
+        int p = i mul 4
+        float a = al[i] mul unit
+        float v = c[i] mul unit
+        # outside goes behind the layer, inside stays within it
+        if [place eq 0] [ v = v mul [1.0 sub a] ]
+        if [place eq 2] [ v = v mul a ]
+        float rest = 1.0 sub [v mul part]
+        if [place eq 0] [ rest = 1.0 ]
+        if [place eq 2] [
+            rest = 1.0
+            if [a gt 0.0] [ rest = 1.0 sub [v div a mul part] ]
+        ]
+        if [alone] [ rest = 0.0 ]
+        float q = v mul part mul 8192.0
+        d[p] = [d[p] mul rest add [cr mul q] add 0.5] as int
+        d[p add 1] = [d[p add 1] mul rest add [cg mul q] add 0.5] as int
+        d[p add 2] = [d[p add 2] mul rest add [cu mul q] add 0.5] as int
+        d[p add 3] = m.low [d[p add 3] mul rest add q add 0.5] as int, 8192
+        i = i add 1
+    ]
+    pix.drop k
+    pix.drop cover
+    = img
+]
+
+pub fn bevel [int img] int [
+    float size = b.high [b.long 'size'], 0.3
+    float round = b.part_of 'round'
+    float angle = b.turn 'angle'
+    float strength = b.part_of 'strength'
+    b.color 'light'
+    float lr = b.cr
+    float lg = b.cg
+    float lu = b.cb
+    b.color 'dark'
+    float dr = b.cr
+    float dg = b.cg
+    float du = b.cb
+    float soft = b.long 'softness'
+    # Inside, outside, both, or both with the outside upside down.
+    int kind = b.pick 'kind'
+    float room = 2.0
+    if [kind gt 0] [ room = size mul 1.3 add [soft mul 3.0] add 3.0 ]
+    img = b.spread img, room, room, room, room
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int k = b.channel img, 3
+    ptr int c = pix.imgs[k].d
+    int i = 0
+    ptr float before = null
+    if [kind gt 0] [
+        # How far outside each pixel is; those inside are at 0.
+        ptr float outside = b.distances c, w, h, [size add 1.0], false
+        before = sys.alloc [w mul h]
+        while [i lt w mul h] [
+            before[i] = outside[i]
+            i = i add 1
+        ]
+    ]
+    ptr float d = b.distances c, w, h, [size add 1.0], true
+    i = 0
+    while [i lt w mul h] [
+        # the height of the edge: a slope, or a quarter of a circle
+        float t = b.clamp [d[i] div size], 0.0, 1.0
+        if [kind eq 1] [ t = b.clamp [1.0 sub [before[i] div size]], 0.0, 1.0 ]
+        if [kind eq 2] [ t = b.clamp [0.5 add [[d[i] sub before[i]] div size]], 0.0, 1.0 ]
+        if [kind eq 3] [ t = b.clamp [[d[i] add before[i]] mul 2.0 div size], 0.0, 1.0 ]
+        float up = 1.0 sub t
+        float arc = b.sqrt [1.0 sub [up mul up]]
+        c[i] = [b.mix t, arc, round mul 100000.0] as int
+        i = i add 1
+    ]
+    b.smooth c, pix.imgs[img].x, pix.imgs[img].y, w, h, 1, [soft add [size mul 0.06] add 0.5], [soft add [size mul 0.06] add 0.5], true
+    float ax = b.sin angle mul size div 200000.0
+    float ay = 0.0 sub [b.cos angle mul size div 200000.0]
+    float steep = size div 200000.0
+    b.rows w
+    int y = 0
+    while [y lt h] [
+        int x = 0
+        while [x lt w] [
+            int p = y mul w add x
+            float gx = c[p add m.low 1, [w sub 1 sub x]] sub c[p sub m.low 1, x]
+            float gy = c[p add [w mul m.low 1, [h sub 1 sub y]]] sub c[p sub [w mul m.low 1, y]]
+            float lit = 0.0 sub [gx mul ax add [gy mul ay]]
+            float all = b.sqrt [1.0 add [[gx mul gx add [gy mul gy]] mul steep mul steep]]
+            lit = lit div all mul strength mul 1.3
+            if [lit ge 0.0] [
+                b.r[x] = lr
+                b.g[x] = lg
+                b.b[x] = lu
+                b.k[x] = b.low lit, 1.0
+            ] else [
+                b.r[x] = dr
+                b.g[x] = dg
+                b.b[x] = du
+                b.k[x] = b.low [0.0 sub lit], 1.0
+            ]
+            x = x add 1
+        ]
+        if [kind gt 0] [ row_behind img, y ]
+        if [kind ne 1] [ make.paint img, y, 0, false ]
+        y = y add 1
+    ]
+    if [before] [ sys.free before ]
+    pix.drop k
+    = img
+]
+# Puts a row of colors where the layer lets one see through.
+fn row_behind [int img, int y] int [
+    int w = pix.imgs[img].w
+    ptr int d = pix.imgs[img].d
+    int x = 0
+    while [x lt w] [
+        int p = [y mul w add x] mul 4
+        float q = b.k[x] mul [8192.0 sub d[p add 3]]
+        if [q gt 0.0] [
+            d[p] = d[p] add [[b.r[x] mul q add 0.5] as int]
+            d[p add 1] = d[p add 1] add [[b.g[x] mul q add 0.5] as int]
+            d[p add 2] = d[p add 2] add [[b.b[x] mul q add 0.5] as int]
+            d[p add 3] = m.low 8192, [d[p add 3] add [[q add 0.5] as int]]
+        ]
+        x = x add 1
+    ]
+    = 0
+]
+
+# Walks along the shadow's direction and remembers for every line how long ago
+# it left the layer.
+pub fn long_shadow [int img] int [
+    b.color 'color'
+    float part = b.part_of 'opacity'
+    float angle = b.turn 'angle'
+    float far = b.long 'length'
+    float fade = b.part_of 'fade'
+    bool alone = b.on 'only'
+    float dx = b.sin angle
+    float dy = 0.0 sub b.cos angle
+    if [b.fabs dx lt 0.000001] [ dx = 0.0 ]
+    if [b.fabs dy lt 0.000001] [ dy = 0.0 ]
+    if [far lt 0.05] [ = img ]
+    img = b.spread img, [1.0 sub [dx mul far]], [1.0 sub [dy mul far]], [1.0 add [dx mul far]], [1.0 add [dy mul far]]
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int k = b.channel img, 3
+    int cover = b.plane w, h
+    ptr int al = pix.imgs[k].d
+    ptr int o = pix.imgs[cover].d
+    # `n` lines of `long` numbers along the main direction
+    bool down = b.fabs dy ge b.fabs dx
+    int n = h
+    int long = w
+    int next_line = w
+    int next = 1
+    float main = dy
+    float side = dx
+    if [not down] [
+        n = w
+        long = h
+        next_line = 1
+        next = w
+        main = dx
+        side = dy
+    ]
+    float tilt = side div b.fabs main
+    float pace = 1.0 div b.fabs main
+    int extra = b.round_up [b.fabs tilt mul n] add 2
+    int size = long add extra
+    b.rows size
+    ptr float value = b.k
+    ptr float age = b.k2
+    int i = 0
+    while [i lt size] [
+        value[i] = 0.0
+        age[i] = 0.0
+        i = i add 1
+    ]
+    float back = 1.0 div far
+    int line = 0
+    while [line lt n] [
+        int at = line
+        if [main lt 0.0] [ at = n sub 1 sub line ]
+        int base = at mul next_line
+        # place of the line's first number among the remembered ones
+        float off = 0.0 sub [tilt mul line]
+        if [tilt gt 0.0] [ off = off add extra sub 1.0 ]
+        int whole = b.round_down off
+        float f = off sub whole
+        i = 0
+        while [i lt long] [
+            # the number between two of the line that this memory cell meets
+            int cell = whole add i add 1
+            float v = 0.0
+            float v0 = al[base add [i mul next]]
+            float v1 = 0.0
+            if [i add 1 lt long] [ v1 = al[base add [[i add 1] mul next]] ]
+            v = v0 mul f add [v1 mul [1.0 sub f]]
+            float a = age[cell] add pace
+            float left = far sub a
+            float now = value[cell] mul [1.0 sub [fade mul a mul back]]
+            if [left lt 1.0] [ now = now mul b.high left, 0.0 ]
+            if [v ge now and v gt 0.0] [
+                value[cell] = v
+                age[cell] = 0.0
+            ] else [ age[cell] = a ]
+            i = i add 1
+        ]
+        i = 0
+        while [i lt long] [
+            int cell = whole add i
+            float a0 = age[cell]
+            float a1 = age[cell add 1]
+            float s0 = value[cell] mul [1.0 sub [fade mul a0 mul back]] mul b.clamp [far sub a0], 0.0, 1.0
+            float s1 = value[cell add 1] mul [1.0 sub [fade mul a1 mul back]] mul b.clamp [far sub a1], 0.0, 1.0
+            o[base add [i mul next]] = [b.high [s0 mul [1.0 sub f] add [s1 mul f]], 0.0] as int
+            i = i add 1
+        ]
+        line = line add 1
+    ]
+    behind img, o, part, alone
+    pix.drop k
+    pix.drop cover
+    = img
+]
+
+pub fn light_sweep [int img] int [
+    float place = b.part_of 'position'
+    float angle = b.turn 'angle'
+    float width = b.high [b.long 'width'], 0.5
+    float amount = b.part_of 'intensity'
+    float soft = b.part_of 'softness'
+    b.color 'color'
+    float cr = b.cr
+    float cg = b.cg
+    float cu = b.cb
+    float edge = b.long 'edge'
+    float edge_light = b.part_of 'edge_light'
+    float nx = b.cos angle
+    float ny = b.sin angle
+    float half = [b.lw mul b.fabs nx add [b.lh mul b.fabs ny]] mul 0.5 add width
+    float at = [b.lx add [b.lw mul 0.5]] mul nx add [[b.ly add [b.lh mul 0.5]] mul ny] add [[place mul 2.0 sub 1.0] mul half]
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    ptr float near = null
+    if [edge gt 0.05 and edge_light gt 0.0] [
+        int k = b.channel img, 3
+        near = b.distances pix.imgs[k].d, w, h, [edge add 2.0], true
+        pix.drop k
+    ]
+    b.rows w
+    b.cr = cr
+    b.cg = cg
+    b.cb = cu
+    make.plain w
+    int y = 0
+    while [y lt h] [
+        float qy = [pix.imgs[img].y add y add 0.5] mul ny sub at
+        int x = 0
+        while [x lt w] [
+            float q = b.fabs [[pix.imgs[img].x add x add 0.5] mul nx add qy] div width mul 2.0
+            float k = b.clamp [[1.0 sub q] mul width mul 0.5 add 0.5], 0.0, 1.0
+            float round = 1.0 sub b.step 0.0, 1.0, q
+            k = b.mix k, round, soft
+            float all = k mul amount
+            if [near] [ all = all add [k mul edge_light mul b.clamp [edge add 0.5 sub near[y mul w add x]], 0.0, 1.0] ]
+            b.k[x] = all
+            x = x add 1
+        ]
+        make.paint img, y, 1, false
+        y = y add 1
+    ]
+    = img
+]
+
+pub fn light_rays [int img] int [
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    float long = b.part_of 'length'
+    float amount = b.part_of 'intensity'
+    float threshold = b.part_of 'threshold'
+    float falloff = b.part_of 'falloff'
+    bool tinted = b.on 'tint_on'
+    b.color 'color'
+    float cr = b.cr
+    float cg = b.cg
+    float cu = b.cb
+    bool alone = b.on 'only'
+    img = b.cover img
+    int x = pix.imgs[img].x
+    int y = pix.imgs[img].y
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int from = pix.copy img
+    bright from, threshold
+    if [tinted] [ recolor pix.imgs[from].d, [w mul h mul 4], cr, cg, cu ]
+    int f = 1
+    if [w gt 500] [ f = 2 ]
+    int small = b.shrink pix.imgs[from].d, x, y, w, h, 4, f, f, false
+    pix.drop from
+    int rays = pix.take_raw b.small_x, b.small_y, b.small_w, b.small_h
+    int i = 0
+    int sx = b.small_x
+    int sy = b.small_y
+    int sw = b.small_w
+    int sh = b.small_h
+    while [i lt sw mul sh mul 4] [
+        pix.imgs[rays].d[i] = pix.imgs[small].d[i]
+        i = i add 1
+    ]
+    pix.drop small
+    float all = 0.0 sub b.log2 [1.0 sub [long mul 0.96]] mul 0.6931
+    float one = all div 255.0
+    float keep = b.exp [0.0 sub [falloff mul 4.0 div 255.0]]
+    i = 0
+    while [i lt 4] [
+        rays = blur.four_around rays, [cx div f], [cy div f], 0.0, [0.0 sub one], 0.0, keep, false
+        one = one mul 4.0
+        keep = keep mul keep
+        keep = keep mul keep
+        i = i add 1
+    ]
+    b.small_x = sx
+    b.small_y = sy
+    b.small_w = sw
+    b.small_h = sh
+    int big = pix.take_raw x, y, w, h
+    b.enlarge pix.imgs[big].d, x, y, w, h, 4, rays, f, f
+    pix.drop rays
+    shine img, big, [amount mul 0.9], false, alone
+    pix.drop big
+    = img
+]
+
+pub fn vignette [int img] int [
+    float amount = b.part_of 'amount'
+    float size = b.part_of 'size'
+    float soft = b.part_of 'softness'
+    float round = b.part_of 'round'
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    b.color 'color'
+    int mode = 0
+    if [amount lt 0.0] [
+        amount = 0.0 sub amount
+        mode = 1
+        b.cr = 0.5
+        b.cg = 0.5
+        b.cb = 0.5
+    ]
+    float small = b.low b.lw, b.lh mul 0.5
+    float rx = 1.0 div b.mix [b.lw mul 0.5], small, round
+    float ry = 1.0 div b.mix [b.lh mul 0.5], small, round
+    float from = size mul 1.4 mul [1.0 sub [soft mul 0.75]]
+    float to = b.high [size mul 1.4 mul [1.0 add [soft mul 0.75]]], [from add 0.004]
+    int w = pix.imgs[img].w
+    b.rows w
+    make.plain w
+    int y = 0
+    while [y lt pix.imgs[img].h] [
+        float dy = [pix.imgs[img].y add y add 0.5 sub cy] mul ry
+        int x = 0
+        while [x lt w] [
+            float dx = [pix.imgs[img].x add x add 0.5 sub cx] mul rx
+            b.k[x] = amount mul b.step from, to, [b.sqrt [dx mul dx add [dy mul dy]]]
+            x = x add 1
+        ]
+        make.paint img, y, mode, false
+        y = y add 1
+    ]
+    = img
+]
+
+# A lens flare: a core with rays, a wide halo, a rainbow ring, streaks, and
+# reflections on the line through the middle of the picture.
+
+fn spark [int img, float x, float y, float size, float hard, float ring, float r, float g, float u, float part] int [
+    float far = size mul 1.05 add 1.0
+    int ox = pix.imgs[img].x
+    int oy = pix.imgs[img].y
+    int w = pix.imgs[img].w
+    int x0 = m.high [b.round_down [x sub far] sub ox], 0
+    int y0 = m.high [b.round_down [y sub far] sub oy], 0
+    int x1 = m.low [b.round_down [x add far] add 1 sub ox], w
+    int y1 = m.low [b.round_down [y add far] add 1 sub oy], pix.imgs[img].h
+    ptr int d = pix.imgs[img].d
+    float soft = b.high [size mul [1.0 sub hard]], 1.0
+    part = part mul 8192.0
+    int j = y0
+    while [j lt y1] [
+        int i = x0
+        while [i lt x1] [
+            float dx = ox add i add 0.5 sub x
+            float dy = oy add j add 0.5 sub y
+            float q = b.sqrt [dx mul dx add [dy mul dy]]
+            float k = b.clamp [[size sub q] div soft], 0.0, 1.0
+            k = k mul k mul part
+            if [ring gt 0.0] [ k = k mul b.mix 1.0, [q mul q div [size mul size]], ring ]
+            int p = [j mul w add i] mul 4
+            d[p] = capped [d[p] add [k mul r]]
+            d[p add 1] = capped [d[p add 1] add [k mul g]]
+            d[p add 2] = capped [d[p add 2] add [k mul u]]
+            i = i add 1
+        ]
+        j = j add 1
+    ]
+    = 0
+]
+
+arr float 40 ghosts = [0.45, 0.10, 0.2, 0.5, 1.0, 0.75, 0.035, 0.9, 0.6, 0.3, 1.25, 0.06, 0.3, 1.0, 0.6, 1.5, 0.13, 0.4, 0.4, 1.0, 1.75, 0.045, 1.0, 0.5, 0.3, 2.05, 0.20, 0.5, 1.0, 0.8, 0.2, 0.02, 1.0, 0.8, 0.5, 2.35, 0.09, 1.0, 0.4, 0.9]
+
+pub fn lens_flare [int img] int [
+    b.point 'center'
+    float cx = b.px
+    float cy = b.py
+    float amount = b.part_of 'brightness'
+    float size = b.part_of 'size' mul b.lh
+    int kind = b.pick 'kind'
+    b.color 'color'
+    float cr = b.cr
+    float cg = b.cg
+    float cu = b.cb
+    float ghost = b.part_of 'ghosts'
+    float streak = b.part_of 'streaks'
+    bool alone = b.on 'only'
+    img = b.cover img
+    int w = pix.imgs[img].w
+    int h = pix.imgs[img].h
+    int light = pix.take pix.imgs[img].x, pix.imgs[img].y, w, h
+    ptr int d = pix.imgs[light].d
+    if [size lt 1.0] [ size = 1.0 ]
+    float back = 1.0 div size
+    float rays = 7.0
+    if [kind eq 1] [ rays = 3.0 ]
+    int y = 0
+    while [y lt h] [
+        float dy = [pix.imgs[img].y add y add 0.5 sub cy] mul back
+        int x = 0
+        while [x lt w] [
+            float dx = [pix.imgs[img].x add x add 0.5 sub cx] mul back
+            float q2 = dx mul dx add [dy mul dy]
+            float q = b.sqrt q2
+            float core = 0.0016 div [q2 add 0.0007]
+            float haze = b.exp [0.0 sub [q mul 6.0]] mul 0.55
+            float white = b.low [core mul 0.6], 4.0
+            float all = core mul 0.35 add haze
+            float line = 0.0
+            if [kind eq 2] [
+                float flat = b.fabs dy mul 260.0
+                line = streak mul b.exp [0.0 sub [b.fabs dx mul 2.4]] div [1.0 add [flat mul flat]] mul 1.5
+            ] else [
+                float turn = b.atan2 dy, dx
+                float c = b.fabs [b.cos [turn mul rays add 0.4]]
+                c = c mul c
+                c = c mul c
+                c = c mul c
+                c = c mul c mul c
+                float e = b.fabs [b.cos [turn mul 11.0 add 1.7 add [b.sin [turn mul 5.0]]]]
+                e = e mul e
+                e = e mul e mul e
+                float fade = b.exp [0.0 sub [q mul 7.0]]
+                all = all add [streak mul [c mul 1.3 add [e mul 0.35]] mul fade]
+            ]
+            # a thin ring, red outside and blue inside
+            float ring = 0.09 mul ghost mul b.exp [0.0 sub [q mul 0.6]]
+            float a = [q sub 0.365] mul 70.0
+            float c1 = [q sub 0.352] mul 70.0
+            float c2 = [q sub 0.339] mul 70.0
+            int p = [y mul w add x] mul 4
+            d[p] = capped [8192.0 mul amount mul [all mul cr add white add [line mul 0.35] add [ring div [1.0 add [a mul a]]]]]
+            d[p add 1] = capped [8192.0 mul amount mul [all mul cg add white add [line mul 0.65] add [ring div [1.0 add [c1 mul c1]]]]]
+            d[p add 2] = capped [8192.0 mul amount mul [all mul cu add white add line add [ring div [1.0 add [c2 mul c2]]]]]
+            x = x add 1
+        ]
+        y = y add 1
+    ]
+    if [ghost gt 0.0] [
+        float mx = b.lx add [b.lw mul 0.5]
+        float my = b.ly add [b.lh mul 0.5]
+        int g = 0
+        while [g lt 40] [
+            float at = ghosts[g]
+            float r = ghosts[g add 1] mul size
+            float bright_one = 0.16 mul ghost mul amount
+            float hard = 0.93
+            if [r gt size mul 0.12] [ bright_one = bright_one mul 0.55 ]
+            if [r lt size mul 0.04] [ hard = 0.5 ]
+            spark light, [cx add [[mx sub cx] mul at]], [cy add [[my sub cy] mul at]], r, hard, 0.75, [ghosts[g add 2] mul b.mix 1.0, cr, 0.4], [ghosts[g add 3] mul b.mix 1.0, cg, 0.4], [ghosts[g add 4] mul b.mix 1.0, cu, 0.4], bright_one
+            g = g add 5
+        ]
+    ]
+    shine img, light, 1.0, false, alone
+    pix.drop light
+    = img
+]

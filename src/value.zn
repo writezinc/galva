@@ -1,0 +1,446 @@
+# What a property is at a time, and a fingerprint of everything that makes a
+# frame look the way it does.
+use './catalog.zn' as cat
+use './model.zn' as m
+use './fx_specs.zn' as fx
+use './expr_run.zn' as run
+pub use './expr_run.zn' only [num, of, error_of, check, hold, release, r0, r1, r2, r3, words]
+extern fn floor [float x] float
+
+# The path slot of the last value; valid until the next call.
+pub int path_slot = 0
+
+# Evaluates a property at a time in its layer's own frames, into r0 to r3,
+# words and path_slot.
+pub fn at [int p, float t] int [
+    run.at p, t
+    path_slot = run.path_slot
+    = 0
+]
+
+# The frame of its video, or of the composition it shows, that a layer shows
+# at a time in its own frames.
+pub fn source_time [int l, float own] float [
+    int a = m.layers[l].asset
+    float fps = m.comps[m.layers[l].comp].fps
+    float rate = fps
+    if [a ge 0] [
+        if [m.layers[l].kind eq m.l_comp] [ rate = m.comps[a].fps ]
+        else [ if [m.assets[a].fps gt 0.0] [ rate = m.assets[a].fps ] ]
+    ]
+    float seconds = own div fps
+    if [m.layers[l].remap] [ seconds = run.of l, [0 sub 1], 'remap', own ]
+    = seconds mul rate
+]
+
+pub int sig0 = 0
+pub int sig1 = 0
+
+# Numbers are collected here and mixed in one go.
+ptr float sheet = null
+ptr int sheet_bits = null
+int sheet_count = 0
+int sheet_size = 1024
+int ha = 0
+int hb = 0
+
+fn pour [] int [
+    int a = ha
+    int b = hb
+    ptr int bits = sheet_bits
+    int n = sheet_count mul 2
+    int i = 0
+    while [i lt n] [
+        int x = bits[i]
+        a = [a bxor x] mul 1540483477
+        a = a bxor [[a shr 15] band 131071]
+        b = [b add x] mul 461845907
+        b = [[b shl 13] bor [[b shr 19] band 8191]] add a
+        i = i add 1
+    ]
+    ha = a
+    hb = b
+    sheet_count = 0
+    = 0
+]
+
+# Rounded to 1/65536, so that a value that only differs in how it was worked
+# out counts as the same.
+fn feed [float x] int [
+    sheet[sheet_count] = x add 103079215104.0
+    sheet_count = sheet_count add 1
+    if [sheet_count eq sheet_size] [ pour [] ]
+    = 0
+]
+fn feed_text [str text] int [
+    int n = 0
+    if [text] [ n = str.len text ]
+    feed n
+    if [n eq 0] [ = 0 ]
+    bytes raw = bytes.from_str text
+    int i = 0
+    while [i lt n] [
+        feed [bytes.at raw, i]
+        i = i add 1
+    ]
+    bytes.free raw
+    = 0
+]
+fn feed_path [int slot] int [
+    int n = m.paths[slot].n
+    feed n
+    feed m.paths[slot].closed as int
+    int i = 0
+    while [i lt [n mul 6]] [
+        feed m.paths[slot].d[i]
+        i = i add 1
+    ]
+    = 0
+]
+
+fn feed_prop [int p, float own] int [
+    if [p lt 0] [ = 0 ]
+    int param = m.props[p].param
+    int kind = cat.params[param].kind
+    int dims = cat.params[param].dims
+    run.at p, own
+    if [dims eq 1] [ = feed run.r0 ]
+    if [dims gt 1] [
+        feed run.r0
+        feed run.r1
+        if [dims gt 2] [ feed run.r2 ]
+        if [dims gt 3] [ feed run.r3 ]
+        = 0
+    ]
+    if [kind eq cat.t_path] [ = feed_path run.path_slot ]
+    = feed_text run.words
+]
+
+# Everything stored for a property, at all times.
+fn feed_raw [int p] int [
+    if [p lt 0] [ = 0 ]
+    int k = 0
+    feed m.props[p].count
+    feed m.props[p].expr_on as int
+    if [m.props[p].expr_on] [ feed_text m.props[p].expr ]
+    while [k lt m.props[p].count] [
+        feed m.props[p].keys[k].t
+        feed m.props[p].keys[k].in_kind
+        feed m.props[p].keys[k].out_kind
+        feed m.props[p].keys[k].in_ease
+        feed m.props[p].keys[k].out_ease
+        int d = 0
+        while [d lt 4] [
+            feed m.props[p].keys[k].v[d]
+            feed m.props[p].keys[k].in_speed[d]
+            feed m.props[p].keys[k].out_speed[d]
+            if [d lt 3] [
+                feed m.props[p].keys[k].tan_in[d]
+                feed m.props[p].keys[k].tan_out[d]
+            ]
+            d = d add 1
+        ]
+        if [m.props[p].keys[k].words] [ feed_text m.props[p].keys[k].words ]
+        if [m.props[p].keys[k].path gt 0] [ feed_path m.props[p].keys[k].path ]
+        k = k add 1
+    ]
+    if [m.props[p].count eq 0] [
+        feed m.props[p].v[0]
+        feed m.props[p].v[1]
+        feed m.props[p].v[2]
+        feed m.props[p].v[3]
+        if [m.props[p].words] [ feed_text m.props[p].words ]
+        if [m.props[p].path gt 0] [ feed_path m.props[p].path ]
+    ]
+    = 0
+]
+
+fn feed_raw_comp [int c, int depth] int [
+    int i = 0
+    while [i lt m.comps[c].count] [
+        int l = m.comps[c].order[i]
+        feed m.layers[l].first
+        feed m.layers[l].last
+        feed m.layers[l].start
+        feed m.layers[l].stretch
+        int k = 0
+        while [k lt m.layers[l].count] [
+            feed_raw m.layers[l].props[k]
+            k = k add 1
+        ]
+        k = 0
+        while [k lt m.layers[l].parts] [
+            int part = m.layers[l].part[k]
+            int q = 0
+            feed m.parts[part].on as int
+            while [q lt m.parts[part].count] [
+                feed_raw m.parts[part].props[q]
+                q = q add 1
+            ]
+            k = k add 1
+        ]
+        if [m.layers[l].kind eq m.l_comp and m.layers[l].asset ge 0 and depth lt 20] [ feed_raw_comp m.layers[l].asset, [depth add 1] ]
+        i = i add 1
+    ]
+    = 0
+]
+
+# Catalogue facts, looked up once.
+bool ready = false
+int e_transform = 0
+int e_material = 0
+int e_animator = 0
+int e_echo = 0
+int e_posterize = 0
+int q_wiggles = 0
+fn learn [] int [
+    ready = true
+    sheet = sys.alloc sheet_size
+    sheet_bits = sheet as ptr int
+    e_transform = cat.find_entry cat.in_layer, 'transform'
+    e_material = cat.find_entry cat.in_layer, 'material'
+    e_animator = cat.find_entry cat.in_animator, 'animator'
+    e_echo = cat.find_entry cat.in_effect, 'echo'
+    e_posterize = cat.find_entry cat.in_effect, 'posterize_time'
+    q_wiggles = [cat.find_param e_animator, 'wiggles'] sub cat.entries[e_animator].first
+    = 0
+]
+
+fn feed_transform [int l, float t] int [
+    float own = m.to_layer l, t
+    int k = 0
+    while [k lt cat.entries[e_transform].count] [
+        feed_prop m.layers[l].props[k], own
+        k = k add 1
+    ]
+    = 0
+]
+
+bool deep = false
+
+# The look of one layer. `rank` is how often one layer asked for another.
+fn feed_layer [int l, float t, int rank] int [
+    int kind = m.layers[l].kind
+    if [kind eq m.l_audio] [ = 0 ]
+    float own = m.to_layer l, t
+    int c = m.layers[l].comp
+    feed l
+    feed kind
+    feed m.layers[l].blend
+    feed m.layers[l].matte
+    feed [m.layers[l].three as int] add [2 mul m.layers[l].fx as int] add [4 mul m.layers[l].collapse as int] add [8 mul m.layers[l].blur as int] add [16 mul m.layers[l].guide as int]
+    if [m.layers[l].three] [ deep = true ]
+    # Dancing dissolve is new in every frame.
+    if [m.layers[l].blend eq 2] [ feed t ]
+    int k = 0
+    while [k lt m.layers[l].count] [
+        feed_prop m.layers[l].props[k], own
+        k = k add 1
+    ]
+    int up = m.layers[l].parent
+    k = 0
+    while [up ge 0 and k lt 1000] [
+        feed up
+        feed m.layers[up].three as int
+        if [m.layers[up].three] [ deep = true ]
+        if [m.layers[up].kind ne m.l_audio] [ feed_transform up, t ]
+        up = m.layers[up].parent
+        k = k add 1
+    ]
+    int a = m.layers[l].asset
+    if [a ge 0] [
+        if [kind eq m.l_image or kind eq m.l_video] [
+            feed_text m.assets[a].path
+            feed m.assets[a].w
+            feed m.assets[a].h
+            feed m.assets[a].missing as int
+            if [kind eq m.l_video] [ feed [floor [[source_time l, own] add 0.0001]] ]
+        ]
+        if [kind eq m.l_comp and rank lt 24] [
+            bool outer = deep
+            feed_comp a, [source_time l, own], [rank add 1]
+            # A collapsed composition is seen by the camera out here.
+            if [not m.layers[l].collapse] [ deep = outer ]
+        ]
+    ]
+    k = 0
+    while [k lt m.layers[l].parts] [
+        int part = m.layers[l].part[k]
+        k = k add 1
+        int entry = m.parts[part].entry
+        int space = cat.entries[entry].space
+        if [not m.parts[part].on] [ continue ]
+        if [space eq cat.in_effect] [ if [not m.layers[l].fx or fx.idle entry] [ continue ] ]
+        feed entry
+        feed_part l, part, entry, space, t, own, rank
+    ]
+    = 0
+]
+
+fn feed_part [int l, int part, int entry, int space, float t, float own, int rank] int [
+    int q = 0
+    int n = m.parts[part].count
+    while [q lt n] [
+        int p = m.parts[part].props[q]
+        feed_prop p, own
+        if [cat.params[m.props[p].param].kind eq cat.t_layer] [
+            int other = run.r0 as int
+            if [other ge 0 and other lt m.layer_count and rank lt 8] [
+                if [m.layers[other].used and other ne l] [ feed_layer other, t, [rank add 1] ]
+            ]
+        ]
+        q = q add 1
+    ]
+    bool moves = false
+    if [space eq cat.in_shape] [ moves = [run.of [0 sub 1], part, 'wiggle', own] ne 0.0 ]
+    if [space eq cat.in_animator] [ moves = [run.num m.parts[part].props[q_wiggles], own] ne 0.0 ]
+    if [space eq cat.in_effect] [ moves = fx.moves entry ]
+    if [entry eq e_echo or entry eq e_posterize] [
+        # These show other times, so every keyframe matters.
+        feed_raw_comp m.layers[l].comp, 0
+        moves = true
+    ]
+    if [moves] [ feed own ]
+    = 0
+]
+
+fn feed_comp [int c, float t, int rank] int [
+    feed c
+    feed m.comps[c].w
+    feed m.comps[c].h
+    feed m.comps[c].fps
+    feed m.comps[c].background
+    bool blurred = m.comps[c].blur and m.comps[c].shutter gt 0.0
+    if [blurred] [
+        feed m.comps[c].shutter
+        feed m.comps[c].phase
+        feed m.comps[c].samples
+    ]
+    deep = false
+    bool solo = false
+    int n = m.comps[c].count
+    int i = 0
+    while [i lt n] [
+        int l = m.comps[c].order[i]
+        if [m.layers[l].solo] [ solo = true ]
+        i = i add 1
+    ]
+    i = 0
+    while [i lt n] [
+        int l = m.comps[c].order[i]
+        i = i add 1
+        int kind = m.layers[l].kind
+        if [not m.layers[l].visible or kind eq m.l_null or [m.looks_on kind]] [ continue ]
+        if [solo and not m.layers[l].solo] [ continue ]
+        if [t lt m.layers[l].first or t ge m.layers[l].last] [ continue ]
+        int matte = m.layers[l].matte_layer
+        bool cut = m.layers[l].matte gt 0 and matte ge 0
+        bool there = false
+        if [cut] [ there = t ge m.layers[matte].first and t lt m.layers[matte].last ]
+        if [cut] [ feed there as int ]
+        int pass = 0
+        int passes = 1
+        if [blurred and m.layers[l].blur] [ passes = 3 ]
+        while [pass lt passes] [
+            float when = t
+            if [pass gt 0] [ when = t add [m.comps[c].phase div 360.0] ]
+            if [pass eq 2] [ when = when add [m.comps[c].shutter div 360.0] ]
+            feed_layer l, when, rank
+            if [there] [ feed_layer matte, when, rank ]
+            pass = pass add 1
+        ]
+    ]
+    if [deep] [
+        int cam = run.camera c, t
+        feed cam
+        if [cam ge 0] [
+            int pass = 0
+            while [pass lt 3] [
+                float when = t
+                if [pass gt 0] [ when = t add [m.comps[c].phase div 360.0] ]
+                if [pass eq 2] [ when = when add [m.comps[c].shutter div 360.0] ]
+                if [pass eq 0 or blurred] [ feed_layer cam, when, rank ]
+                pass = pass add 1
+            ]
+        ]
+        i = 0
+        while [i lt n] [
+            int l = m.comps[c].order[i]
+            i = i add 1
+            if [m.layers[l].kind ne m.l_light or not m.layers[l].visible] [ continue ]
+            if [t ge m.layers[l].first and t lt m.layers[l].last] [ feed_layer l, t, rank ]
+        ]
+    ]
+    = 0
+]
+
+# A fingerprint of a frame in sig0 and sig1: the same whenever the frame
+# looks the same.
+pub fn signature [int comp, float t] int [
+    if [not ready] [ learn [] ]
+    ha = 1013904242
+    hb = 1779033703
+    sheet_count = 0
+    if [comp ge 0 and comp lt m.comp_count] [
+        if [m.comps[comp].used] [
+            run.hold []
+            feed_comp comp, t, 0
+            run.release []
+        ]
+    ]
+    pour []
+    sig0 = ha bxor [[ha shr 13] band 524287]
+    sig1 = hb bxor [[hb shr 16] band 65535]
+    = sig0
+]
+
+# A fingerprint of what is inside a layer at its own time: its picture with
+# masks and effects, but not where it lies or how it is mixed. Mixed with
+# `more`, whatever else the picture depends on.
+pub fn look [int l, float own, float more] int [
+    if [not ready] [ learn [] ]
+    ha = 1013904242
+    hb = 1779033703
+    sheet_count = 0
+    float t = m.to_comp l, own
+    int kind = m.layers[l].kind
+    feed l
+    feed more
+    feed kind
+    feed m.layers[l].fx as int
+    run.hold []
+    int first = cat.entries[e_transform].count
+    int k = first
+    while [k lt m.layers[l].count] [
+        int p = m.layers[l].props[k]
+        # Light comes on top.
+        if [cat.params[m.props[p].param].entry ne e_material] [ feed_prop p, own ]
+        k = k add 1
+    ]
+    int a = m.layers[l].asset
+    if [a ge 0] [
+        if [kind eq m.l_image or kind eq m.l_video] [
+            feed_text m.assets[a].path
+            feed m.assets[a].missing as int
+            if [kind eq m.l_video] [ feed [floor [[source_time l, own] add 0.0001]] ]
+        ]
+        if [kind eq m.l_comp] [ feed_comp a, [source_time l, own], 1 ]
+    ]
+    k = 0
+    while [k lt m.layers[l].parts] [
+        int part = m.layers[l].part[k]
+        k = k add 1
+        int entry = m.parts[part].entry
+        int space = cat.entries[entry].space
+        if [not m.parts[part].on] [ continue ]
+        if [space eq cat.in_effect] [ if [not m.layers[l].fx or fx.idle entry] [ continue ] ]
+        feed k
+        feed entry
+        feed_part l, part, entry, space, t, own, 0
+    ]
+    run.release []
+    pour []
+    sig0 = ha bxor [[ha shr 13] band 524287]
+    sig1 = hb bxor [[hb shr 16] band 65535]
+    = sig0
+]

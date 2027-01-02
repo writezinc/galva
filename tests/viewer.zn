@@ -1,0 +1,344 @@
+# The geometry of the viewer's handles, without a window: what is dragged has
+# to end up under the mouse, and what should stay has to stay.
+use '../src/model.zn' as m
+use '../src/catalog.zn' as cat
+use '../src/session.zn' as s
+use '../src/space.zn' as space
+use '../src/viewer_eye.zn' as eye
+use '../src/viewer_geo.zn' as geo
+use '../src/viewer_snap.zn' as snap
+use '../src/viewer_move.zn' as move
+
+int bad = 0
+fn v_check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn v_near [float a, float b, float by] bool [ = [eye.magnitude [a sub b]] le by ]
+fn v_close_to [float x, float y, float tx, float ty, float by, str what] int [
+    bool ok = [v_near x, tx, by] and [v_near y, ty, by]
+    if [not ok] [ io.print '  [x] [y] instead of [tx] [ty]' ]
+    = v_check ok, what
+]
+fn v_own [int l, str key] int [ = m.prop l, [0 sub 1], key ]
+fn v_give [int l, str key, float a, float b, float c] int [
+    int p = v_own l, key
+    m.props[p].v[0] = a
+    m.props[p].v[1] = b
+    m.props[p].v[2] = c
+    = p
+]
+fn v_seen [int l, float x, float y] int [
+    float t = s.playhead
+    space.layer_matrix l, t
+    = space.map x, y
+]
+fn v_only [int l] int [
+    s.clear_selection []
+    m.layers[l].picked = true
+    = 0
+]
+
+int box = 0
+int root = 0
+int c = 0
+
+fn v_scene [bool three] int [
+    s.new_project []
+    c = s.new_comp 1920, 1080, 30.0, 300
+    root = s.add_null []
+    v_give root, 'position', 700.0, 420.0, 0.0
+    v_give root, 'rotation', 25.0, 0.0, 0.0
+    v_give root, 'scale', 130.0, 70.0, 100.0
+    box = s.add_solid 1.0, 0.0, 0.0
+    v_give box, 'width', 400.0, 0.0, 0.0
+    v_give box, 'height', 300.0, 0.0, 0.0
+    v_give box, 'anchor', 120.0, 90.0, 0.0
+    v_give box, 'position', 150.0, 60.0, 0.0
+    v_give box, 'rotation', 33.0, 0.0, 0.0
+    v_give box, 'scale', 80.0, 110.0, 100.0
+    m.layers[box].parent = root
+    if [three] [
+        m.layers[box].three = true
+        m.layers[root].three = true
+        v_give box, 'rotation_y', 35.0, 0.0, 0.0
+        v_give box, 'rotation_x', [0.0 sub 20.0], 0.0, 0.0
+        v_give box, 'position', 150.0, 60.0, 240.0
+        int cam = s.add_camera []
+        v_give cam, 'position', 1100.0, 420.0, [0.0 sub 1800.0]
+        v_give cam, 'rotation_y', [0.0 sub 8.0], 0.0, 0.0
+    ]
+    m.touch []
+    s.snapping = false
+    eye.eye_place 0.0, 0.0, 1100.0, 640.0, c
+    = v_only box
+]
+
+# Drags every handle of the box by the same way and looks at the opposite one.
+fn v_scales [bool three, str what] int [
+    int handle = 0
+    arr float 8 x = [0.0, 200.0, 400.0, 400.0, 400.0, 200.0, 0.0, 0.0]
+    arr float 8 y = [0.0, 0.0, 0.0, 150.0, 300.0, 300.0, 300.0, 150.0]
+    while [handle lt 8] [
+        v_scene three
+        int other = [handle add 4] mod 8
+        v_seen box, x[other], y[other]
+        float ox = space.px
+        float oy = space.py
+        v_seen box, x[handle], y[handle]
+        float hx = space.px
+        float hy = space.py
+        v_check [move.scale_start handle], 'scaling starts'
+        move.scale_to 63.0, 41.0, true, false
+        v_seen box, x[other], y[other]
+        v_close_to space.px, space.py, ox, oy, 0.01, what
+        if [handle mod 2 eq 0] [
+            # A free corner follows the mouse, but for the rounding of numbers.
+            v_seen box, x[handle], y[handle]
+            v_close_to space.px, space.py, [hx add 63.0], [hy add 41.0], 0.6, 'the corner is under the mouse'
+        ]
+        move.scale_to 63.0, 41.0, false, false
+        move.scale_to [0.0 sub 700.0], 200.0, false, false
+        v_seen box, x[other], y[other]
+        v_close_to space.px, space.py, ox, oy, 0.01, what
+        move.scale_to 0.0, 0.0, false, false
+        m.sample [v_own box, 'scale'], 0.0
+        v_check [v_near m.r0, 80.0, 0.0001 and v_near m.r1, 110.0, 0.0001], 'back at the start'
+        m.sample [v_own box, 'position'], 0.0
+        v_check [v_near m.r0, 150.0, 0.0001 and v_near m.r1, 60.0, 0.0001], 'back in its place'
+        # Around the anchor point nothing but the scale changes.
+        v_seen box, 120.0, 90.0
+        ox = space.px
+        oy = space.py
+        move.scale_to 80.0, 80.0, false, true
+        v_seen box, 120.0, 90.0
+        v_close_to space.px, space.py, ox, oy, 0.0001, 'the anchor point stays with Alt'
+        handle = handle add 1
+    ]
+    = 0
+]
+
+fn v_turns [bool three, str what] int [
+    v_scene three
+    v_seen box, 120.0, 90.0
+    float ax = space.px
+    float ay = space.py
+    v_seen box, 400.0, 0.0
+    float gx = space.px
+    float gy = space.py
+    v_check [move.turn_start gx, gy], 'turning starts'
+    move.turn_to [gx add 90.0], [gy add 160.0], false
+    v_seen box, 120.0, 90.0
+    v_close_to space.px, space.py, ax, ay, 0.0001, what
+    # The grabbed corner lies on the line from the anchor point to the mouse.
+    if [not three] [
+        space.inverse []
+        space.unmap [gx add 90.0], [gy add 160.0]
+        float turn = geo.angle_between [280.0 mul 0.8], [0.0 sub [90.0 mul 1.1]], [[space.px sub 120.0] mul 0.8], [[space.py sub 90.0] mul 1.1]
+        v_check [v_near turn, 0.0, 0.06], 'the corner turns with the mouse'
+    ]
+    move.turn_to [gx sub 300.0], [gy add 160.0], true
+    m.sample [v_own box, 'rotation'], 0.0
+    float part = m.r0 div 15.0
+    v_check [v_near part, [eye.nearest_whole part], 0.00001], 'steps of 15 degrees'
+    = 0
+]
+
+fn v_moves [bool three, str what] int [
+    v_scene three
+    v_seen box, 120.0, 90.0
+    float ax = space.px
+    float ay = space.py
+    v_check [move.move_start []], 'moving starts'
+    move.move_to 57.0, [0.0 sub 33.0], false
+    v_seen box, 120.0, 90.0
+    v_close_to space.px, space.py, [ax add 57.0], [ay sub 33.0], 0.0001, what
+    move.move_to 57.0, [0.0 sub 33.0], true
+    v_seen box, 120.0, 90.0
+    v_close_to space.px, space.py, [ax add 57.0], ay, 0.0001, 'Shift keeps to one axis'
+    = 0
+]
+
+fn v_anchors [bool three, str what] int [
+    v_scene three
+    v_seen box, 0.0, 0.0
+    float ax = space.px
+    float ay = space.py
+    v_seen box, 400.0, 300.0
+    float bx = space.px
+    float by = space.py
+    v_seen box, 120.0, 90.0
+    float cx = space.px
+    float cy = space.py
+    v_check [move.anchor_start []], 'moving the anchor point starts'
+    move.anchor_to 71.0, 38.0
+    v_seen box, 0.0, 0.0
+    v_close_to space.px, space.py, ax, ay, 0.0001, what
+    v_seen box, 400.0, 300.0
+    v_close_to space.px, space.py, bx, by, 0.0001, what
+    geo.look_through []
+    geo.anchor_world box
+    geo.seen geo.got_x, geo.got_y, geo.got_z, three
+    v_close_to geo.got_x, geo.got_y, [cx add 71.0], [cy add 38.0], 0.02, 'the anchor point is under the mouse'
+    = 0
+]
+
+fn v_axes [] int [
+    int which = 0
+    while [which lt 3] [
+        v_scene true
+        geo.look_through []
+        geo.axis_of box, which
+        float dx = geo.got_x
+        float dy = geo.got_y
+        float dz = geo.got_z
+        geo.anchor_world box
+        float x = geo.got_x
+        float y = geo.got_y
+        float z = geo.got_z
+        geo.seen x, y, z, true
+        float px = geo.got_x
+        float py = geo.got_y
+        geo.axis_seen x, y, z, dx, dy, dz
+        float wx = geo.got_x
+        float wy = geo.got_y
+        v_check [move.axis_start which], 'an axis starts'
+        move.axis_to [wx mul 60.0], [wy mul 60.0]
+        geo.anchor_world box
+        float nx = geo.got_x sub x
+        float ny = geo.got_y sub y
+        float nz = geo.got_z sub z
+        float far = [nx mul dx] add [ny mul dy] add [nz mul dz]
+        v_close_to [nx sub [far mul dx]], [ny sub [far mul dy]], 0.0, 0.0, 0.0001, 'only along its axis'
+        geo.seen geo.got_x, geo.got_y, geo.got_z, true
+        float along = [[geo.got_x sub px] mul wx] add [[geo.got_y sub py] mul wy]
+        v_check [v_near along, 60.0, 0.6], 'the axis follows the mouse'
+        which = which add 1
+    ]
+    = 0
+]
+
+# Two layers at once, one of them the child of a turned and squeezed null.
+fn v_groups [] int [
+    v_scene false
+    int two = s.add_solid 0.0, 1.0, 0.0
+    v_give two, 'width', 200.0, 0.0, 0.0
+    v_give two, 'height', 200.0, 0.0, 0.0
+    v_give two, 'anchor', 100.0, 100.0, 0.0
+    v_give two, 'position', 1500.0, 800.0, 0.0
+    m.touch []
+    s.clear_selection []
+    m.layers[two].picked = true
+    m.layers[box].picked = true
+    v_seen box, 120.0, 90.0
+    float ax = space.px
+    float ay = space.py
+    v_check [move.scale_start 4], 'several scale'
+    float fx = move.frame_x[0]
+    float fy = move.frame_y[0]
+    float gx = move.frame_x[4] sub fx
+    float gy = move.frame_y[4] sub fy
+    move.scale_to gx, gy, false, false
+    v_seen box, 120.0, 90.0
+    v_close_to space.px, space.py, [ax add ax sub fx], [ay add ay sub fy], 0.0001, 'twice as far from the corner'
+    m.sample [v_own two, 'scale'], 0.0
+    v_check [v_near m.r0, 200.0, 0.0001], 'twice as large'
+    move.scale_to 0.0, 0.0, false, false
+    v_seen box, 120.0, 90.0
+    v_close_to space.px, space.py, ax, ay, 0.0001, 'several are back'
+    float mx = [move.frame_x[0] add move.frame_x[4]] div 2.0
+    float my = [move.frame_y[0] add move.frame_y[4]] div 2.0
+    v_check [move.turn_start [mx add 100.0], my], 'several turn'
+    move.turn_to mx, [my add 100.0], false
+    v_seen box, 120.0, 90.0
+    v_close_to space.px, space.py, [mx sub [ay sub my]], [my add [ax sub mx]], 0.001, 'a quarter around the middle'
+    # A child of something selected only follows.
+    s.clear_selection []
+    m.layers[root].picked = true
+    m.layers[box].picked = true
+    v_check [move.gather [] eq 1], 'children follow'
+    = 0
+]
+
+fn v_animated [] int [
+    v_scene false
+    int p = v_own box, 'position'
+    m.add_key p, 0.0
+    m.set p, 60.0, 400.0, 100.0, 0.0, 0.0
+    m.touch []
+    s.go 20
+    v_seen box, 0.0, 0.0
+    float ox = space.px
+    float oy = space.py
+    move.scale_start 4
+    move.scale_to 50.0, 50.0, false, false
+    v_seen box, 0.0, 0.0
+    v_close_to space.px, space.py, ox, oy, 0.01, 'the corner stays on the way'
+    v_check [m.props[p].count eq 2], 'scaling adds no keyframe to the position'
+    move.scale_to 0.0, 0.0, false, false
+    m.sample p, 0.0
+    v_check [v_near m.r0, 150.0, 0.0001], 'the way is back'
+    move.move_start []
+    move.move_to 10.0, 10.0, false
+    v_check [m.props[p].count eq 3], 'moving adds a keyframe'
+    = 0
+]
+
+fn v_catches [] int [
+    s.new_project []
+    c = s.new_comp 1920, 1080, 30.0, 300
+    eye.eye_place 0.0, 0.0, 1100.0, 640.0, c
+    box = s.add_solid 1.0, 0.0, 0.0
+    v_give box, 'width', 400.0, 0.0, 0.0
+    v_give box, 'height', 300.0, 0.0, 0.0
+    v_give box, 'anchor', 200.0, 150.0, 0.0
+    v_give box, 'position', 700.0, 500.0, 0.0
+    m.touch []
+    s.snapping = true
+    v_only box
+    move.move_start []
+    move.move_to 257.0, 230.0, false
+    m.sample [v_own box, 'position'], 0.0
+    v_check [m.r0 eq 960.0 and m.r1 eq 730.0], 'catches the middle'
+    move.move_to 300.0, 230.0, false
+    m.sample [v_own box, 'position'], 0.0
+    v_check [m.r0 eq 1000.0], 'and lets go'
+    move.move_to 0.0, 0.0, false
+    move.scale_start 4
+    move.scale_to 1017.0, 200.0, true, false
+    move.scale_to 0.0, 0.0, false, false
+    move.scale_start 3
+    move.scale_to 1016.0, 0.0, false, false
+    v_seen box, 400.0, 150.0
+    v_check [v_near space.px, 1920.0, 0.001], 'a side catches the edge'
+    v_seen box, 0.0, 150.0
+    v_check [v_near space.px, 500.0, 0.001], 'the other side stays'
+    # What is under the mouse.
+    move.scale_to 0.0, 0.0, false, false
+    v_check [geo.pick_at 700.0, 500.0, [0 sub 1] eq box], 'hits the box'
+    v_check [geo.pick_at 100.0, 100.0, [0 sub 1] eq [0 sub 1]], 'misses it'
+    m.layers[box].locked = true
+    v_check [geo.pick_at 700.0, 500.0, [0 sub 1] eq [0 sub 1]], 'locked layers are left alone'
+    = 0
+]
+
+fn main [] int [
+    s.init []
+    v_scales false, 'the opposite handle stays'
+    v_scales true, 'the opposite handle stays in space'
+    v_turns false, 'the anchor point stays while turning'
+    v_turns true, 'the anchor point stays while turning in space'
+    v_moves false, 'moves with the mouse'
+    v_moves true, 'moves with the mouse in space'
+    v_anchors false, 'the picture stays while the anchor point moves'
+    v_anchors true, 'the picture stays in space'
+    v_axes []
+    v_groups []
+    v_animated []
+    v_catches []
+    if [bad eq 0] [ io.print 'viewer ok' ]
+    = bad
+]

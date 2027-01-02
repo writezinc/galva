@@ -1,0 +1,85 @@
+# The example projects: they build, every expression in them works from the
+# first to the last frame, their typefaces are there, and they survive saving.
+use '../src/model.zn' as m
+use '../src/session.zn' as s
+use '../src/type.zn' as type
+use '../src/render.zn' as render
+use '../src/value.zn' as value
+use '../src/demo.zn' as demo
+use '../src/pix.zn' as pix
+int bad = 0
+fn t_check [bool ok, str what] int [
+    if [not ok] [
+        io.print 'FAIL [what]'
+        bad = bad add 1
+    ]
+    = 0
+]
+fn t_expressions [int which] int [
+    int p = 0
+    while [p lt m.prop_count] [
+        if [m.props[p].used and m.props[p].expr_on] [
+            int l = m.props[p].layer
+            int f = 0
+            while [f lt m.comps[m.layers[l].comp].frames] [
+                value.at p, [m.to_layer l, [f mul 1.0]]
+                str why = value.error_of p
+                if [[str.len why] gt 0] [
+                    str name = m.layers[l].name
+                    io.print 'FAIL example [which], [name], frame [f]: [why]'
+                    bad = bad add 1
+                    break
+                ]
+                f = f add 5
+            ]
+        ]
+        p = p add 1
+    ]
+    = 0
+]
+fn t_family [str name] bool [
+    type.families []
+    int i = 0
+    while [i lt type.family_count] [
+        if [str.eq [type.family i], name] [ = true ]
+        i = i add 1
+    ]
+    = false
+]
+fn main [] int [
+    s.init []
+    type.init '../assets'
+    render.init []
+    t_check [t_family 'Anton'], 'Anton is there'
+    t_check [t_family 'Bowlby One'], 'Bowlby One is there'
+    int i = 0
+    while [i lt 3] [
+        m.clear []
+        int c = demo.build i
+        t_check [c ge 0 and m.main_comp eq c], 'the example is the main composition'
+        t_check [m.comps[c].count gt 5], 'it has layers'
+        t_expressions i
+        str text = m.own [m.save_text []]
+        t_check [m.load_text text], 'loads again'
+        str again = m.save_text []
+        t_check [str.eq text, again], 'stays the same through saving'
+        sys.free text
+        # Something shows in the middle of it.
+        int w = render.size_w c, 4
+        int h = render.size_h c, 4
+        ptr int out = sys.alloc [w mul h]
+        t_check [render.frame c, [m.comps[c].frames div 2 mul 1.0], 4, out, 0, 0, w, h], 'draws'
+        int first = out[0]
+        int other = 0
+        int k = 0
+        while [k lt [w mul h]] [
+            if [out[k] ne first] [ other = other add 1 ]
+            k = k add 1
+        ]
+        t_check [other gt [w mul h div 10]], 'the picture is not empty'
+        sys.free out
+        i = i add 1
+    ]
+    if [bad eq 0] [ io.print 'ok' ]
+    = bad
+]

@@ -1,0 +1,435 @@
+# Text for expressions. Places are counted in letters, not bytes, so they are
+# right in every language. Every function that returns a text makes a new one;
+# the caller frees it.
+extern fn gcvt [float x, int digits, ptr char buffer] ptr char
+extern fn atof [str text] float
+extern fn floor [float x] float
+
+ptr int letters = null
+int letter_count = 0
+int letter_room = 0
+bytes out = null
+int out_room = 0
+int out_count = 0
+
+fn add_letter [int c] int [
+    if [letter_count ge letter_room] [
+        letter_room = letter_room mul 2 add 256
+        if [letters] [ letters = sys.realloc letters, letter_room ]
+        else [ letters = sys.alloc letter_room ]
+    ]
+    letters[letter_count] = c
+    letter_count = letter_count add 1
+    = 0
+]
+
+# Splits a text into `letters`, after what is already there.
+fn spell [str text] int [
+    if [not text] [ = 0 ]
+    bytes raw = bytes.from_str text
+    int n = bytes.len raw
+    int i = 0
+    while [i lt n] [
+        int c = [bytes.at raw, i] band 255
+        int more = 0
+        if [c ge 192 and c lt 224] [
+            more = 1
+            c = c band 31
+        ]
+        if [c ge 224 and c lt 240] [
+            more = 2
+            c = c band 15
+        ]
+        if [c ge 240 and c lt 248] [
+            more = 3
+            c = c band 7
+        ]
+        i = i add 1
+        while [more gt 0 and i lt n] [
+            c = c mul 64 add [[bytes.at raw, i] band 63]
+            i = i add 1
+            more = more sub 1
+        ]
+        add_letter c
+    ]
+    bytes.free raw
+    = letter_count
+]
+
+fn put [int c] int [
+    if [out_count ge out_room] [
+        int room = out_room mul 2 add 512
+        bytes bigger = bytes.alloc room
+        int i = 0
+        while [i lt out_count] [
+            bytes.set bigger, i, [bytes.at out, i]
+            i = i add 1
+        ]
+        if [out] [ bytes.free out ]
+        out = bigger
+        out_room = room
+    ]
+    bytes.set out, out_count, c
+    out_count = out_count add 1
+    = 0
+]
+
+pub fn empty [] str [ = str.slice '', 0, 0 ]
+
+# The letters from one place up to another as a text.
+fn write [int from, int to] str [
+    out_count = 0
+    while [from lt to] [
+        int c = letters[from]
+        if [c lt 128] [ put c ]
+        else [
+            if [c lt 2048] [
+                put [192 add [c div 64]]
+            ] else [
+                if [c lt 65536] [ put [224 add [c div 4096]] ]
+                else [
+                    put [240 add [c div 262144]]
+                    put [128 add [[c div 4096] mod 64]]
+                ]
+                put [128 add [[c div 64] mod 64]]
+            ]
+            put [128 add [c mod 64]]
+        ]
+        from = from add 1
+    ]
+    if [out_count eq 0] [ = empty [] ]
+    bytes piece = bytes.slice out, 0, out_count
+    str text = bytes.to_str piece
+    bytes.free piece
+    = text
+]
+
+pub fn count_letters [str text] int [
+    letter_count = 0
+    = spell text
+]
+
+# A stretch of a text; places outside it are moved to its ends.
+pub fn range [str text, int from, int to] str [
+    int n = count_letters text
+    if [from lt 0] [ from = 0 ]
+    if [to gt n] [ to = n ]
+    if [from ge to] [ = empty [] ]
+    = write from, to
+]
+
+pub fn letter_at [str text, int i] int [
+    int n = count_letters text
+    if [i lt 0 or i ge n] [ = 0 sub 1 ]
+    = letters[i]
+]
+
+pub fn from_letter [int c] str [
+    letter_count = 0
+    if [c le 0 or c gt 1114111] [ = empty [] ]
+    add_letter c
+    = write 0, 1
+]
+
+fn raised [int c] int [
+    if [c ge 97 and c le 122] [ = c sub 32 ]
+    if [c ge 224 and c le 254 and c ne 247] [ = c sub 32 ]
+    if [c ge 256 and c le 311] [ = c sub [c mod 2] ]
+    if [c ge 330 and c le 375] [ = c sub [c mod 2] ]
+    # Here the capital is the odd one.
+    if [[c ge 313 and c le 328] or [c ge 377 and c le 382]] [ = c sub 1 add [c mod 2] ]
+    if [c ge 945 and c le 969 and c ne 962] [ = c sub 32 ]
+    if [c ge 1072 and c le 1103] [ = c sub 32 ]
+    if [c ge 1104 and c le 1119] [ = c sub 80 ]
+    = c
+]
+fn lowered [int c] int [
+    if [c ge 65 and c le 90] [ = c add 32 ]
+    if [c ge 192 and c le 222 and c ne 215] [ = c add 32 ]
+    if [[c ge 256 and c le 311] or [c ge 330 and c le 375]] [ = c add 1 sub [c mod 2] ]
+    if [[c ge 313 and c le 328] or [c ge 377 and c le 382]] [ = c add [c mod 2] ]
+    if [c ge 913 and c le 937 and c ne 930] [ = c add 32 ]
+    if [c ge 1040 and c le 1071] [ = c add 32 ]
+    if [c ge 1024 and c le 1039] [ = c add 80 ]
+    = c
+]
+pub fn upper [str text] str [
+    int n = count_letters text
+    int i = 0
+    while [i lt n] [
+        letters[i] = raised letters[i]
+        i = i add 1
+    ]
+    = write 0, n
+]
+pub fn lower [str text] str [
+    int n = count_letters text
+    int i = 0
+    while [i lt n] [
+        letters[i] = lowered letters[i]
+        i = i add 1
+    ]
+    = write 0, n
+]
+
+fn blank [int c] bool [ = c eq 32 or [c ge 9 and c le 13] or c eq 160 ]
+pub fn trimmed [str text] str [
+    int n = count_letters text
+    int from = 0
+    while [from lt n] [
+        if [not blank letters[from]] [ break ]
+        from = from add 1
+    ]
+    while [n gt from] [
+        if [not blank letters[n sub 1]] [ break ]
+        n = n sub 1
+    ]
+    = write from, n
+]
+
+fn same_at [int i, int m, int n] bool [
+    int k = 0
+    while [k lt m] [
+        if [letters[i add k] ne letters[n add k]] [ = false ]
+        k = k add 1
+    ]
+    = true
+]
+
+# Where `what` starts in `text`, from this place on, or -1.
+pub fn find [str text, str what, int from] int [
+    letter_count = 0
+    int n = spell text
+    int m = [spell what] sub n
+    if [from lt 0] [ from = 0 ]
+    while [from add m le n] [
+        if [same_at from, m, n] [ = from ]
+        from = from add 1
+    ]
+    = 0 sub 1
+]
+
+pub fn replaced [str text, str what, str with, bool all] str [
+    letter_count = 0
+    int n = spell text
+    int m = [spell what] sub n
+    int w = [spell with] sub n sub m
+    int i = 0
+    int start = letter_count
+    bool more = m gt 0
+    while [i lt n] [
+        bool hit = false
+        if [more and [i add m] le n] [ hit = same_at i, m, n ]
+        if [hit] [
+            int k = 0
+            while [k lt w] [
+                add_letter letters[n add m add k]
+                k = k add 1
+            ]
+            i = i add m
+            more = all
+        ] else [
+            add_letter letters[i]
+            i = i add 1
+        ]
+    ]
+    = write start, letter_count
+]
+
+pub fn repeated [str text, int times] str [
+    int n = count_letters text
+    if [times lt 0] [ times = 0 ]
+    if [n gt 0] [ if [times gt [100000 div n]] [ times = 100000 div n ] ]
+    int start = n
+    while [times gt 0] [
+        int k = 0
+        while [k lt n] [
+            add_letter letters[k]
+            k = k add 1
+        ]
+        times = times sub 1
+    ]
+    = write start, letter_count
+]
+
+# Fills up to `long` letters with `with`, before or after the text.
+pub fn padded [str text, int long, str with, bool before] str [
+    letter_count = 0
+    int n = spell text
+    int w = [spell with] sub n
+    if [long gt 100000] [ long = 100000 ]
+    int start = letter_count
+    int missing = long sub n
+    if [w lt 1] [ missing = 0 ]
+    int k = 0
+    if [not before] [
+        while [k lt n] [
+            add_letter letters[k]
+            k = k add 1
+        ]
+        k = 0
+    ]
+    while [k lt missing] [
+        add_letter letters[n add [k mod w]]
+        k = k add 1
+    ]
+    if [before] [
+        k = 0
+        while [k lt n] [
+            add_letter letters[k]
+            k = k add 1
+        ]
+    ]
+    = write start, letter_count
+]
+
+# A number the way people write it: 5, 2.5, 0.3333333333.
+pub fn from_number [float x] str [
+    if [x ne x] [ = str.slice 'NaN', 0, 3 ]
+    if [x eq 0.0] [ = str.slice '0', 0, 1 ]
+    bytes room = bytes.alloc 64
+    ptr char p = bytes.ptr room
+    gcvt x, 14, p
+    str text = str.slice [p as str], 0, 63
+    bytes.free room
+    int n = str.len text
+    # Some C libraries leave the point in "5.".
+    if [n gt 1] [
+        if [[str.at text, [n sub 1]] eq 46] [
+            str short = str.slice text, 0, [n sub 1]
+            sys.free text
+            = short
+        ]
+    ]
+    = text
+]
+
+# With a fixed number of digits after the point.
+pub fn fixed [float x, int digits] str [
+    if [digits lt 0] [ digits = 0 ]
+    if [digits gt 15] [ digits = 15 ]
+    bool minus = x lt 0.0
+    if [minus] [ x = 0.0 sub x ]
+    if [not [x lt 100000000000000.0]] [
+        if [minus] [ x = 0.0 sub x ]
+        = from_number x
+    ]
+    float unit = 1.0
+    int i = 0
+    while [i lt digits] [
+        unit = unit mul 10.0
+        i = i add 1
+    ]
+    float whole = floor x
+    # A little over, so 1.005 and 0.285 round the way they look.
+    float rest = floor [[x sub whole] mul unit add 0.5000000001]
+    if [rest ge unit] [
+        rest = rest sub unit
+        whole = whole add 1.0
+    ]
+    letter_count = 0
+    if [minus and [whole gt 0.0 or rest gt 0.0]] [ add_letter 45 ]
+    digits_of whole, 1
+    if [digits gt 0] [
+        add_letter 46
+        digits_of rest, digits
+    ]
+    = write 0, letter_count
+]
+
+# At least `least` digits.
+fn digits_of [float x, int least] int [
+    float unit = 1.0
+    int n = 1
+    while [x div unit ge 10.0 or n lt least] [
+        unit = unit mul 10.0
+        n = n add 1
+    ]
+    while [n gt 0] [
+        float d = floor [x div unit]
+        if [d gt 9.0] [ d = 9.0 ]
+        add_letter [48 add [d as int]]
+        x = x sub [d mul unit]
+        unit = unit div 10.0
+        n = n sub 1
+    ]
+    = 0
+]
+
+pub bool parsed = false
+# The number a text starts with. `parsed` tells whether there is one.
+pub fn number_in [str text] float [
+    str clean = trimmed text
+    int c = str.at clean, 0
+    if [c eq 45 or c eq 43] [ c = str.at clean, 1 ]
+    if [c eq 46] [ c = 48 ]
+    parsed = c ge 48 and c le 57
+    float x = 0.0
+    if [parsed] [ x = atof clean ]
+    sys.free clean
+    = x
+]
+
+fn plain_letter [int c] int [
+    if [c ge 65 and c le 90] [ = c add 32 ]
+    if [[c ge 97 and c le 122] or [c ge 48 and c le 57] or c ge 128] [ = c ]
+    = 0
+]
+
+# The same name, whatever the capitals, spaces and underscores? So
+# fillOpacity, "Fill opacity" and fill_opacity are one.
+pub fn same_name [str a, str b] bool [
+    if [not a or not b] [ = false ]
+    int i = 0
+    int k = 0
+    while [true] [
+        int x = str.at a, i
+        while [x ne 0 and [plain_letter x] eq 0] [
+            i = i add 1
+            x = str.at a, i
+        ]
+        int y = str.at b, k
+        while [y ne 0 and [plain_letter y] eq 0] [
+            k = k add 1
+            y = str.at b, k
+        ]
+        if [[plain_letter x] ne [plain_letter y]] [ = false ]
+        if [x eq 0] [ = true ]
+        i = i add 1
+        k = k add 1
+    ]
+    = false
+]
+
+# How many letters differ, for "did you mean". Stops being exact above 3.
+pub fn distance [str a, str b] int [
+    int n = str.len a
+    int m = str.len b
+    if [n sub m gt 2 or m sub n gt 2 or m gt 40 or n gt 40] [ = 9 ]
+    ptr int row = sys.alloc 48
+    int k = 0
+    while [k le m] [
+        row[k] = k
+        k = k add 1
+    ]
+    int i = 1
+    while [i le n] [
+        int corner = row[0]
+        row[0] = i
+        k = 1
+        while [k le m] [
+            int above = row[k]
+            int best = corner
+            if [[str.at a, [i sub 1]] ne [str.at b, [k sub 1]]] [ best = best add 1 ]
+            if [above add 1 lt best] [ best = above add 1 ]
+            if [row[k sub 1] add 1 lt best] [ best = row[k sub 1] add 1 ]
+            corner = above
+            row[k] = best
+            k = k add 1
+        ]
+        i = i add 1
+    ]
+    int result = row[m]
+    sys.free row
+    = result
+]

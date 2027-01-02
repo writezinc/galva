@@ -1,0 +1,791 @@
+# Moving, scaling and turning the selected layers by hand. A drag starts with
+# one of the `..._start` functions, which remember everything as it is; the
+# others then set the layers for a mouse that is dx, dy (in pixels of the
+# composition) away from there. Nothing adds up over a drag, so nothing gets
+# imprecise.
+#
+# Corners scale evenly, sides along one axis, Shift the other way round. The
+# opposite corner or side stays where it is; with Alt the anchor point does.
+# When the scale is animated it is the anchor point too, because then the
+# position should not change with every keyframe.
+use './model.zn' as m
+use './space.zn' as space
+use './session.zn' as s
+use './viewer_eye.zn' as eye
+use './viewer_geo.zn' as geo
+use './viewer_snap.zn' as snap
+extern fn floor [float x] float
+extern fn sqrt [float x] float
+extern fn sin [float x] float
+extern fn cos [float x] float
+
+struct Mover [
+    int layer
+    bool three
+    bool moves
+    bool flipped
+    float px
+    float py
+    float pz
+    float sx
+    float sy
+    float sz
+    float turn
+    # The change of the position for one pixel to the right and one down.
+    float ux
+    float uy
+    float uz
+    float vx
+    float vy
+    float vz
+    # Where its anchor point is seen.
+    float ax
+    float ay
+    # The directions of its own axes in the picture.
+    float xx
+    float xy
+    float yx
+    float yy
+    # What the position was shifted by so far.
+    float dx
+    float dy
+    float dz
+]
+ptr Mover movers = null
+int mover_room = 0
+pub int mover_count = 0
+
+fn parent_picked [int l] bool [
+    int up = m.layers[l].parent
+    int steps = 0
+    while [up ge 0 and steps lt 1000] [
+        if [m.layers[up].picked and not m.layers[up].locked] [ = true ]
+        up = m.layers[up].parent
+        steps = steps add 1
+    ]
+    = false
+]
+
+# Everything selected that can move by itself. Layers whose parent moves too
+# just follow.
+pub fn gather [] int [
+    mover_count = 0
+    if [not s.has_comp []] [ = 0 ]
+    geo.look_through []
+    int i = 0
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        i = i add 1
+        if [m.layers[l].locked or m.layers[l].kind eq m.l_audio or m.layers[l].kind eq m.l_camera] [ continue ]
+        if [parent_picked l] [ continue ]
+        add_mover l
+    ]
+    = mover_count
+]
+
+fn add_mover [int l] int [
+    if [mover_count eq mover_room] [
+        mover_room = mover_room mul 2 add 16
+        if [movers] [ movers = sys.realloc movers, mover_room ]
+        else [ movers = sys.alloc mover_room ]
+    ]
+    int k = mover_count
+    mover_count = mover_count add 1
+    bool three = m.layers[l].three
+    movers[k].layer = l
+    movers[k].three = three
+    movers[k].moves = geo.position_by_hand l
+    movers[k].dx = 0.0
+    movers[k].dy = 0.0
+    movers[k].dz = 0.0
+    geo.read l, 'position'
+    movers[k].px = geo.got_x
+    movers[k].py = geo.got_y
+    movers[k].pz = geo.got_z
+    geo.read l, 'scale'
+    movers[k].sx = geo.got_x
+    movers[k].sy = geo.got_y
+    movers[k].sz = geo.got_z
+    geo.read l, 'rotation'
+    movers[k].turn = geo.got_x
+    geo.anchor_world l
+    float x = geo.got_x
+    float y = geo.got_y
+    float z = geo.got_z
+    if [not geo.find_back l] [ movers[k].moves = false ]
+    movers[k].flipped = [[geo.back_m[0] mul geo.back_m[4]] sub [geo.back_m[1] mul geo.back_m[3]]] lt 0.0
+    geo.unseen x, y, z, three, 1.0, 0.0
+    geo.go_back geo.got_x, geo.got_y, geo.got_z
+    movers[k].ux = geo.got_x
+    movers[k].uy = geo.got_y
+    movers[k].uz = geo.got_z
+    geo.unseen x, y, z, three, 0.0, 1.0
+    geo.go_back geo.got_x, geo.got_y, geo.got_z
+    movers[k].vx = geo.got_x
+    movers[k].vy = geo.got_y
+    movers[k].vz = geo.got_z
+    if [not three] [
+        movers[k].uz = 0.0
+        movers[k].vz = 0.0
+    ]
+    geo.seen x, y, z, three
+    movers[k].ax = geo.got_x
+    movers[k].ay = geo.got_y
+    movers[k].xx = 1.0
+    movers[k].xy = 0.0
+    movers[k].yx = 0.0
+    movers[k].yy = 1.0
+    if [geo.axis_of l, 0] [
+        movers[k].xx = geo.got_x
+        movers[k].xy = geo.got_y
+    ]
+    if [geo.axis_of l, 1] [
+        movers[k].yx = geo.got_x
+        movers[k].yy = geo.got_y
+    ]
+    = k
+]
+
+# Puts the position of mover k this far from where it started. A layer that is
+# on its way somewhere gets a keyframe, unless `whole` moves all of the way.
+fn put [int k, float dx, float dy, float dz, bool whole] int [
+    if [not movers[k].moves] [ = 0 ]
+    int l = movers[k].layer
+    if [whole and geo.position_animated l] [
+        geo.shift_position l, [dx sub movers[k].dx], [dy sub movers[k].dy], [dz sub movers[k].dz]
+        movers[k].dx = dx
+        movers[k].dy = dy
+        movers[k].dz = dz
+        = 1
+    ]
+    = geo.write_position l, [movers[k].px add dx], [movers[k].py add dy], [movers[k].pz add dz]
+]
+
+fn put_seen [int k, float dx, float dy] int [
+    Mover n = movers[k]
+    = put k, [[n.ux mul dx] add [n.vx mul dy]], [[n.uy mul dx] add [n.vy mul dy]], [[n.uz mul dx] add [n.vz mul dy]], false
+]
+
+# Numbers that people like to read.
+fn tidy [float x, float step] float [ = [floor [x div step add 0.5]] mul step ]
+
+# Moving.
+
+float start_x0 = 0.0
+float start_y0 = 0.0
+float start_x1 = 0.0
+float start_y1 = 0.0
+bool start_box = false
+pub float moved_x = 0.0
+pub float moved_y = 0.0
+
+# The upright box around all movers.
+fn box_movers [] bool [
+    int i = 0
+    start_box = false
+    while [i lt mover_count] [
+        if [geo.around movers[i].layer] [
+            if [not start_box] [
+                start_x0 = space.left_edge
+                start_y0 = space.top_edge
+                start_x1 = space.right_edge
+                start_y1 = space.bottom_edge
+            ]
+            start_box = true
+            start_x0 = eye.least start_x0, space.left_edge
+            start_y0 = eye.least start_y0, space.top_edge
+            start_x1 = eye.most start_x1, space.right_edge
+            start_y1 = eye.most start_y1, space.bottom_edge
+        ]
+        i = i add 1
+    ]
+    = start_box
+]
+
+pub fn move_start [] bool [
+    if [gather [] eq 0] [ = false ]
+    box_movers []
+    snap.snap_start true
+    bool any = false
+    int i = 0
+    while [i lt mover_count] [
+        if [movers[i].moves] [ any = true ]
+        i = i add 1
+    ]
+    if [not any] [ s.say 'An expression decides where this layer is.', true ]
+    = any
+]
+
+pub fn move_to [float dx, float dy, bool straight] int [
+    bool x_free = true
+    bool y_free = true
+    if [straight] [
+        if [eye.magnitude dx gt eye.magnitude dy] [
+            dy = 0.0
+            y_free = false
+        ] else [
+            dx = 0.0
+            x_free = false
+        ]
+    ]
+    # A mouse that moves in whole pixels leaves whole numbers behind.
+    if [eye.eye_mag le 2.0] [
+        dx = tidy dx, 1.0
+        dy = tidy dy, 1.0
+    ] else [
+        dx = tidy dx, 0.1
+        dy = tidy dy, 0.1
+    ]
+    snap.snap_clear []
+    if [start_box and snap.snaps []] [
+        float x0 = start_x0 add dx
+        float x1 = start_x1 add dx
+        float y0 = start_y0 add dy
+        float y1 = start_y1 add dy
+        bool on_x = false
+        bool on_y = false
+        if [x_free] [
+            dx = dx add snap.snap_way true, x0, [[x0 add x1] div 2.0], x1
+            on_x = snap.caught
+        ]
+        if [y_free] [
+            dy = dy add snap.snap_way false, y0, [[y0 add y1] div 2.0], y1
+            on_y = snap.caught
+        ]
+        snap.snap_show on_x, on_y, [start_x0 add dx], [start_y0 add dy], [start_x1 add dx], [start_y1 add dy]
+    ]
+    moved_x = dx
+    moved_y = dy
+    int i = 0
+    while [i lt mover_count] [
+        put_seen i, dx, dy
+        i = i add 1
+    ]
+    = s.live []
+]
+
+pub fn nudge_by [float dx, float dy] int [
+    if [gather [] eq 0] [ = 0 ]
+    int i = 0
+    while [i lt mover_count] [
+        put_seen i, dx, dy
+        i = i add 1
+    ]
+    = mover_count
+]
+
+# The frame around the selection: eight handles from the top left corner
+# clockwise, in pixels of the composition. `frame_kind` is 0 for nothing, 1
+# for one layer, whose frame turns with it, and 2 for several.
+pub int frame_kind = 0
+pub int frame_layer = 0
+pub arr float 8 frame_x = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+pub arr float 8 frame_y = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+pub bool frame_anchor = false
+pub float frame_ax = 0.0
+pub float frame_ay = 0.0
+
+pub fn find_frame [] int [
+    frame_kind = 0
+    frame_anchor = false
+    frame_layer = 0 sub 1
+    int n = 0
+    int one = 0 sub 1
+    int i = 0
+    while [s.picked_layer i ge 0] [
+        int l = s.picked_layer i
+        i = i add 1
+        if [m.layers[l].locked or m.layers[l].kind eq m.l_audio or m.layers[l].kind eq m.l_camera] [ continue ]
+        float t = s.playhead
+        if [not space.visible l, t] [ continue ]
+        n = n add 1
+        one = l
+    ]
+    if [n eq 0] [ = 0 ]
+    if [n eq 1] [
+        frame_layer = one
+        geo.look_through []
+        geo.anchor_world one
+        frame_anchor = geo.seen geo.got_x, geo.got_y, geo.got_z, m.layers[one].three
+        frame_ax = geo.got_x
+        frame_ay = geo.got_y
+        if [not geo.box_of one] [ = 0 ]
+        float t = s.playhead
+        if [not space.quad one, t, geo.box_x0, geo.box_y0, geo.box_x1, geo.box_y1] [ = 0 ]
+        i = 0
+        while [i lt 4] [
+            frame_x[i mul 2] = space.qx[i]
+            frame_y[i mul 2] = space.qy[i]
+            i = i add 1
+        ]
+        i = 0
+        while [i lt 4] [
+            handle_of [i mul 2 add 1], geo.box_x0, geo.box_y0, geo.box_x1, geo.box_y1
+            space.map geo.got_x, geo.got_y
+            frame_x[i mul 2 add 1] = space.px
+            frame_y[i mul 2 add 1] = space.py
+            i = i add 1
+        ]
+        frame_kind = 1
+        = 1
+    ]
+    if [gather [] eq 0] [ = 0 ]
+    if [not box_movers []] [ = 0 ]
+    i = 0
+    while [i lt 8] [
+        handle_of i, start_x0, start_y0, start_x1, start_y1
+        frame_x[i] = geo.got_x
+        frame_y[i] = geo.got_y
+        i = i add 1
+    ]
+    frame_kind = 2
+    = 2
+]
+
+# The place of a handle on a box.
+fn handle_of [int i, float x0, float y0, float x1, float y1] int [
+    geo.got_x = [x0 add x1] div 2.0
+    geo.got_y = [y0 add y1] div 2.0
+    if [i eq 0 or i eq 6 or i eq 7] [ geo.got_x = x0 ]
+    if [i ge 2 and i le 4] [ geo.got_x = x1 ]
+    if [i le 2] [ geo.got_y = y0 ]
+    if [i ge 4 and i le 6] [ geo.got_y = y1 ]
+    = 0
+]
+
+# Scaling.
+
+int way = 0
+bool single = false
+arr float 9 before_inv = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+arr float 9 before_mat = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+float hand_x = 0.0
+float hand_y = 0.0
+float other_x = 0.0
+float other_y = 0.0
+float anchor_x = 0.0
+float anchor_y = 0.0
+float anchor_z = 0.0
+# Where the handle is seen.
+float grip_x = 0.0
+float grip_y = 0.0
+pub float scaled_x = 1.0
+pub float scaled_y = 1.0
+
+fn keep_matrix [int l] bool [
+    float t = s.playhead
+    if [not space.layer_matrix l, t] [ = false ]
+    if [not space.inverse []] [ = false ]
+    before_inv = space.inv
+    before_mat = space.mat
+    = true
+]
+fn before_in [float x, float y] bool [
+    space.inv = before_inv
+    space.unmap x, y
+    = space.pw gt 0.0
+]
+fn before_out [float x, float y] int [
+    space.mat = before_mat
+    = space.map x, y
+]
+
+pub fn scale_start [int handle] bool [
+    find_frame []
+    if [frame_kind eq 0] [ = false ]
+    way = handle
+    single = frame_kind eq 1
+    grip_x = frame_x[handle]
+    grip_y = frame_y[handle]
+    int across = [handle add 4] mod 8
+    if [single] [
+        if [gather [] ne 1] [ = false ]
+        int l = movers[0].layer
+        if [not geo.by_hand l, 'scale'] [
+            s.say 'An expression decides how large this layer is.', true
+            = false
+        ]
+        if [not keep_matrix l] [ = false ]
+        geo.box_of l
+        handle_of handle, geo.box_x0, geo.box_y0, geo.box_x1, geo.box_y1
+        hand_x = geo.got_x
+        hand_y = geo.got_y
+        handle_of across, geo.box_x0, geo.box_y0, geo.box_x1, geo.box_y1
+        other_x = geo.got_x
+        other_y = geo.got_y
+        geo.read l, 'anchor'
+        anchor_x = geo.got_x
+        anchor_y = geo.got_y
+        geo.hold_point l, other_x, other_y
+    ] else [
+        hand_x = grip_x
+        hand_y = grip_y
+        other_x = frame_x[across]
+        other_y = frame_y[across]
+        anchor_x = [hand_x add other_x] div 2.0
+        anchor_y = [hand_y add other_y] div 2.0
+    ]
+    snap.snap_start true
+    = true
+]
+
+fn not_flat [float k] float [
+    if [k ge 0.0 and k lt 0.001] [ = 0.001 ]
+    if [k lt 0.0 and k gt [0.0 sub 0.001]] [ = 0.0 sub 0.001 ]
+    if [not [k gt [0.0 sub 100000.0] and k lt 100000.0]] [ = 1.0 ]
+    = k
+]
+
+# Does the handle that is on the way from a place to another catch a line?
+fn snap_part [float fx, float fy, float part] float [
+    if [not snap.snaps []] [
+        snap.snap_clear []
+        = part
+    ]
+    float x = fx add [[grip_x sub fx] mul part]
+    float y = fy add [[grip_y sub fy] mul part]
+    float by_x = snap.snap_way true, x, x, x
+    bool on_x = snap.caught and [eye.magnitude [grip_x sub fx]] gt 0.01
+    float by_y = snap.snap_way false, y, y, y
+    bool on_y = snap.caught and [eye.magnitude [grip_y sub fy]] gt 0.01
+    float a = part
+    float b = part
+    if [on_x] [ a = part add [by_x div [grip_x sub fx]] ]
+    if [on_y] [ b = part add [by_y div [grip_y sub fy]] ]
+    float full = eye.distance grip_x, grip_y, fx, fy
+    float far = 9.0 div eye.eye_zoom
+    # Along a slanted way the line can be much further than it looked.
+    if [on_x and [[eye.magnitude [a sub part]] mul full] gt far] [ on_x = false ]
+    if [on_y and [[eye.magnitude [b sub part]] mul full] gt far] [ on_y = false ]
+    if [on_x and on_y] [
+        if [eye.magnitude [a sub part] le eye.magnitude [b sub part]] [ on_y = false ] else [ on_x = false ]
+    ]
+    if [on_x] [ part = a ]
+    if [on_y] [ part = b ]
+    x = fx add [[grip_x sub fx] mul part]
+    y = fy add [[grip_y sub fy] mul part]
+    snap.snap_show on_x, on_y, x, y, x, y
+    snapped = on_x or on_y
+    = part
+]
+bool snapped = false
+
+pub fn scale_to [float dx, float dy, bool swap, bool centre] int [
+    bool corner = way mod 2 eq 0
+    bool even = corner ne swap
+    float hx = hand_x
+    float hy = hand_y
+    float tx = grip_x add dx
+    float ty = grip_y add dy
+    float fx = other_x
+    float fy = other_y
+    float wx = 1.0
+    float wy = 1.0
+    bool around = centre
+    snapped = false
+    snap.snap_clear []
+    if [single] [
+        int l = movers[0].layer
+        if [geo.animated l, 'scale'] [ around = not centre ]
+        if [not movers[0].moves] [ around = true ]
+        if [not before_in tx, ty] [ = 0 ]
+        tx = space.px
+        ty = space.py
+        wx = movers[0].sx
+        wy = movers[0].sy
+    ]
+    if [around] [
+        fx = anchor_x
+        fy = anchor_y
+    ]
+    float ox = hx sub fx
+    float oy = hy sub fy
+    float kx = 1.0
+    float ky = 1.0
+    bool has_x = eye.magnitude ox gt 0.0001
+    bool has_y = eye.magnitude oy gt 0.0001
+    if [has_x] [ kx = [tx sub fx] div ox ]
+    if [has_y] [ ky = [ty sub fy] div oy ]
+    bool flat = not single
+    if [single] [ flat = not movers[0].three ]
+    # Where the fixed point is seen, for catching lines.
+    float sx = fx
+    float sy = fy
+    if [single] [
+        before_out fx, fy
+        sx = space.px
+        sy = space.py
+    ]
+    if [even] [
+        float k = 1.0
+        if [corner] [
+            float ax = ox mul wx
+            float ay = oy mul wy
+            float bx = [tx sub fx] mul wx
+            float by = [ty sub fy] mul wy
+            float long = [ax mul ax] add [ay mul ay]
+            if [long gt 0.0] [ k = [[ax mul bx] add [ay mul by]] div long ]
+        ] else [
+            k = ky
+            if [way eq 3 or way eq 7] [ k = kx ]
+        ]
+        if [flat] [ k = snap_part sx, sy, k ]
+        kx = not_flat k
+        ky = kx
+    ] else [
+        if [not corner] [
+            if [way eq 3 or way eq 7] [
+                if [flat] [ kx = snap_part sx, sy, kx ]
+                ky = 1.0
+            ] else [
+                if [flat] [ ky = snap_part sx, sy, ky ]
+                kx = 1.0
+            ]
+        ]
+        kx = not_flat kx
+        ky = not_flat ky
+    ]
+    if [single] [ = scale_one kx, ky, even, around ]
+    scaled_x = kx
+    scaled_y = ky
+    int i = 0
+    while [i lt mover_count] [
+        Mover n = movers[i]
+        put_seen i, [[n.ax sub fx] mul [kx sub 1.0]], [[n.ay sub fy] mul [ky sub 1.0]]
+        float a = kx
+        float b = ky
+        if [not even] [
+            a = lengthened n.xx, n.xy, kx, ky
+            b = lengthened n.yx, n.yy, kx, ky
+        ]
+        if [geo.by_hand n.layer, 'scale'] [
+            float z = n.sz
+            if [n.three and even] [ z = z mul a ]
+            geo.write n.layer, 'scale', [n.sx mul a], [n.sy mul b], z
+        ]
+        i = i add 1
+    ]
+    = s.live []
+]
+
+# How much longer something in this direction gets when the picture is
+# stretched by kx and ky.
+fn lengthened [float x, float y, float kx, float ky] float [
+    float long = sqrt [[x mul x] add [y mul y]]
+    if [long lt 0.000001] [ = 1.0 ]
+    float to = [sqrt [[x mul x mul kx mul kx] add [y mul y mul ky mul ky]]] div long
+    float side = kx
+    if [[y mul y] gt [x mul x]] [ side = ky ]
+    if [side lt 0.0] [ = 0.0 sub to ]
+    = to
+]
+
+fn scale_one [float kx, float ky, bool even, bool around] int [
+    int l = movers[0].layer
+    float sx = movers[0].sx mul kx
+    float sy = movers[0].sy mul ky
+    float sz = movers[0].sz
+    if [not snapped] [
+        # A tenth of a percent is finer than any screen.
+        if [even] [
+            if [eye.magnitude sx gt 1.0 and eye.magnitude movers[0].sx gt 0.001] [
+                kx = [tidy sx, 0.1] div movers[0].sx
+                ky = kx
+                sx = tidy sx, 0.1
+                sy = movers[0].sy mul ky
+                if [movers[0].sy eq movers[0].sx] [ sy = sx ]
+            ]
+        ] else [
+            if [kx ne 1.0 and eye.magnitude sx gt 1.0] [ sx = tidy sx, 0.1 ]
+            if [ky ne 1.0 and eye.magnitude sy gt 1.0] [ sy = tidy sy, 0.1 ]
+        ]
+    ]
+    if [even and movers[0].three] [ sz = sz mul kx ]
+    scaled_x = sx div 100.0
+    scaled_y = sy div 100.0
+    geo.write l, 'scale', sx, sy, sz
+    if [not movers[0].moves] [ = s.live [] ]
+    put 0, 0.0, 0.0, 0.0, true
+    if [not around] [
+        if [geo.put_back l, other_x, other_y] [
+            put 0, geo.got_x, geo.got_y, geo.got_z, true
+        ]
+    ]
+    = s.live []
+]
+
+# Turning.
+
+float turned = 0.0
+float turn_last = 0.0
+float turn_x = 0.0
+float turn_y = 0.0
+pub float turn_shown = 0.0
+
+pub fn turn_start [float x, float y] bool [
+    find_frame []
+    single = mover_total [] eq 1
+    if [mover_count eq 0] [ = false ]
+    turned = 0.0
+    turn_last = 0.0
+    if [single] [
+        int l = movers[0].layer
+        if [not geo.by_hand l, 'rotation'] [
+            s.say 'An expression turns this layer.', true
+            = false
+        ]
+        if [not keep_matrix l] [ = false ]
+        geo.read l, 'anchor'
+        anchor_x = geo.got_x
+        anchor_y = geo.got_y
+        if [not before_in x, y] [ = false ]
+        turn_x = space.px sub anchor_x
+        turn_y = space.py sub anchor_y
+        = true
+    ]
+    if [not box_movers []] [ = false ]
+    anchor_x = [start_x0 add start_x1] div 2.0
+    anchor_y = [start_y0 add start_y1] div 2.0
+    turn_x = x sub anchor_x
+    turn_y = y sub anchor_y
+    = true
+]
+fn mover_total [] int [
+    gather []
+    = mover_count
+]
+
+# The mouse is at x, y now.
+pub fn turn_to [float x, float y, bool steps] int [
+    float to_x = x sub anchor_x
+    float to_y = y sub anchor_y
+    float wx = 1.0
+    float wy = 1.0
+    if [single] [
+        if [not before_in x, y] [ = 0 ]
+        to_x = space.px sub anchor_x
+        to_y = space.py sub anchor_y
+        wx = movers[0].sx div 100.0
+        wy = movers[0].sy div 100.0
+    ]
+    if [to_x eq 0.0 and to_y eq 0.0] [ = 0 ]
+    float angle = geo.angle_between [turn_x mul wx], [turn_y mul wy], [to_x mul wx], [to_y mul wy]
+    float step = angle sub turn_last
+    if [step gt 180.0] [ step = step sub 360.0 ]
+    if [step lt [0.0 sub 180.0]] [ step = step add 360.0 ]
+    turned = turned add step
+    turn_last = angle
+    if [single] [
+        float to = movers[0].turn add turned
+        if [steps] [ to = tidy to, 15.0 ] else [ to = tidy to, 0.1 ]
+        turn_shown = to
+        geo.write movers[0].layer, 'rotation', to, 0.0, 0.0
+        = s.live []
+    ]
+    float by = tidy turned, 0.1
+    if [steps] [ by = tidy turned, 15.0 ]
+    turn_shown = by
+    float co = cos [by mul 0.017453292519943295]
+    float si = sin [by mul 0.017453292519943295]
+    int i = 0
+    while [i lt mover_count] [
+        Mover n = movers[i]
+        float ax = n.ax sub anchor_x
+        float ay = n.ay sub anchor_y
+        put_seen i, [[ax mul co] sub [ay mul si] sub ax], [[ax mul si] add [ay mul co] sub ay]
+        if [geo.by_hand n.layer, 'rotation'] [
+            float own = by
+            if [n.flipped] [ own = 0.0 sub by ]
+            geo.write n.layer, 'rotation', [n.turn add own], 0.0, 0.0
+        ]
+        i = i add 1
+    ]
+    = s.live []
+]
+
+# The anchor point.
+
+pub fn anchor_start [] bool [
+    find_frame []
+    if [gather [] ne 1] [ = false ]
+    int l = movers[0].layer
+    if [not geo.by_hand l, 'anchor' or not movers[0].moves] [
+        s.say 'An expression decides where the anchor point is.', true
+        = false
+    ]
+    if [not keep_matrix l] [ = false ]
+    geo.read l, 'anchor'
+    anchor_x = geo.got_x
+    anchor_y = geo.got_y
+    anchor_z = geo.got_z
+    geo.hold_point l, 0.0, 0.0
+    = true
+]
+
+pub fn anchor_to [float dx, float dy] int [
+    int l = movers[0].layer
+    before_out anchor_x, anchor_y
+    float x = space.px add dx
+    float y = space.py add dy
+    if [snap.snaps [] and geo.box_of l] [
+        # It catches the corners, the sides and the middle of its layer.
+        float best = 8.0 div eye.eye_zoom
+        float sx = x
+        float sy = y
+        int i = 0
+        while [i le 8] [
+            handle_of i, geo.box_x0, geo.box_y0, geo.box_x1, geo.box_y1
+            if [i eq 8] [
+                geo.got_x = [geo.box_x0 add geo.box_x1] div 2.0
+                geo.got_y = [geo.box_y0 add geo.box_y1] div 2.0
+            ]
+            before_out geo.got_x, geo.got_y
+            float far = eye.distance sx, sy, space.px, space.py
+            if [far lt best] [
+                best = far
+                x = space.px
+                y = space.py
+            ]
+            i = i add 1
+        ]
+    ]
+    if [not before_in x, y] [ = 0 ]
+    float ax = tidy space.px, 0.01
+    float ay = tidy space.py, 0.01
+    bool whole = not geo.animated l, 'anchor'
+    geo.write l, 'anchor', ax, ay, anchor_z
+    put 0, 0.0, 0.0, 0.0, whole
+    if [geo.put_back l, 0.0, 0.0] [
+        put 0, geo.got_x, geo.got_y, geo.got_z, whole
+    ]
+    = s.live []
+]
+
+# Along one axis of a layer with depth.
+
+float axis_x = 0.0
+float axis_y = 0.0
+float axis_z = 0.0
+pub float axis_moved = 0.0
+
+pub fn axis_start [int which] bool [
+    find_frame []
+    if [gather [] ne 1] [ = false ]
+    if [not movers[0].moves] [ = false ]
+    int l = movers[0].layer
+    if [not geo.axis_of l, which] [ = false ]
+    axis_x = geo.got_x
+    axis_y = geo.got_y
+    axis_z = geo.got_z
+    geo.anchor_world l
+    geo.axis_seen geo.got_x, geo.got_y, geo.got_z, axis_x, axis_y, axis_z
+    = geo.find_back l
+]
+pub fn axis_to [float dx, float dy] int [
+    float far = geo.axis_travel dx, dy
+    if [not snap.snaps []] [ far = tidy far, 0.1 ] else [ far = tidy far, 1.0 ]
+    axis_moved = far
+    geo.go_back [axis_x mul far], [axis_y mul far], [axis_z mul far]
+    put 0, geo.got_x, geo.got_y, geo.got_z, false
+    = s.live []
+]

@@ -1,0 +1,943 @@
+# Every effect: what it is called, where it is listed and what it can change.
+# fx.zn draws them.
+#
+# Keys are in project files and must never change. Points start at a percentage
+# of the layer's size. Directions are clockwise from straight up, so 90 points
+# to the right. Colours, amounts and sizes start with something to look at;
+# effects that only move the picture start by leaving it alone.
+use './catalog.zn' as c
+
+fn effect [str key, str label, str group] int [ = c.entry c.in_effect, key, label, group ]
+
+# Percentages: 0 to 100, 0 to more, and both ways.
+fn part [str key, str label, float start] int [ = c.percent key, label, start, 0.0, 100.0 ]
+fn plus [str key, str label, float start, float hi] int [ = c.percent key, label, start, 0.0, hi ]
+fn both [str key, str label, float start] int [ = c.percent key, label, start, [0.0 sub 100.0], 100.0 ]
+fn wide [str key, str label, float start, float limit] int [ = c.percent key, label, start, [0.0 sub limit], limit ]
+
+# Lengths in pixels, and other numbers that can be negative.
+fn length [str key, str label, float start, float hi] int [ = c.number key, label, start, 0.0, hi, 0.5, 'px' ]
+fn shift [str key, str label, float start] int [ = c.number key, label, start, [0.0 sub 16384.0], 16384.0, 0.5, 'px' ]
+fn number [str key, str label, float start, float lo, float hi, float step] int [ = c.number key, label, start, lo, hi, step, '' ]
+fn signed [str key, str label, float start, float limit, float step] int [ = c.number key, label, start, [0.0 sub limit], limit, step, '' ]
+fn rate [str key, str label, float start] int [ = c.number key, label, start, [0.0 sub 100.0], 100.0, 0.02, 'Hz' ]
+fn seed [] int [ = c.number 'seed', 'Seed', 0.0, 0.0, 100000.0, 0.1, '' ]
+fn middle [] int [ = c.point 'center', 'Center', 50.0, 50.0 ]
+
+str edges = 'Transparent,Repeat edge,Tile,Mirror'
+str channels = 'Red,Green,Blue,Alpha,Luminance'
+
+pub fn effects [] int [
+    if [c.find_entry c.in_effect, 'blur' ge 0] [ = 0 ]
+    blur_and_sharpen []
+    color_correction []
+    light []
+    generate []
+    distort []
+    stylize []
+    keying []
+    transition []
+    over_time []
+    tracking []
+    controls []
+    = 1
+]
+
+# Does this effect look different at another time although nothing it is made
+# of changes?
+pub fn moves [int entry] bool [
+    str k = c.entries[entry].key
+    if [str.eq k, 'fractal_noise' or str.eq k, 'wave_warp' or str.eq k, 'ripple'] [ = true ]
+    if [str.eq k, 'turbulent_displace' or str.eq k, 'glitch' or str.eq k, 'roughen_edges'] [ = true ]
+    if [str.eq k, 'grain' or str.eq k, 'vhs' or str.eq k, 'scanlines' or str.eq k, 'stripes'] [ = true ]
+    = str.eq k, 'particles' or str.eq k, 'confetti' or str.eq k, 'stars'
+]
+
+fn blur_and_sharpen [] int [
+    str group = 'Blur and sharpen'
+    str ways = 'Both,Horizontal,Vertical'
+
+    effect 'blur', 'Gaussian blur', group
+    c.number 'amount', 'Blurriness', 10.0, 0.0, 2000.0, 0.2, 'px'
+    c.choice 'direction', 'Direction', 0, ways
+    c.toggle 'repeat', 'Repeat edge pixels', 0
+
+    effect 'box_blur', 'Box blur', group
+    c.number 'radius', 'Radius', 10.0, 0.0, 2000.0, 0.2, 'px'
+    number 'iterations', 'Iterations', 1.0, 1.0, 10.0, 0.02
+    c.choice 'direction', 'Direction', 0, ways
+    c.toggle 'repeat', 'Repeat edge pixels', 0
+
+    effect 'directional_blur', 'Directional blur', group
+    c.angle 'angle', 'Direction', 90.0
+    length 'length', 'Length', 60.0, 4000.0
+
+    effect 'radial_blur', 'Radial blur', group
+    c.choice 'kind', 'Type', 1, 'Spin,Zoom'
+    c.number 'amount', 'Amount', 15.0, 0.0, 200.0, 0.1, ''
+    middle []
+
+    effect 'lens_blur', 'Lens blur', group
+    c.number 'radius', 'Radius', 14.0, 0.0, 500.0, 0.2, 'px'
+    c.choice 'shape', 'Shape', 0, 'Round,Triangle,Square,Pentagon,Hexagon,Heptagon,Octagon'
+    c.angle 'angle', 'Rotation', 0.0
+    plus 'highlights', 'Highlights', 30.0, 1000.0
+    part 'threshold', 'Highlight threshold', 70.0
+    c.toggle 'repeat', 'Repeat edge pixels', 0
+
+    effect 'sharpen', 'Sharpen', group
+    plus 'amount', 'Amount', 60.0, 1000.0
+
+    effect 'unsharp', 'Unsharp mask', group
+    plus 'amount', 'Amount', 80.0, 1000.0
+    c.number 'radius', 'Radius', 6.0, 0.0, 500.0, 0.1, 'px'
+    part 'threshold', 'Threshold', 0.0
+    = 0
+]
+
+fn color_correction [] int [
+    str group = 'Color'
+
+    effect 'brightness', 'Brightness and contrast', group
+    wide 'brightness', 'Brightness', 5.0, 200.0
+    wide 'contrast', 'Contrast', 25.0, 100.0
+
+    effect 'levels', 'Levels', group
+    level_rows '', 12.0, 240.0, 1.1
+    c.number 'out_black', 'Output black', 0.0, 0.0, 255.0, 0.5, ''
+    c.number 'out_white', 'Output white', 255.0, 0.0, 1020.0, 0.5, ''
+    c.section 'Red'
+    level_rows 'r_', 0.0, 255.0, 1.0
+    c.section 'Green'
+    level_rows 'g_', 0.0, 255.0, 1.0
+    c.section 'Blue'
+    level_rows 'b_', 0.0, 255.0, 1.0
+
+    effect 'curves', 'Curves', group
+    curve_rows '', [0.0 sub 4.0], [0.0 sub 8.0], 0.0, 8.0, 0.0
+    c.section 'Red'
+    curve_rows 'r_', 0.0, 0.0, 0.0, 0.0, 0.0
+    c.section 'Green'
+    curve_rows 'g_', 0.0, 0.0, 0.0, 0.0, 0.0
+    c.section 'Blue'
+    curve_rows 'b_', 0.0, 0.0, 0.0, 0.0, 0.0
+
+    effect 'hue_saturation', 'Hue and saturation', group
+    c.angle 'hue', 'Hue', 0.0
+    both 'saturation', 'Saturation', 30.0
+    both 'lightness', 'Lightness', 0.0
+    c.section 'Colorize'
+    c.toggle 'colorize', 'Colorize', 0
+    c.angle 'tone_hue', 'Hue', 215.0
+    part 'tone_saturation', 'Saturation', 55.0
+    both 'tone_lightness', 'Lightness', 0.0
+
+    effect 'exposure', 'Exposure', group
+    c.number 'stops', 'Exposure', 0.5, [0.0 sub 20.0], 20.0, 0.01, 'EV'
+    signed 'offset', 'Offset', 0.0, 2.0, 0.002
+    number 'gamma', 'Gamma', 1.0, 0.05, 10.0, 0.01
+
+    effect 'vibrance', 'Vibrance', group
+    both 'vibrance', 'Vibrance', 50.0
+    both 'saturation', 'Saturation', 0.0
+
+    effect 'color_balance', 'Color balance', group
+    c.section 'Shadows'
+    both 's_red', 'Red', [0.0 sub 12.0]
+    both 's_green', 'Green', 0.0
+    both 's_blue', 'Blue', 15.0
+    c.section 'Midtones'
+    both 'm_red', 'Red', 0.0
+    both 'm_green', 'Green', 0.0
+    both 'm_blue', 'Blue', 0.0
+    c.section 'Highlights'
+    both 'h_red', 'Red', 12.0
+    both 'h_green', 'Green', 2.0
+    both 'h_blue', 'Blue', [0.0 sub 15.0]
+    c.section ''
+    c.toggle 'keep', 'Preserve luminosity', 1
+
+    effect 'temperature', 'Temperature and tint', group
+    both 'temperature', 'Temperature', 25.0
+    both 'tint', 'Tint', 0.0
+
+    effect 'tint', 'Tint', group
+    c.color 'black', 'Map black to', 0.10, 0.05, 0.28
+    c.color 'white', 'Map white to', 1.0, 0.92, 0.78
+    part 'amount', 'Amount', 100.0
+
+    effect 'tritone', 'Tritone', group
+    c.color 'highlights', 'Highlights', 1.0, 0.96, 0.86
+    c.color 'midtones', 'Midtones', 0.78, 0.38, 0.30
+    c.color 'shadows', 'Shadows', 0.07, 0.06, 0.16
+    part 'amount', 'Amount', 100.0
+
+    effect 'gradient_map', 'Gradient map', group
+    c.color 'start', 'Start color', 0.16, 0.04, 0.42
+    c.color 'middle', 'Middle color', 0.95, 0.20, 0.48
+    c.color 'end', 'End color', 1.0, 0.86, 0.36
+    part 'position', 'Middle position', 50.0
+    c.number 'cycles', 'Repeat', 1.0, 0.0, 50.0, 0.01, ''
+    c.percent 'shift', 'Shift', 0.0, [0.0 sub 100000.0], 100000.0
+    part 'amount', 'Amount', 100.0
+
+    effect 'black_white', 'Black and white', group
+    wide 'reds', 'Reds', 40.0, 300.0
+    wide 'yellows', 'Yellows', 60.0, 300.0
+    wide 'greens', 'Greens', 40.0, 300.0
+    wide 'cyans', 'Cyans', 60.0, 300.0
+    wide 'blues', 'Blues', 20.0, 300.0
+    wide 'magentas', 'Magentas', 80.0, 300.0
+    c.section 'Tint'
+    c.toggle 'tint_on', 'Tint', 0
+    c.color 'tint', 'Color', 1.0, 0.86, 0.66
+
+    effect 'invert', 'Invert', group
+    c.choice 'channel', 'Channel', 0, 'All colors,Red,Green,Blue,Lightness,Alpha'
+    part 'blend', 'Blend with original', 0.0
+
+    effect 'posterize', 'Posterize', group
+    number 'levels', 'Levels', 5.0, 2.0, 255.0, 0.05
+
+    effect 'threshold', 'Threshold', group
+    part 'level', 'Level', 50.0
+    part 'softness', 'Softness', 2.0
+    c.color 'dark', 'Dark color', 0.0, 0.0, 0.0
+    c.color 'light', 'Light color', 1.0, 1.0, 1.0
+
+    effect 'change_color', 'Change color', group
+    c.color 'from', 'From', 0.18, 0.42, 1.0
+    c.color 'to', 'To', 1.0, 0.36, 0.20
+    part 'tolerance', 'Tolerance', 25.0
+    part 'softness', 'Softness', 25.0
+    c.toggle 'keep', 'Keep shading', 1
+
+    effect 'channel_mixer', 'Channel mixer', group
+    c.section 'Red'
+    mixer_rows 'r_', 100.0, 0.0, 0.0
+    c.section 'Green'
+    mixer_rows 'g_', 0.0, 60.0, 40.0
+    c.section 'Blue'
+    mixer_rows 'b_', 0.0, 30.0, 70.0
+    c.section ''
+    c.toggle 'mono', 'Monochrome', 0
+
+    effect 'look', 'Look', group
+    c.choice 'look', 'Look', 0, 'Teal and orange,Warm film,Cold night,Faded,Bleach bypass,Vintage,Noir,Cross process,Golden hour,Pastel,Neon city,Matrix'
+    part 'amount', 'Amount', 100.0
+    = 0
+]
+
+fn level_rows [str side, float black, float white, float gamma] int [
+    str a = 'in_black'
+    str b = 'in_white'
+    str g = 'gamma'
+    if [str.eq side, 'r_'] [
+        a = 'r_black'
+        b = 'r_white'
+        g = 'r_gamma'
+    ]
+    if [str.eq side, 'g_'] [
+        a = 'g_black'
+        b = 'g_white'
+        g = 'g_gamma'
+    ]
+    if [str.eq side, 'b_'] [
+        a = 'b_black'
+        b = 'b_white'
+        g = 'b_gamma'
+    ]
+    c.number a, 'Input black', black, [0.0 sub 255.0], 1020.0, 0.5, ''
+    c.number b, 'Input white', white, [0.0 sub 255.0], 1020.0, 0.5, ''
+    = number g, 'Gamma', gamma, 0.05, 10.0, 0.01
+]
+
+fn curve_rows [str side, float shadows, float darks, float mids, float lights, float highlights] int [
+    both [str.concat side, 'shadows'], 'Shadows', shadows
+    both [str.concat side, 'darks'], 'Darks', darks
+    both [str.concat side, 'mids'], 'Midtones', mids
+    both [str.concat side, 'lights'], 'Lights', lights
+    = both [str.concat side, 'highlights'], 'Highlights', highlights
+]
+
+fn mixer_rows [str side, float red, float green, float blue] int [
+    wide [str.concat side, 'red'], 'From red', red, 200.0
+    wide [str.concat side, 'green'], 'From green', green, 200.0
+    wide [str.concat side, 'blue'], 'From blue', blue, 200.0
+    = wide [str.concat side, 'add'], 'Constant', 0.0, 200.0
+]
+
+fn light [] int [
+    str group = 'Light'
+
+    effect 'glow', 'Glow', group
+    part 'threshold', 'Threshold', 45.0
+    c.number 'radius', 'Radius', 60.0, 0.0, 2000.0, 0.5, 'px'
+    plus 'intensity', 'Intensity', 100.0, 1000.0
+    c.choice 'blend', 'Blend', 0, 'Add,Screen'
+    c.section 'Color'
+    c.toggle 'tint_on', 'Change color', 0
+    c.color 'inner', 'Inner color', 1.0, 0.75, 0.95
+    c.color 'outer', 'Outer color', 0.45, 0.20, 1.0
+    c.section ''
+    c.toggle 'only', 'Glow only', 0
+
+    effect 'drop_shadow', 'Drop shadow', group
+    c.color 'color', 'Color', 0.0, 0.0, 0.0
+    part 'opacity', 'Opacity', 60.0
+    c.angle 'angle', 'Direction', 135.0
+    length 'distance', 'Distance', 16.0, 16384.0
+    c.number 'softness', 'Softness', 24.0, 0.0, 2000.0, 0.5, 'px'
+    c.toggle 'only', 'Shadow only', 0
+
+    effect 'inner_shadow', 'Inner shadow', group
+    c.color 'color', 'Color', 0.0, 0.0, 0.0
+    part 'opacity', 'Opacity', 60.0
+    c.angle 'angle', 'Direction', 135.0
+    length 'distance', 'Distance', 10.0, 4096.0
+    c.number 'softness', 'Softness', 16.0, 0.0, 2000.0, 0.5, 'px'
+
+    effect 'outer_glow', 'Outer glow', group
+    c.color 'color', 'Color', 0.35, 0.65, 1.0
+    part 'opacity', 'Opacity', 90.0
+    c.number 'size', 'Size', 40.0, 0.0, 2000.0, 0.5, 'px'
+    part 'spread', 'Spread', 15.0
+    c.toggle 'only', 'Glow only', 0
+
+    effect 'inner_glow', 'Inner glow', group
+    c.color 'color', 'Color', 1.0, 0.95, 0.75
+    part 'opacity', 'Opacity', 75.0
+    c.number 'size', 'Size', 30.0, 0.0, 2000.0, 0.5, 'px'
+    part 'spread', 'Spread', 0.0
+    c.choice 'from', 'From', 0, 'Edges,Center'
+    c.choice 'blend', 'Blend', 3, 'Normal,Add,Multiply,Screen,Overlay,Soft light,Difference'
+
+    effect 'satin', 'Satin', group
+    c.color 'color', 'Color', 0.0, 0.0, 0.0
+    part 'opacity', 'Opacity', 50.0
+    c.angle 'angle', 'Angle', 70.0
+    length 'distance', 'Distance', 24.0, 4096.0
+    c.number 'softness', 'Softness', 30.0, 0.0, 2000.0, 0.5, 'px'
+    c.toggle 'inverted', 'Invert', 1
+    c.choice 'blend', 'Blend', 2, 'Normal,Add,Multiply,Screen,Overlay,Soft light,Difference'
+
+    effect 'gradient_overlay', 'Gradient overlay', group
+    c.choice 'kind', 'Shape', 0, 'Linear,Radial,Around,Mirrored,Diamond'
+    c.angle 'angle', 'Direction', 0.0
+    c.percent 'scale', 'Scale', 100.0, 1.0, 1000.0
+    both 'shift_x', 'Shift across', 0.0
+    both 'shift_y', 'Shift down', 0.0
+    c.toggle 'reverse', 'Reverse', 0
+    c.color 'start_color', 'Start color', 1.0, 0.42, 0.30
+    c.color 'end_color', 'End color', 1.0, 0.84, 0.36
+    c.choice 'middles', 'Colors between', 0, 'None,One,Two,Three'
+    c.color 'color_1', 'First between', 0.98, 0.98, 1.0
+    part 'color_1_at', 'Place', 25.0
+    c.color 'color_2', 'Second between', 0.98, 0.98, 1.0
+    part 'color_2_at', 'Place', 50.0
+    c.color 'color_3', 'Third between', 0.98, 0.98, 1.0
+    part 'color_3_at', 'Place', 75.0
+    part 'opacity', 'Opacity', 100.0
+    c.choice 'blend', 'Blend', 0, 'Normal,Add,Multiply,Screen,Overlay,Soft light,Difference'
+
+    effect 'stroke', 'Outline', group
+    c.color 'color', 'Color', 1.0, 1.0, 1.0
+    length 'width', 'Width', 8.0, 2000.0
+    c.choice 'position', 'Position', 0, 'Outside,Center,Inside'
+    part 'opacity', 'Opacity', 100.0
+    part 'softness', 'Softness', 0.0
+    c.toggle 'only', 'Outline only', 0
+
+    effect 'bevel', 'Bevel', group
+    c.choice 'kind', 'Style', 0, 'Inside,Outside,Emboss,Pillow'
+    length 'size', 'Size', 14.0, 1000.0
+    part 'round', 'Roundness', 70.0
+    c.angle 'angle', 'Light angle', 315.0
+    plus 'strength', 'Strength', 70.0, 400.0
+    c.color 'light', 'Highlight', 1.0, 1.0, 1.0
+    c.color 'dark', 'Shadow', 0.0, 0.0, 0.0
+    c.number 'softness', 'Softness', 1.0, 0.0, 100.0, 0.1, 'px'
+
+    effect 'long_shadow', 'Long shadow', group
+    c.color 'color', 'Color', 0.0, 0.0, 0.0
+    part 'opacity', 'Opacity', 45.0
+    c.angle 'angle', 'Direction', 135.0
+    length 'length', 'Length', 240.0, 16384.0
+    part 'fade', 'Fade out', 100.0
+    c.toggle 'only', 'Shadow only', 0
+
+    effect 'light_sweep', 'Light sweep', group
+    c.percent 'position', 'Position', 50.0, [0.0 sub 1000.0], 1000.0
+    c.angle 'angle', 'Angle', 20.0
+    length 'width', 'Width', 120.0, 8192.0
+    plus 'intensity', 'Intensity', 80.0, 1000.0
+    part 'softness', 'Softness', 70.0
+    c.color 'color', 'Color', 1.0, 1.0, 1.0
+    length 'edge', 'Edge thickness', 2.0, 100.0
+    plus 'edge_light', 'Edge intensity', 100.0, 1000.0
+
+    effect 'light_rays', 'Light rays', group
+    c.point 'center', 'Center', 50.0, 0.0
+    part 'length', 'Length', 60.0
+    plus 'intensity', 'Intensity', 60.0, 1000.0
+    part 'threshold', 'Threshold', 75.0
+    part 'falloff', 'Fade out', 60.0
+    c.toggle 'tint_on', 'Change color', 0
+    c.color 'color', 'Color', 1.0, 0.85, 0.55
+    c.toggle 'only', 'Rays only', 0
+
+    effect 'vignette', 'Vignette', group
+    both 'amount', 'Amount', 65.0
+    plus 'size', 'Size', 60.0, 300.0
+    part 'softness', 'Softness', 75.0
+    part 'round', 'Roundness', 30.0
+    middle []
+    c.color 'color', 'Color', 0.0, 0.0, 0.0
+
+    effect 'lens_flare', 'Lens flare', group
+    c.point 'center', 'Position', 28.0, 28.0
+    plus 'brightness', 'Brightness', 100.0, 1000.0
+    plus 'size', 'Size', 100.0, 1000.0
+    c.choice 'kind', 'Lens', 0, 'Zoom lens,Prime lens,Anamorphic'
+    c.color 'color', 'Color', 1.0, 0.82, 0.60
+    plus 'ghosts', 'Reflections', 70.0, 400.0
+    plus 'streaks', 'Streaks', 70.0, 400.0
+    c.toggle 'only', 'Flare only', 0
+    = 0
+]
+
+fn generate [] int [
+    str group = 'Generate'
+    str modes = 'Normal,Add,Multiply,Screen,Overlay,Soft light,Difference'
+
+    effect 'fill', 'Fill', group
+    c.color 'color', 'Color', 1.0, 0.30, 0.28
+    part 'opacity', 'Opacity', 100.0
+    c.choice 'blend', 'Blend', 0, modes
+
+    effect 'gradient', 'Gradient ramp', group
+    c.choice 'kind', 'Shape', 0, 'Linear,Radial'
+    c.point 'start', 'Start', 50.0, 0.0
+    c.color 'start_color', 'Start color', 0.42, 0.36, 1.0
+    c.point 'end', 'End', 50.0, 100.0
+    c.color 'end_color', 'End color', 1.0, 0.42, 0.62
+    part 'scatter', 'Scatter', 0.0
+    part 'opacity', 'Opacity', 100.0
+    c.choice 'blend', 'Blend', 0, modes
+
+    effect 'four_colors', '4-color gradient', group
+    c.point 'point_1', 'Point 1', 10.0, 10.0
+    c.color 'color_1', 'Color 1', 1.0, 0.82, 0.28
+    c.point 'point_2', 'Point 2', 90.0, 10.0
+    c.color 'color_2', 'Color 2', 1.0, 0.32, 0.45
+    c.point 'point_3', 'Point 3', 10.0, 90.0
+    c.color 'color_3', 'Color 3', 0.20, 0.80, 0.85
+    c.point 'point_4', 'Point 4', 90.0, 90.0
+    c.color 'color_4', 'Color 4', 0.42, 0.25, 1.0
+    plus 'smooth', 'Blend', 100.0, 400.0
+    part 'opacity', 'Opacity', 100.0
+    c.choice 'blend', 'Blend mode', 0, modes
+
+    effect 'fractal_noise', 'Fractal noise', group
+    c.choice 'kind', 'Type', 0, 'Soft,Turbulent,Ridged,Marble'
+    c.toggle 'invert', 'Invert', 0
+    plus 'contrast', 'Contrast', 130.0, 2000.0
+    wide 'brightness', 'Brightness', 0.0, 500.0
+    c.section 'Shape'
+    c.number 'scale', 'Scale', 240.0, 1.0, 16384.0, 1.0, 'px'
+    plus 'stretch', 'Stretch', 100.0, 2000.0
+    c.angle 'angle', 'Rotation', 0.0
+    c.point 'offset', 'Offset', 50.0, 50.0
+    number 'complexity', 'Complexity', 6.0, 1.0, 12.0, 0.02
+    part 'detail', 'Detail strength', 52.0
+    c.section 'Evolution'
+    c.angle 'evolution', 'Evolution', 0.0
+    rate 'speed', 'Speed', 0.15
+    seed []
+    c.section 'Color'
+    c.color 'dark', 'Dark color', 0.0, 0.0, 0.0
+    c.color 'light', 'Light color', 1.0, 1.0, 1.0
+    part 'opacity', 'Opacity', 100.0
+    c.choice 'blend', 'Blend', 0, modes
+
+    effect 'checkerboard', 'Checkerboard', group
+    c.point 'anchor', 'Anchor', 50.0, 50.0
+    c.number 'width', 'Width', 90.0, 1.0, 16384.0, 0.5, 'px'
+    c.number 'height', 'Height', 90.0, 1.0, 16384.0, 0.5, 'px'
+    c.angle 'angle', 'Rotation', 0.0
+    c.color 'color', 'Color', 1.0, 1.0, 1.0
+    part 'opacity', 'Opacity', 100.0
+    c.choice 'blend', 'Blend', 0, modes
+    c.toggle 'layer', 'Show layer', 1
+
+    effect 'grid', 'Grid', group
+    c.point 'anchor', 'Anchor', 50.0, 50.0
+    c.number 'width', 'Width', 90.0, 1.0, 16384.0, 0.5, 'px'
+    c.number 'height', 'Height', 90.0, 1.0, 16384.0, 0.5, 'px'
+    c.number 'line', 'Line width', 3.0, 0.0, 4096.0, 0.1, 'px'
+    c.angle 'angle', 'Rotation', 0.0
+    c.color 'color', 'Color', 1.0, 1.0, 1.0
+    part 'opacity', 'Opacity', 100.0
+    c.choice 'blend', 'Blend', 0, modes
+    c.toggle 'layer', 'Show layer', 1
+
+    effect 'stripes', 'Stripes', group
+    c.number 'width', 'Width', 60.0, 0.5, 16384.0, 0.5, 'px'
+    part 'share', 'Thickness', 50.0
+    c.angle 'angle', 'Rotation', 45.0
+    c.percent 'offset', 'Offset', 0.0, [0.0 sub 100000.0], 100000.0
+    rate 'speed', 'Speed', 0.0
+    part 'softness', 'Softness', 0.0
+    c.color 'color', 'Color', 1.0, 1.0, 1.0
+    part 'opacity', 'Opacity', 100.0
+    c.choice 'blend', 'Blend', 0, modes
+    c.toggle 'layer', 'Show layer', 1
+
+    effect 'circle', 'Circle', group
+    middle []
+    length 'radius', 'Radius', 200.0, 16384.0
+    length 'line', 'Thickness', 0.0, 16384.0
+    length 'feather', 'Feather', 0.0, 4096.0
+    c.color 'color', 'Color', 1.0, 0.80, 0.25
+    part 'opacity', 'Opacity', 100.0
+    c.choice 'blend', 'Blend', 0, modes
+    c.toggle 'layer', 'Show layer', 1
+
+    effect 'scanlines', 'Scanlines', group
+    c.number 'spacing', 'Spacing', 6.0, 0.5, 4096.0, 0.1, 'px'
+    part 'opacity', 'Strength', 45.0
+    part 'share', 'Thickness', 50.0
+    part 'softness', 'Softness', 60.0
+    rate 'speed', 'Speed', 0.5
+    c.color 'color', 'Color', 0.0, 0.0, 0.0
+
+    effect 'particles', 'Particles', group
+    particle_rows false
+
+    effect 'confetti', 'Confetti', group
+    particle_rows true
+
+    effect 'stars', 'Starfield', group
+    number 'count', 'Stars', 400.0, 0.0, 20000.0, 2.0
+    rate 'speed', 'Speed', 0.12
+    c.number 'size', 'Size', 7.0, 0.1, 400.0, 0.05, 'px'
+    middle []
+    part 'streak', 'Streaks', 25.0
+    c.color 'color', 'Color', 0.86, 0.92, 1.0
+    part 'variation', 'Color variation', 35.0
+    seed []
+    c.toggle 'layer', 'Show layer', 1
+    = 0
+]
+
+# The confetti is the same machine with other numbers to start from.
+fn particle_rows [bool paper] int [
+    float where = 60.0
+    int shape = 1
+    float direction = 0.0
+    float many = 70.0
+    float life = 2.4
+    float spread = 40.0
+    float speed = 520.0
+    float gravity = 320.0
+    float size = 18.0
+    float change = 100.0
+    float swirl = 60.0
+    float spin = 0.0
+    if [paper] [
+        where = 0.0 sub 4.0
+        direction = 180.0
+        many = 60.0
+        life = 6.0
+        spread = 50.0
+        speed = 120.0
+        gravity = 110.0
+        size = 22.0
+        change = 0.0
+        swirl = 90.0
+        spin = 260.0
+        shape = 5
+    ]
+    c.section 'Emitter'
+    c.point 'center', 'Position', 50.0, where
+    if [paper] [ length 'area_w', 'Width', 1920.0, 32768.0 ]
+    else [ length 'area_w', 'Width', 60.0, 32768.0 ]
+    length 'area_h', 'Height', 0.0, 32768.0
+    c.number 'rate', 'Particles per second', many, 0.0, 5000.0, 0.5, ''
+    c.number 'life', 'Life', life, 0.02, 60.0, 0.02, 's'
+    c.number 'before', 'Start earlier', 3.0, 0.0, 600.0, 0.05, 's'
+    c.section 'Motion'
+    c.angle 'direction', 'Direction', direction
+    c.angle 'spread', 'Spread', spread
+    c.number 'speed', 'Speed', speed, [0.0 sub 20000.0], 20000.0, 2.0, 'px/s'
+    part 'speed_random', 'Speed variation', 45.0
+    c.number 'gravity', 'Gravity', gravity, [0.0 sub 20000.0], 20000.0, 2.0, 'px/s²'
+    c.number 'drag', 'Air resistance', 0.4, 0.0, 50.0, 0.01, ''
+    length 'swirl', 'Turbulence', swirl, 4096.0
+    c.section 'Look'
+    c.choice 'shape', 'Shape', shape, 'Circle,Glow,Square,Star,Line,Paper,Snow'
+    c.number 'size', 'Size', size, 0.0, 4096.0, 0.2, 'px'
+    part 'size_random', 'Size variation', 50.0
+    plus 'size_end', 'Size at the end', 100.0, 1000.0
+    c.angle 'spin', 'Spin per second', spin
+    if [paper] [
+        c.color 'color_1', 'Color 1', 1.0, 0.30, 0.36
+        c.color 'color_2', 'Color 2', 1.0, 0.80, 0.22
+        c.color 'color_3', 'Color 3', 0.22, 0.62, 1.0
+        c.choice 'color_by', 'Colors', 1, 'Over life,Random'
+    ] else [
+        c.color 'color_1', 'Color 1', 1.0, 0.90, 0.55
+        c.color 'color_2', 'Color 2', 1.0, 0.42, 0.18
+        c.color 'color_3', 'Color 3', 0.75, 0.10, 0.45
+        c.choice 'color_by', 'Colors', 0, 'Over life,Random'
+    ]
+    part 'opacity', 'Opacity', 100.0
+    part 'fade', 'Fade out', change
+    if [paper] [ c.choice 'blend', 'Blend', 0, 'Normal,Add' ]
+    else [ c.choice 'blend', 'Blend', 1, 'Normal,Add' ]
+    c.section ''
+    seed []
+    = c.toggle 'layer', 'Show layer', 1
+]
+
+fn distort [] int [
+    str group = 'Distort'
+
+    effect 'transform', 'Transform', group
+    c.point 'anchor', 'Anchor point', 50.0, 50.0
+    c.point 'position', 'Position', 50.0, 50.0
+    c.scale 'scale', 'Scale', 2
+    c.angle 'skew', 'Skew', 0.0
+    c.angle 'axis', 'Skew axis', 0.0
+    c.angle 'rotation', 'Rotation', 0.0
+    part 'opacity', 'Opacity', 100.0
+
+    effect 'corner_pin', 'Corner pin', group
+    c.point 'top_left', 'Top left', 0.0, 0.0
+    c.point 'top_right', 'Top right', 100.0, 0.0
+    c.point 'bottom_left', 'Bottom left', 0.0, 100.0
+    c.point 'bottom_right', 'Bottom right', 100.0, 100.0
+
+    effect 'displacement', 'Displacement map', group
+    c.layer 'map', 'Map layer'
+    c.choice 'across', 'Across from', 4, channels
+    shift 'max_x', 'Most across', 30.0
+    c.choice 'down', 'Down from', 4, channels
+    shift 'max_y', 'Most down', 30.0
+    c.choice 'edges', 'Edges', 0, edges
+
+    effect 'turbulent_displace', 'Turbulent displace', group
+    c.choice 'kind', 'Type', 0, 'Turbulent,Twist,Bulge,Vertical,Horizontal'
+    shift 'amount', 'Amount', 50.0
+    c.number 'size', 'Size', 160.0, 1.0, 16384.0, 1.0, 'px'
+    number 'complexity', 'Complexity', 2.0, 1.0, 10.0, 0.02
+    c.point 'offset', 'Offset', 50.0, 50.0
+    c.angle 'evolution', 'Evolution', 0.0
+    rate 'speed', 'Speed', 0.25
+    seed []
+    c.toggle 'pin', 'Pin edges', 0
+
+    effect 'wave_warp', 'Wave warp', group
+    c.choice 'kind', 'Wave', 0, 'Sine,Square,Triangle,Sawtooth,Circle,Noise'
+    shift 'height', 'Height', 18.0
+    c.number 'width', 'Width', 260.0, 1.0, 16384.0, 1.0, 'px'
+    c.angle 'angle', 'Direction', 90.0
+    rate 'speed', 'Speed', 0.5
+    c.angle 'phase', 'Phase', 0.0
+    c.choice 'pin', 'Pin', 0, 'None,All edges,Left,Right,Top,Bottom'
+
+    effect 'ripple', 'Ripple', group
+    middle []
+    shift 'height', 'Height', 14.0
+    c.number 'width', 'Width', 110.0, 1.0, 16384.0, 1.0, 'px'
+    plus 'radius', 'Radius', 100.0, 400.0
+    rate 'speed', 'Speed', 0.8
+    c.angle 'phase', 'Phase', 0.0
+    c.toggle 'light', 'Shine', 1
+
+    effect 'twirl', 'Twirl', group
+    c.angle 'angle', 'Angle', 120.0
+    plus 'radius', 'Radius', 60.0, 400.0
+    middle []
+
+    effect 'bulge', 'Bulge', group
+    middle []
+    plus 'radius_x', 'Horizontal radius', 50.0, 400.0
+    plus 'radius_y', 'Vertical radius', 50.0, 400.0
+    wide 'height', 'Height', 70.0, 100.0
+
+    effect 'spherize', 'Sphere', group
+    middle []
+    plus 'radius', 'Radius', 80.0, 400.0
+    c.angle 'turn', 'Turn', 0.0
+    c.angle 'tilt', 'Tilt', 0.0
+    c.angle 'roll', 'Roll', 0.0
+    part 'shading', 'Shading', 60.0
+    c.angle 'light', 'Light angle', 315.0
+
+    effect 'polar', 'Polar coordinates', group
+    c.choice 'kind', 'Direction', 0, 'Flat to polar,Polar to flat'
+    part 'amount', 'Amount', 100.0
+
+    effect 'mirror', 'Mirror', group
+    middle []
+    c.angle 'angle', 'Angle', 90.0
+
+    effect 'offset', 'Offset', group
+    c.point 'center', 'Move center to', 75.0, 50.0
+    part 'blend', 'Blend with original', 0.0
+
+    effect 'motion_tile', 'Motion tile', group
+    middle []
+    c.percent 'tile_w', 'Tile width', 50.0, 0.5, 1000.0
+    c.percent 'tile_h', 'Tile height', 50.0, 0.5, 1000.0
+    plus 'out_w', 'Output width', 100.0, 1000.0
+    plus 'out_h', 'Output height', 100.0, 1000.0
+    c.toggle 'mirror', 'Mirror edges', 0
+    c.angle 'phase', 'Phase', 0.0
+    c.toggle 'rows', 'Shift rows', 0
+
+    effect 'kaleidoscope', 'Kaleidoscope', group
+    middle []
+    number 'sides', 'Sides', 6.0, 1.0, 100.0, 0.05
+    c.angle 'angle', 'Rotation', 0.0
+    c.point 'source', 'Source center', 50.0, 50.0
+    c.angle 'turn', 'Source rotation', 20.0
+    c.percent 'zoom', 'Zoom', 100.0, 1.0, 2000.0
+
+    effect 'lens_distortion', 'Lens distortion', group
+    wide 'amount', 'Amount', 45.0, 200.0
+    middle []
+    c.toggle 'fit', 'Fill the frame', 1
+    plus 'fringe', 'Color fringe', 0.0, 100.0
+
+    effect 'glitch', 'Glitch', group
+    plus 'amount', 'Amount', 60.0, 400.0
+    c.number 'size', 'Block height', 40.0, 1.0, 4096.0, 0.5, 'px'
+    shift 'split', 'Color split', 14.0
+    part 'noise', 'Damage', 35.0
+    rate 'speed', 'Speed', 9.0
+    part 'chance', 'How often', 75.0
+    seed []
+
+    effect 'chromatic', 'Chromatic aberration', group
+    shift 'amount', 'Amount', 12.0
+    c.choice 'kind', 'Type', 0, 'Radial,Straight'
+    c.angle 'angle', 'Direction', 90.0
+    middle []
+    c.toggle 'smooth', 'Full spectrum', 1
+
+    effect 'magnify', 'Magnify', group
+    middle []
+    length 'radius', 'Radius', 170.0, 16384.0
+    c.percent 'zoom', 'Zoom', 200.0, 1.0, 5000.0
+    c.choice 'shape', 'Shape', 0, 'Circle,Square'
+    length 'feather', 'Feather', 0.0, 4096.0
+    length 'line', 'Border', 5.0, 1000.0
+    c.color 'color', 'Border color', 1.0, 1.0, 1.0
+    = 0
+]
+
+fn stylize [] int [
+    str group = 'Stylize'
+
+    effect 'mosaic', 'Mosaic', group
+    c.number 'size', 'Size', 24.0, 0.5, 4096.0, 0.2, 'px'
+    c.choice 'shape', 'Shape', 0, 'Square,Round'
+    length 'gap', 'Gap', 0.0, 1000.0
+
+    effect 'halftone', 'Halftone', group
+    c.choice 'kind', 'Type', 0, 'Color print,Ink on paper,Layer color'
+    c.number 'size', 'Dot size', 14.0, 1.0, 1000.0, 0.1, 'px'
+    c.angle 'angle', 'Angle', 45.0
+    wide 'contrast', 'Contrast', 10.0, 100.0
+    part 'softness', 'Softness', 10.0
+    c.color 'ink', 'Ink', 0.10, 0.10, 0.16
+    c.color 'paper', 'Paper', 1.0, 0.97, 0.90
+
+    effect 'find_edges', 'Find edges', group
+    c.choice 'kind', 'Type', 0, 'Dark on white,Bright on black'
+    plus 'strength', 'Strength', 100.0, 1000.0
+    c.number 'width', 'Width', 1.5, 0.5, 50.0, 0.05, 'px'
+    part 'blend', 'Blend with original', 0.0
+
+    effect 'emboss', 'Emboss', group
+    c.angle 'angle', 'Light angle', 315.0
+    c.number 'relief', 'Relief', 3.0, 0.0, 100.0, 0.05, 'px'
+    plus 'contrast', 'Contrast', 100.0, 1000.0
+    c.toggle 'keep', 'Keep color', 0
+    part 'blend', 'Blend with original', 0.0
+
+    effect 'roughen_edges', 'Roughen edges', group
+    length 'border', 'Border', 14.0, 1000.0
+    plus 'sharpness', 'Edge sharpness', 100.0, 1000.0
+    c.number 'scale', 'Scale', 40.0, 1.0, 16384.0, 0.5, 'px'
+    number 'complexity', 'Complexity', 3.0, 1.0, 10.0, 0.02
+    c.point 'offset', 'Offset', 50.0, 50.0
+    c.angle 'evolution', 'Evolution', 0.0
+    rate 'speed', 'Speed', 0.0
+    seed []
+
+    effect 'grain', 'Film grain', group
+    plus 'amount', 'Amount', 22.0, 400.0
+    c.number 'size', 'Size', 1.6, 0.5, 100.0, 0.02, 'px'
+    part 'color', 'Color', 25.0
+    part 'middle', 'Mostly in midtones', 60.0
+    c.toggle 'moving', 'Moving', 1
+    seed []
+
+    effect 'dither', 'Pixel art', group
+    c.number 'size', 'Pixel size', 8.0, 0.5, 1000.0, 0.1, 'px'
+    c.choice 'palette', 'Palette', 0, 'Levels,Handheld,16 colors,Bubblegum,Black and white,Sunset,Ice'
+    number 'levels', 'Levels', 4.0, 2.0, 64.0, 0.05
+    plus 'dither', 'Dither', 100.0, 200.0
+    c.choice 'pattern', 'Pattern', 1, '2 × 2,4 × 4,8 × 8,Lines'
+
+    effect 'vhs', 'VHS', group
+    plus 'amount', 'Amount', 100.0, 300.0
+    c.number 'bleed', 'Color bleed', 14.0, 0.0, 400.0, 0.2, 'px'
+    c.number 'jitter', 'Shake', 3.0, 0.0, 200.0, 0.1, 'px'
+    part 'tracking', 'Tracking error', 50.0
+    part 'noise', 'Noise', 35.0
+    part 'lines', 'Scanlines', 35.0
+    seed []
+
+    effect 'cartoon', 'Cartoon', group
+    c.number 'smooth', 'Smoothness', 8.0, 0.0, 200.0, 0.1, 'px'
+    number 'levels', 'Shades', 6.0, 2.0, 40.0, 0.02
+    plus 'edges', 'Outline', 100.0, 500.0
+    c.number 'width', 'Outline width', 2.5, 0.5, 50.0, 0.05, 'px'
+    wide 'saturation', 'Saturation', 30.0, 100.0
+    = 0
+]
+
+fn keying [] int [
+    str group = 'Keying and matte'
+
+    effect 'chroma_key', 'Chroma key', group
+    c.color 'color', 'Screen color', 0.10, 0.80, 0.25
+    part 'tolerance', 'Tolerance', 25.0
+    part 'softness', 'Softness', 20.0
+    part 'despill', 'Remove spill', 80.0
+    c.choice 'view', 'Show', 0, 'Result,Matte'
+
+    effect 'luma_key', 'Luma key', group
+    c.choice 'kind', 'Remove', 0, 'Dark,Bright'
+    part 'threshold', 'Threshold', 25.0
+    part 'softness', 'Softness', 20.0
+
+    effect 'choker', 'Simple choker', group
+    c.number 'amount', 'Choke', 4.0, [0.0 sub 500.0], 500.0, 0.05, 'px'
+
+    effect 'feather', 'Feather edges', group
+    c.number 'amount', 'Feather', 30.0, 0.0, 2000.0, 0.2, 'px'
+
+    effect 'set_matte', 'Set matte', group
+    c.layer 'matte', 'Matte layer'
+    c.choice 'channel', 'Use', 3, channels
+    c.toggle 'invert', 'Invert', 0
+    = 0
+]
+
+fn transition [] int [
+    str group = 'Transition'
+
+    effect 'linear_wipe', 'Linear wipe', group
+    part 'done', 'Completion', 50.0
+    c.angle 'angle', 'Direction', 90.0
+    length 'feather', 'Feather', 60.0, 8192.0
+
+    effect 'radial_wipe', 'Radial wipe', group
+    part 'done', 'Completion', 35.0
+    c.angle 'angle', 'Start angle', 0.0
+    middle []
+    c.choice 'kind', 'Wipe', 0, 'Clockwise,Counterclockwise,Both'
+    length 'feather', 'Feather', 0.0, 8192.0
+
+    effect 'iris', 'Iris', group
+    part 'done', 'Completion', 50.0
+    middle []
+    c.choice 'shape', 'Shape', 0, 'Circle,Square,Diamond,Hexagon,Star,Heart'
+    c.angle 'angle', 'Rotation', 0.0
+    length 'feather', 'Feather', 0.0, 8192.0
+    c.toggle 'invert', 'Open from the center', 0
+
+    effect 'blinds', 'Venetian blinds', group
+    part 'done', 'Completion', 40.0
+    c.angle 'angle', 'Direction', 90.0
+    c.number 'width', 'Width', 80.0, 0.5, 8192.0, 0.5, 'px'
+    length 'feather', 'Feather', 0.0, 4096.0
+
+    effect 'block_dissolve', 'Block dissolve', group
+    part 'done', 'Completion', 45.0
+    c.number 'width', 'Block width', 48.0, 0.5, 4096.0, 0.5, 'px'
+    c.number 'height', 'Block height', 48.0, 0.5, 4096.0, 0.5, 'px'
+    part 'softness', 'Softness', 20.0
+    c.choice 'order', 'Order', 0, 'Random,From the left,From the top,From the center'
+    seed []
+
+    effect 'gradient_wipe', 'Gradient wipe', group
+    part 'done', 'Completion', 40.0
+    part 'softness', 'Softness', 20.0
+    c.layer 'map', 'Gradient layer'
+    c.toggle 'invert', 'Invert', 0
+    = 0
+]
+
+# render.zn draws these, because they need the layer at other times. Echoes
+# are `time` seconds apart; the first has the strength `start` and each next
+# one `decay` times the strength before it.
+fn over_time [] int [
+    str group = 'Time'
+
+    effect 'echo', 'Echo', group
+    c.number 'time', 'Echo time', [0.0 sub 0.1], [0.0 sub 60.0], 60.0, 0.005, 's'
+    number 'count', 'Echoes', 5.0, 0.0, 100.0, 0.03
+    number 'start', 'Starting intensity', 0.7, 0.0, 1.0, 0.005
+    number 'decay', 'Decay', 0.7, 0.0, 1.0, 0.005
+    c.choice 'operator', 'Combine', 4, 'Add,Maximum,Minimum,Screen,Behind,In front,Blend'
+
+    effect 'posterize_time', 'Posterize time', group
+    c.number 'rate', 'Frame rate', 12.0, 0.1, 240.0, 0.05, 'fps'
+    = 0
+]
+
+# Points that follow something in the picture; track.zn finds the way.
+fn tracking [] int [
+    str group = 'Motion tracking'
+
+    effect 'track_point', 'Track point', group
+    c.point 'point', 'Point', 50.0, 50.0
+    c.number 'wide', 'Pattern', 40.0, 8.0, 1000.0, 0.5, 'px'
+    c.number 'reach', 'Search', 30.0, 2.0, 1000.0, 0.5, 'px'
+    c.toggle 'turns', 'Turn, scale', 1
+    c.choice 'channel', 'Look at', 0, 'Brightness,Red,Green,Blue'
+    c.choice 'lost', 'When lost', 0, 'Stop,Look further'
+    c.percent 'match', 'Match', 100.0, 0.0, 100.0
+    = 0
+]
+
+# Effects that only hold values and leave the picture alone.
+pub fn idle [int entry] bool [
+    str group = c.entries[entry].group
+    = [str.eq group, 'Motion tracking'] or [str.eq group, 'Controls']
+]
+
+# These change nothing. They hold values for expressions.
+fn controls [] int [
+    str group = 'Controls'
+
+    effect 'slider', 'Slider control', group
+    signed 'slider', 'Slider', 0.0, 1000000.0, 0.1
+    effect 'angle', 'Angle control', group
+    c.angle 'angle', 'Angle', 0.0
+    effect 'checkbox', 'Checkbox control', group
+    c.toggle 'checkbox', 'Checkbox', 0
+    effect 'color', 'Color control', group
+    c.color 'color', 'Color', 1.0, 0.25, 0.25
+    effect 'point', 'Point control', group
+    c.point 'point', 'Point', 50.0, 50.0
+    effect 'layer', 'Layer control', group
+    c.layer 'layer', 'Layer'
+    = 0
+]
